@@ -97,6 +97,17 @@ impl Console {
             .show(ctx, |ui| self.inspector_panel(ui));
     }
 
+    pub(super) fn open_field_inspector(&mut self, field: field_ui::Selection) {
+        self.view = View::Map;
+        self.tab = SideTab::Inspect;
+        self.inspector_visible = true;
+        self.selected_motion = None;
+        self.selected_station_observation = None;
+        self.selected_field = Some(field);
+        self.field_pinned = None;
+        self.pinned = None;
+    }
+
     pub(super) fn inspector_panel(&mut self, ui: &mut Ui) {
         let stations = self.view == View::Stations;
         ui.add_space(3.0);

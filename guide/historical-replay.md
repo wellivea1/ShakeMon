@@ -192,6 +192,23 @@ the historical sample clock, an unselected detector and the existing response
 acceptance limits and motion lease. Warning capability is disabled. Omit
 `station_processing` to use legacy processing.
 
+### Explicit PDR fixed-response experiment
+
+For the registered CI.PDR..HH{E,N,Z} velocity triplet, set
+`"station_processing": "pdr_fixed_development"` on a schema-6
+historical-scientific descriptor. Use the original SCEDC StationXML with the
+`stationxml-rs/0.2.4+eew-preflight/6` parser identity and the exact expected-stream
+registry. Add one `pdr_response_sos` and one `pdr_response_fir` file reference
+with the original coefficient file hashes. The service checks both against the
+registered original bytes before starting replay. The coefficients stay with
+the permitted local recording.
+
+Set `"station_motion_development": {}` for finite-window PGV and converted
+PGA. The correction applies to the registered channel epochs and response on
+the 100 Hz input grid. The replay exposes original sample times, modeled
+availability and the separate signal delays. This profile is experimental and
+supports historical station motion only.
+
 ### Long original records
 
 A schema-6 `expected_stream_registry` may declare

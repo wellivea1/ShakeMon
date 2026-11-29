@@ -198,6 +198,14 @@ impl StationMotionObserver {
         )
     }
 
+    /// Observes canonical frames from the experimental archived PDR correction.
+    pub fn for_pdr_fixed_response(maximum_groups: usize) -> Result<Self, StationMotionError> {
+        Self::with_expected_response(
+            maximum_groups,
+            ResponseCorrectionProfile::PdrFixedDevelopment,
+        )
+    }
+
     fn with_expected_response(
         maximum_groups: usize,
         response_profile: ResponseCorrectionProfile,

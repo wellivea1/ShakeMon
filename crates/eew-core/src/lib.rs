@@ -146,7 +146,8 @@ pub use bounded_response_equalizer::{
     FULL_RESPONSE_RMS_MAGNITUDE_ERROR, FULL_RESPONSE_TARGET_DELAY_SAMPLES,
     FULL_RESPONSE_TARGET_HIGH_PASS_ORDER, FULL_RESPONSE_TARGET_LOW_PASS_ORDER,
     FULL_RESPONSE_TRANSIENT_GUARD_SAMPLES, FULL_RESPONSE_TRANSIENT_SAMPLES,
-    FULL_RESPONSE_VALIDATION_POINTS, ResponseRootKind,
+    FULL_RESPONSE_VALIDATION_POINTS, PdrFixedResponseCorrectionDesign, PdrResponseCoefficientError,
+    PdrResponseCoefficients, ResponseRootKind,
 };
 pub use capture_exposure_ingress::{
     EXPOSURE_TRACKED_CAPTURE_ADMISSION_SCHEMA, EXPOSURE_TRACKED_CAPTURE_RESOLUTION_SCHEMA,
@@ -268,6 +269,7 @@ pub use coverage_watermark::{
     CoverageWatermarkError, CoverageWatermarkReplayResult, CoverageWatermarkReplaySummary,
     CoverageWatermarkStager, CoverageWindowDecision, CoverageWindowOutcome, MissingComponent,
     run_coverage_watermark_replay, run_coverage_watermark_replay_cancellable,
+    run_coverage_watermark_replay_cancellable_with_pdr_response,
 };
 pub use decision_lifecycle::{
     DECISION_LIFECYCLE_CHECKPOINT_SCHEMA, DECISION_LIFECYCLE_RECORD_SCHEMA, DecisionAction,

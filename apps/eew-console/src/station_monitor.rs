@@ -6,7 +6,10 @@ use eew_backend::{
     LinkState,
     live_station::{
         monitor::{Monitor, Station},
-        view::Channel,
+        view::{
+            Channel, REGIONAL_JOURNAL_BYTE_LIMIT, REGIONAL_JOURNAL_FINALIZATION_UNCONFIRMED,
+            REGIONAL_JOURNAL_FREE_SPACE_RESERVE,
+        },
     },
 };
 
@@ -59,6 +62,46 @@ fn latest_channel(station: &Station) -> Option<&Channel> {
         .max_by_key(|channel| channel.receipt_monotonic)
 }
 
+fn input_state(
+    backend: &BackendView,
+    station: &Station,
+    has_current_receipt: bool,
+    age: Option<Duration>,
+    lease: Duration,
+) -> &'static str {
+    if !backend.connection.is_current() {
+        return "Unavailable";
+    }
+    let health = &station.health;
+    match health.failure_category.as_deref() {
+        Some(REGIONAL_JOURNAL_BYTE_LIMIT) => return "Journal byte limit",
+        Some(REGIONAL_JOURNAL_FREE_SPACE_RESERVE) => return "Journal free-space reserve",
+        Some(REGIONAL_JOURNAL_FINALIZATION_UNCONFIRMED) => {
+            return "Journal finalization unconfirmed";
+        }
+        _ => {}
+    }
+    if health.processing.failure.is_some() {
+        return "Processing fault";
+    }
+    if health.failure_category.is_some() {
+        return "Input fault";
+    }
+    if health.finished {
+        return "Stopped";
+    }
+    match health.transport_link {
+        LinkState::Connected => match age {
+            Some(age) if age < lease => "Receiving",
+            Some(_) => "Stale",
+            None if has_current_receipt => "Receipt clock unavailable",
+            None => "Awaiting input",
+        },
+        LinkState::Reconnecting => "Reconnecting",
+        LinkState::Lost | LinkState::NotConfigured => "Unavailable",
+    }
+}
+
 pub(crate) fn show(
     ui: &mut egui::Ui,
     backend: &BackendView,
@@ -85,17 +128,7 @@ pub(crate) fn show(
                 let latest = latest_channel(station);
                 let age = latest.and_then(|channel| receipt_age(backend, station, channel, now));
                 let lease = Duration::from_nanos(station.health.receipt_stale_after_nanos);
-                let state = if !backend.connection.is_current() {
-                    "Unavailable"
-                } else if let Some(age) = age {
-                    if age < lease { "Receiving" } else { "Stale" }
-                } else {
-                    match station.health.transport_link {
-                        LinkState::Connected => "Awaiting input",
-                        LinkState::Reconnecting => "Reconnecting",
-                        LinkState::Lost | LinkState::NotConfigured => "Unavailable",
-                    }
-                };
+                let state = input_state(backend, station, latest.is_some(), age, lease);
                 let identity = format!("{}.{}", station.network, station.station);
                 ui.strong(&identity);
                 ui.label(state);
@@ -320,5 +353,66 @@ mod tests {
             ..backend
         };
         assert!(receipt_age(&disconnected, &station, &station.health.channels[0], now).is_none());
+    }
+
+    #[test]
+    fn roster_reports_input_faults_and_missing_clock_separately() {
+        let now = Instant::now();
+        let backend = BackendView {
+            connection: Connection::Compatible,
+            publication_received_at: now,
+            ..Default::default()
+        };
+        let mut active = station("XF", "active");
+        active.health.processing.failure = None;
+        let mut awaiting = active.clone();
+        awaiting.active_transport_session = None;
+        let mut reconnecting = awaiting.clone();
+        reconnecting.health.transport_link = LinkState::Reconnecting;
+        let mut stopped = awaiting.clone();
+        stopped.health.transport_link = LinkState::Lost;
+        stopped.health.finished = true;
+        let mut processing = stopped.clone();
+        processing.health.processing.failure = Some("authored processing fault".to_owned());
+
+        let check_row = |station, expected| {
+            let monitor = Monitor {
+                schema_version: SCHEMA.to_owned(),
+                stations: vec![station],
+            };
+            let tree = crate::a11y::tree_of(|ui| {
+                assert_eq!(show(ui, &backend, &monitor, now), None);
+            });
+            let labels = tree
+                .nodes
+                .iter()
+                .flat_map(|(_, node)| [node.label(), node.value()])
+                .flatten()
+                .collect::<Vec<_>>();
+            assert!(labels.contains(&expected), "{labels:?}");
+            assert!(labels.contains(&"Unavailable"), "{labels:?}");
+            assert!(!labels.contains(&"Receiving"), "{labels:?}");
+        };
+        check_row(active, "Receipt clock unavailable");
+        check_row(awaiting, "Awaiting input");
+        check_row(reconnecting, "Reconnecting");
+        check_row(processing, "Processing fault");
+        for (category, label) in [
+            (REGIONAL_JOURNAL_BYTE_LIMIT, "Journal byte limit"),
+            (
+                REGIONAL_JOURNAL_FREE_SPACE_RESERVE,
+                "Journal free-space reserve",
+            ),
+            (
+                REGIONAL_JOURNAL_FINALIZATION_UNCONFIRMED,
+                "Journal finalization unconfirmed",
+            ),
+            ("authored transport fault", "Input fault"),
+        ] {
+            let mut fault = stopped.clone();
+            fault.health.failure_category = Some(category.to_owned());
+            check_row(fault, label);
+        }
+        check_row(stopped, "Stopped");
     }
 }

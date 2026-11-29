@@ -33,6 +33,7 @@ use std::sync::Arc;
 use eew_core::{
     ArchiveOrigin, CausalArchiveReplayLimits, NormalizedWaveformRecord, plan_causal_archive_replay,
     run_coverage_watermark_replay_cancellable,
+    run_coverage_watermark_replay_cancellable_with_pdr_response,
 };
 use eew_detect::recursive_sta_lta::{Config as StaLtaConfig, Detector as StaLtaDetector};
 use eew_ingest::{
@@ -606,18 +607,38 @@ fn run_into<S: crate::replay_schedule::PreparationSchedule>(
         }
     })?;
     let schedule_sha256 = plan.summary().schedule_sha256.clone();
-    let result = run_coverage_watermark_replay_cancellable(
-        plan,
-        prepared.registry,
-        config,
-        limits,
-        cancelled,
-    )
+    let pdr_fixed =
+        descriptor.station_processing == Some(HistoricalStationProcessing::PdrFixedDevelopment);
+    let result = if pdr_fixed {
+        let coefficients = archive.pdr_response().cloned().ok_or_else(|| {
+            BackendError::HistoricalSessionInvalid {
+                reason: "the verified PDR response coefficients are unavailable".to_owned(),
+            }
+        })?;
+        run_coverage_watermark_replay_cancellable_with_pdr_response(
+            plan,
+            prepared.registry,
+            config,
+            limits,
+            coefficients,
+            cancelled,
+        )
+    } else {
+        run_coverage_watermark_replay_cancellable(
+            plan,
+            prepared.registry,
+            config,
+            limits,
+            cancelled,
+        )
+    }
     .map_err(|error| BackendError::HistoricalSessionInvalid {
         reason: format!("the session's records could not be replayed: {error}"),
     })?;
 
-    let mut processor = StationProcessor::new(StationProcessorConfig::unselected(), build_detector)
+    let mut processor = (!pdr_fixed)
+        .then(|| StationProcessor::new(StationProcessorConfig::unselected(), build_detector))
+        .transpose()
         .map_err(station_failed)?;
     let mut scheduled = S::default();
     let mut motion = crate::station_motion::Publisher::new(
@@ -643,6 +664,9 @@ fn run_into<S: crate::replay_schedule::PreparationSchedule>(
         if let Some(publisher) = motion.as_mut() {
             scheduled.extend_products(publisher.observe(&frame)?, cancelled)?;
         }
+        let Some(processor) = &mut processor else {
+            continue;
+        };
         let created_utc = frame.summary().processing_completed_at_utc;
         let scheduled_at_ns = offset_ns(session_start_nanos, created_utc.unix_nanos());
         // Historical replay has no measured wall-runtime station latency. Its
@@ -769,10 +793,14 @@ fn run_into<S: crate::replay_schedule::PreparationSchedule>(
             candidates,
             picks,
             warning_capability: false,
-            qualification: concat!(
-                "experimental historical scientific replay only; no detector selection, ",
-                "warning capability, live latency, or operational qualification",
-            ),
+            qualification: if pdr_fixed {
+                "Experimental historical station motion. Detection disabled. Warning capability disabled."
+            } else {
+                concat!(
+                    "experimental historical scientific replay only; no detector selection, ",
+                    "warning capability, live latency, or operational qualification",
+                )
+            },
         },
     })
 }
@@ -948,6 +976,9 @@ pub(crate) fn detector_input_config(
         }
         Some(HistoricalStationProcessing::RpvPhaseSlopeDevelopment) => {
             eew_core::ResponseCorrectionProfile::RpvPhaseSlopeDevelopment
+        }
+        Some(HistoricalStationProcessing::PdrFixedDevelopment) => {
+            eew_core::ResponseCorrectionProfile::PdrFixedDevelopment
         }
     };
     Ok(config.with_response_correction_profile(profile))

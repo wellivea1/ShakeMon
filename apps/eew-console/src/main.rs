@@ -1402,6 +1402,13 @@ impl eframe::App for Console {
         }
         self.reconcile_workspace();
         self.site_ui.reconcile(&self.projected, &self.backend);
+        if self
+            .selected_field
+            .as_ref()
+            .is_some_and(field_ui::Selection::needs_watch_refresh)
+        {
+            self.refresh_watch_field(ctx, display_now, client::now_timestamp().ok());
+        }
         if self.projected.jma_bulletin().is_none() {
             self.selected_jma_station.clear();
         }
@@ -2062,14 +2069,7 @@ impl Console {
                             console.backend.mode.is_some()
                                 && (replay_clock_stale || !console.backend.connection.is_current()),
                         ) {
-                            console.view = View::Map;
-                            console.tab = SideTab::Inspect;
-                            console.inspector_visible = true;
-                            console.selected_motion = None;
-                            console.selected_station_observation = None;
-                            console.selected_field = Some(field);
-                            console.field_pinned = None;
-                            console.pinned = None;
+                            console.open_field_inspector(field);
                         }
                     }),
                     View::Products => self.padded_scroll(ui, "products", |console, ui| {

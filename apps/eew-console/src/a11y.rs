@@ -290,6 +290,18 @@ mod tests {
                 ],
                 serde_json::json!({"reason":"outside_registered_rpv_phase_slope_response"}),
             ),
+            (
+                "pdr_fixed_development",
+                "FDSN:CI_PDR__H_H_Z",
+                240,
+                210,
+                240,
+                [
+                    "pdr fixed response (experimental)",
+                    "disabled for this response profile",
+                ],
+                serde_json::Value::Null,
+            ),
         ] {
             let withheld = observed - corrected;
             let reasons = if native_reason.is_null() {

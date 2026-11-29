@@ -5,9 +5,11 @@ use crate::{
     projection::Projected,
     theme::{field, note, section},
 };
+use eew_backend::site::policy::current::{CurrentSiteDecisionStatus, DirectMotionParent};
+use eew_domain::ContentHash;
 use eew_products::{
     arrival::ArrivalField,
-    direct_motion::DirectMotionNowcast,
+    direct_motion::{DirectMotionNowcast, MotionMeasure},
     geometry::GeoPoint,
     grid::Grid,
     ground_motion::{CellQuality, GroundMotionGrid},
@@ -108,6 +110,14 @@ pub(crate) struct Selection {
     id: String,
     field_origin: Option<OpaqueId>,
     original: Option<EventField>,
+    watch: Option<WatchField>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WatchField {
+    parent: DirectMotionParent,
+    cut_sha256: ContentHash,
+    current: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,6 +133,7 @@ impl Selection {
             id,
             field_origin: None,
             original: None,
+            watch: None,
         }
     }
 
@@ -131,6 +142,7 @@ impl Selection {
             id: id.to_owned(),
             field_origin: Some(field_origin.clone()),
             original: None,
+            watch: None,
         }
     }
 
@@ -149,7 +161,56 @@ impl Selection {
                 source_revision,
                 field_revision,
             }),
+            watch: None,
         })
+    }
+
+    pub(crate) fn from_watch(
+        projected: &Projected,
+        parent: &DirectMotionParent,
+    ) -> Option<(Self, MotionMeasure)> {
+        let (admitted, cut_sha256) = watch_motion_binding(projected)?;
+        if admitted != parent {
+            return None;
+        }
+        let grid = projected.direct_nowcasts().iter().find(|grid| {
+            grid.product_id == parent.product_id && grid.revision == parent.revision
+        })?;
+        let id = &grid.payload.product_id;
+        (projected.current_field_origin(id) == Some((&parent.product_id, parent.revision))).then(
+            || {
+                (
+                    Self {
+                        id: id.clone(),
+                        field_origin: Some(parent.product_id.clone()),
+                        original: None,
+                        watch: Some(WatchField {
+                            parent: parent.clone(),
+                            cut_sha256,
+                            current: true,
+                        }),
+                    },
+                    grid.payload.measure,
+                )
+            },
+        )
+    }
+
+    pub(crate) fn needs_watch_refresh(&self) -> bool {
+        self.watch.as_ref().is_some_and(|watch| watch.current)
+    }
+
+    pub(crate) fn has_current_watch_binding(&self, projected: &Projected) -> bool {
+        self.watch.as_ref().is_some_and(|watch| {
+            watch.current
+                && watch_motion_binding(projected) == Some((&watch.parent, watch.cut_sha256))
+        })
+    }
+
+    pub(crate) fn withhold_watch(&mut self) {
+        if let Some(watch) = &mut self.watch {
+            watch.current = false;
+        }
     }
 
     pub(crate) fn id(&self) -> &str {
@@ -184,10 +245,27 @@ impl Selection {
             || self.original.as_ref().is_some_and(|original| {
                 revision != original.field_revision || !original.matches(projected, field)
             })
+            || self.watch.as_ref().is_some_and(|watch| {
+                revision != watch.parent.revision
+                    || !matches!(field, NativeField::Direct(_))
+                    || !self.has_current_watch_binding(projected)
+            })
         {
             return None;
         }
         Some(field)
+    }
+}
+
+fn watch_motion_binding(projected: &Projected) -> Option<(&DirectMotionParent, ContentHash)> {
+    match &projected.current_site_decision()?.status {
+        CurrentSiteDecisionStatus::Active {
+            parent, cut_sha256, ..
+        }
+        | CurrentSiteDecisionStatus::EvaluatedBelowThreshold {
+            parent, cut_sha256, ..
+        } => Some((parent, *cut_sha256)),
+        _ => None,
     }
 }
 
@@ -359,6 +437,13 @@ pub(super) fn prediction_current(
 fn unavailable(ui: &mut egui::Ui, projected: &Projected, selection: &Selection) {
     let id = selection.id();
     field(ui, "Product", id);
+    if selection.watch.is_some() {
+        note(
+            ui,
+            "The original Watch decision evidence is no longer current. Open the current assessment from Watch Details.",
+        );
+        return;
+    }
     if let Some(original) = &selection.original {
         field(
             ui,

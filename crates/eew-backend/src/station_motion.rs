@@ -391,6 +391,9 @@ impl Publisher {
             Some(HistoricalStationProcessing::RpvPhaseSlopeDevelopment) => {
                 StationMotionObserver::for_rpv_phase_slope_response(config.maximum_groups)
             }
+            Some(HistoricalStationProcessing::PdrFixedDevelopment) => {
+                StationMotionObserver::for_pdr_fixed_response(config.maximum_groups)
+            }
             _ => StationMotionObserver::new(config.maximum_groups),
         }
         .map_err(failed)?;
@@ -807,6 +810,32 @@ pub(crate) fn native_window(
         LineageKind::Model,
         eew_core::STATION_MOTION_IDENTITY,
     )?];
+    if let Some(design) = frame
+        .response_correction()
+        .summary()
+        .channels
+        .iter()
+        .filter_map(|channel| channel.design.as_ref())
+        .find_map(|design| match &design.implementation {
+            eew_core::ResponseCorrectionImplementation::PdrFixed { design } => Some(design),
+            _ => None,
+        })
+    {
+        for (artifact, digest) in [
+            (
+                "eew-core/pdr-fixed-development/1.sos",
+                design.original_sos_sha256,
+            ),
+            (
+                "eew-core/pdr-fixed-development/1.fir",
+                design.original_residual_fir_sha256,
+            ),
+        ] {
+            let mut reference = crate::scenario::lineage(LineageKind::Model, artifact)?;
+            reference.sha256 = Some(Sha256Hex::from_content_hash(digest));
+            lineage.push(reference);
+        }
+    }
     for input in &value.inputs {
         let mut reference = crate::scenario::lineage(
             LineageKind::ProviderObject,

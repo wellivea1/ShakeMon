@@ -4,7 +4,7 @@
 use eew_products::ProductError;
 mod field;
 mod footprint;
-pub use field::{predict_field, predict_point};
+pub use field::{matches_point_prediction, predict_field, predict_point, validate_field_values};
 pub use footprint::resolve_field_config;
 
 pub use eew_products::source_prediction::{

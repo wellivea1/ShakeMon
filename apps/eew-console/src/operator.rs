@@ -955,16 +955,11 @@ impl Console {
                 });
             });
     }
-    fn alert_state(
+    fn watch_publication_time(
         &mut self,
-        ctx: &egui::Context,
         now: Instant,
         wall: Option<ProtocolTimestamp>,
-    ) -> Summary {
-        let shareable = self
-            .screenshot
-            .as_ref()
-            .is_some_and(crate::screenshot::Capture::omits_private_sites);
+    ) -> Option<crate::client::SitePublicationTime> {
         let cut = self
             .projected
             .current_site_decision()
@@ -981,11 +976,58 @@ impl Console {
             .as_deref()
             .zip(cut)
             .filter(|_| self.backend.connection.is_current());
-        let site = self.operator.site_time.preserve(
+        self.operator.site_time.preserve(
             scope,
             wall,
             self.backend.site_publication_time_at(now, wall),
-        );
+        )
+    }
+
+    pub(super) fn refresh_watch_field(
+        &mut self,
+        ctx: &egui::Context,
+        now: Instant,
+        wall: Option<ProtocolTimestamp>,
+    ) {
+        let Some(field) = self.selected_field.as_ref() else {
+            return;
+        };
+        if !field.needs_watch_refresh() {
+            return;
+        }
+        let bound = field.has_current_watch_binding(&self.projected);
+        let remaining = if bound
+            && self.backend.connection.is_current()
+            && self.backend.mode == Some(BackendMode::LiveShadow)
+            && !self.capture_omits_private_sites()
+        {
+            let site = self.watch_publication_time(now, wall);
+            current_site_summary(
+                &self.backend,
+                &self.projected,
+                self.site_ui.selected_site_id(),
+                WatchTime { now, site },
+            )
+            .and_then(|summary| summary.repaint_after)
+        } else {
+            None
+        };
+        if let Some(delay) = remaining {
+            ctx.request_repaint_after(delay);
+        } else if let Some(field) = self.selected_field.as_mut() {
+            field.withhold_watch();
+            self.field_pinned = None;
+        }
+    }
+
+    fn alert_state(
+        &mut self,
+        ctx: &egui::Context,
+        now: Instant,
+        wall: Option<ProtocolTimestamp>,
+    ) -> Summary {
+        let shareable = self.capture_omits_private_sites();
+        let site = self.watch_publication_time(now, wall);
         let summary = summary(
             &self.backend,
             &self.projected,
@@ -1151,7 +1193,7 @@ impl Console {
         crate::setup::display_test(ui, &mut self.operator.monitor_test);
     }
 
-    fn site_decision_details(&self, ui: &mut Ui) {
+    fn site_decision_details(&mut self, ui: &mut Ui) {
         let Some(view) = self.projected.current_site_decision() else {
             return;
         };
@@ -1199,6 +1241,7 @@ impl Console {
                 ),
             );
         }
+        theme::stacked_field(ui, "Committed cut SHA-256", &cut.to_hex());
         if let Some((parent, expiry)) = motion {
             theme::stacked_field(
                 ui,
@@ -1206,8 +1249,31 @@ impl Console {
                 &format!("{} · revision {}", parent.product_id, parent.revision),
             );
             theme::stacked_field(ui, "Recorded validity limit UTC (ns)", &expiry.to_string());
+            if let Some((field, measure)) = field_ui::Selection::from_watch(&self.projected, parent)
+            {
+                if let CurrentSiteDecisionStatus::EvaluatedBelowThreshold {
+                    score,
+                    issue_score,
+                    ..
+                } = &view.status
+                {
+                    theme::stacked_field(
+                        ui,
+                        &format!("Evaluated site {}", measure.label()),
+                        &format!("{score:.6e} {}", measure.units()),
+                    );
+                    theme::stacked_field(
+                        ui,
+                        &format!("{} issue threshold", measure.label()),
+                        &format!("{issue_score:.6e} {}", measure.units()),
+                    );
+                }
+                if ui.button("Inspect original motion field").clicked() {
+                    self.open_field_inspector(field);
+                    self.operator.details = false;
+                }
+            }
         }
-        theme::stacked_field(ui, "Committed cut SHA-256", &cut.to_hex());
     }
 
     fn watch_tools(&mut self, ui: &mut Ui) {
@@ -2050,6 +2116,43 @@ mod tests {
         elapsed_since_cut: Duration,
         details_open: bool,
     ) -> String {
+        let (ctx, mut console, now, wall) = watch_card_fixture(
+            root,
+            backend,
+            selected_site,
+            elapsed_since_cut,
+            details_open,
+        );
+        let mut text = String::new();
+        for _ in 0..2 {
+            let frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 560.))),
+                    ..Default::default()
+                },
+                |ctx| console.watch_card_at(ctx, now, wall),
+            );
+            if let Some(tree) = frame.platform_output.accesskit_update {
+                for text_value in tree
+                    .nodes
+                    .iter()
+                    .flat_map(|(_, node)| node.label().into_iter().chain(node.value()))
+                {
+                    text.push_str(text_value);
+                    text.push('\n');
+                }
+            }
+        }
+        text
+    }
+
+    fn watch_card_fixture(
+        root: &std::path::Path,
+        backend: BackendView,
+        selected_site: Option<&OpaqueId>,
+        elapsed_since_cut: Duration,
+        details_open: bool,
+    ) -> (egui::Context, Console, Instant, Option<ProtocolTimestamp>) {
         let ctx = egui::Context::default();
         crate::install_fonts(&ctx);
         crate::apply_theme(&ctx);
@@ -2080,27 +2183,7 @@ mod tests {
                 .site_ui
                 .select_for_capture(&console.projected, site.as_str(), "", false);
         }
-        let mut text = String::new();
-        for _ in 0..2 {
-            let frame = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 560.))),
-                    ..Default::default()
-                },
-                |ctx| console.watch_card_at(ctx, now, wall),
-            );
-            if let Some(tree) = frame.platform_output.accesskit_update {
-                for text_value in tree
-                    .nodes
-                    .iter()
-                    .flat_map(|(_, node)| node.label().into_iter().chain(node.value()))
-                {
-                    text.push_str(text_value);
-                    text.push('\n');
-                }
-            }
-        }
-        text
+        (ctx, console, now, wall)
     }
 
     #[test]
@@ -2682,9 +2765,114 @@ mod tests {
             revised_view.profile_id.clone(),
             format!("{} · revision {}", parent.product_id, parent.revision),
             cut_sha256.to_hex(),
+            "Inspect original motion field".to_owned(),
         ] {
             assert!(details.contains(&evidence), "{evidence}: {details}");
         }
+        let (ctx, mut console, now, wall) = watch_card_fixture(
+            root.path(),
+            update.clone(),
+            Some(&site),
+            Duration::ZERO,
+            true,
+        );
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 560.))),
+            ..Default::default()
+        };
+        let mut button = None;
+        for _ in 0..2 {
+            let output = ctx.run(input.clone(), |ctx| console.watch_card_at(ctx, now, wall));
+            if let Some(tree) = output.platform_output.accesskit_update {
+                button = tree
+                    .nodes
+                    .iter()
+                    .find_map(|(id, node)| {
+                        (node.label() == Some("Inspect original motion field")).then_some(*id)
+                    })
+                    .or(button);
+            }
+        }
+        input.events.push(egui::Event::AccessKitActionRequest(
+            accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target: button.ok_or("Watch motion inspection button")?,
+                data: None,
+            },
+        ));
+        let _frame = ctx.run(input, |ctx| console.watch_card_at(ctx, now, wall));
+        assert!(console.view == View::Map && console.inspector_visible);
+        assert!(!console.operator.details && console.field_pinned.is_none());
+        let selection = console
+            .selected_field
+            .as_ref()
+            .ok_or("Watch map inspection")?;
+        let Some(field_ui::NativeField::Direct(grid)) = selection.resolve(&update_projection)
+        else {
+            return Err("expected the admitted original motion field".into());
+        };
+        assert_eq!(grid.revision, parent.revision.get());
+        let manual_field = field_ui::Selection::product(grid.product_id.clone());
+        let cell = grid.config.grid.cell_center(0, 0)?;
+        let only_science = update
+            .products
+            .iter()
+            .filter(|e| e.product_id.as_str() != current::PRODUCT_ID)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(
+            selection
+                .resolve(&Projected::from_envelopes(&only_science))
+                .is_none()
+        );
+        let mut next_cut = update.products.to_vec();
+        let decision = next_cut
+            .iter_mut()
+            .find(|e| e.product_id.as_str() == current::PRODUCT_ID)
+            .ok_or("watch decision product")?;
+        decision.payload["status"]["cut_sha256"] =
+            serde_json::to_value(eew_domain::ContentHash::from_bytes([0xa5; 32]))?;
+        let next_cut = Projected::from_envelopes(&next_cut);
+        assert!(next_cut.current_site_decision().is_some());
+        assert!(selection.resolve(&next_cut).is_none());
+        let wall = wall.ok_or("observed test wall clock")?;
+        let silent_ns = i64::try_from(current::PUBLICATION_TIMEOUT.as_nanos())?;
+        let silent_wall = ProtocolTimestamp::from_utc(eew_domain::UtcTimestamp::from_unix_nanos(
+            wall.unix_nanos()
+                .checked_add(silent_ns)
+                .ok_or("wall clock overflow")?,
+        )?);
+        console.view = View::Watch;
+        console.operator.watch_science = true;
+        console.field_pinned = Some(cell);
+        let _frame = ctx.run(egui::RawInput::default(), |ctx| {
+            console.refresh_watch_field(ctx, now + current::PUBLICATION_TIMEOUT, Some(silent_wall));
+        });
+        assert!(console.field_pinned.is_none());
+        assert!(
+            console
+                .selected_field
+                .as_ref()
+                .is_some_and(|field| field.resolve(&console.projected).is_none())
+        );
+        console.view = View::Map;
+        let after_silence = crate::a11y::tree_of(|ui| console.inspector_panel(ui))
+            .nodes
+            .into_iter()
+            .flat_map(|(_, node)| {
+                [
+                    node.label().map(str::to_owned),
+                    node.value().map(str::to_owned),
+                ]
+            })
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            after_silence.contains("original Watch decision evidence is no longer current"),
+            "{after_silence}"
+        );
+        assert!(manual_field.resolve(&console.projected).is_some());
         for (backend, revision) in [
             (issue, initial.identity.revision),
             (update.clone(), revised.identity.revision),
@@ -2843,10 +3031,11 @@ mod tests {
                 assert_eq!(record, earlier);
             }
             original = Some(record.clone());
-            let card = watch_card_text(root.path(), backend, Some(&site), Duration::ZERO);
+            let card = watch_card_readback(root.path(), backend, Some(&site), Duration::ZERO, true);
             let state = format!("Site decision · {:?}", record.state);
             assert!(card.contains(&state), "{card}");
             assert!(!card.contains("Active site decision"), "{card}");
+            assert!(!card.contains("Inspect original motion field"), "{card}");
         }
         Ok(())
     }
@@ -2862,6 +3051,8 @@ mod tests {
         let view = projected.current_site_decision().ok_or("bound quiet cut")?;
         let CurrentSiteDecisionStatus::EvaluatedBelowThreshold {
             parent,
+            score,
+            issue_score,
             valid_until_monotonic,
             ..
         } = &view.status
@@ -2872,6 +3063,21 @@ mod tests {
         let text = watch_card_text(root.path(), backend.clone(), site, Duration::ZERO);
         assert!(text.contains("Site evaluated below threshold"), "{text}");
         assert!(text.contains("Selected site · observed motion"), "{text}");
+        let details = watch_card_readback(root.path(), backend.clone(), site, Duration::ZERO, true);
+        let (_, measure) =
+            field_ui::Selection::from_watch(&projected, parent).ok_or("original motion measure")?;
+        assert!(
+            details.contains(&format!("Evaluated site {}", measure.label())),
+            "{details}"
+        );
+        assert!(
+            details.contains(&format!("{score:.6e} {}", measure.units())),
+            "{details}"
+        );
+        assert!(
+            details.contains(&format!("{issue_score:.6e} {}", measure.units())),
+            "{details}"
+        );
         let silent = watch_card_text(
             root.path(),
             backend.clone(),

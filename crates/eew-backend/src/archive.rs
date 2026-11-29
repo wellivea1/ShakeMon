@@ -30,6 +30,7 @@ pub const MAX_RECORDS_PER_OBJECT: usize = 200_000;
 #[derive(Clone, Debug, Default)]
 pub struct ArchiveRead {
     external_phases: Vec<crate::external_phase::HistoricalPhaseInput>,
+    pdr_response: Option<eew_core::PdrResponseCoefficients>,
     /// Runs by canonical source, in file order.
     runs: BTreeMap<String, Vec<SampleRun>>,
     /// The same records, normalized against the session's own StationXML.
@@ -58,6 +59,10 @@ impl ArchiveRead {
     #[must_use]
     pub fn external_phases(&self) -> &[crate::external_phase::HistoricalPhaseInput] {
         &self.external_phases
+    }
+
+    pub(crate) fn pdr_response(&self) -> Option<&eew_core::PdrResponseCoefficients> {
+        self.pdr_response.as_ref()
     }
 
     /// Positions of metadata epochs actually joined to archived records. Both bounds
@@ -205,6 +210,7 @@ pub(crate) fn read_session_cancellable(
     let declared_channels = session.descriptor().channels.clone();
     let mut read = ArchiveRead {
         metadata_refusals: metadata.refusals.clone(),
+        pdr_response: session.pdr_response().cloned(),
         ..ArchiveRead::default()
     };
     for file in session.files_mut() {

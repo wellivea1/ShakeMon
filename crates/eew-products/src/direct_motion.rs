@@ -200,7 +200,7 @@ impl DirectMotionNowcast {
                 .cells
                 .iter()
                 .zip(expected)
-                .any(|(actual, expected)| !same_cell(actual, &expected))
+                .any(|(actual, expected)| !matches_computed_cell(actual, &expected))
         {
             return Err(invalid(
                 "values/support/age must match the declared original inputs",
@@ -381,7 +381,10 @@ fn digest(value: &str) -> bool {
 fn invalid(reason: &'static str) -> ProductError {
     ProductError::invalid("direct motion nowcast", reason)
 }
-fn same_cell(actual: &NowcastCell, expected: &NowcastCell) -> bool {
+/// Compare an original nowcast cell with the result of the same operator at
+/// the target, allowing portable floating-point rounding.
+#[must_use]
+pub fn matches_computed_cell(actual: &NowcastCell, expected: &NowcastCell) -> bool {
     let same = |a: Option<f64>, b: Option<f64>| match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => {

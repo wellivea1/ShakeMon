@@ -372,7 +372,7 @@ impl Cut {
             .filter_map(Record::source_reference)
             .collect::<BTreeMap<_, _>>();
         for product in &mut products {
-            product.bind_archived_p(&sources, query.processing);
+            product.bind_archived_arrival(&sources, query.processing);
         }
         Ok(Self {
             result_sha: query.result_sha,
@@ -414,27 +414,30 @@ enum Detail {
 struct RecordedArrival {
     field: ArrivalField,
     timing: Option<LiveSourceTiming>,
-    inspection: Option<ArchivedPInspection>,
+    inspection: Option<ArchivedArrivalInspection>,
 }
 
 #[derive(Default)]
-struct ArchivedPInspection {
+struct ArchivedArrivalInspection {
     held: Option<GeoPoint>,
 }
 
-impl ArchivedPInspection {
+impl ArchivedArrivalInspection {
     fn show(&mut self, ui: &mut Ui, field: &ArrivalField) {
-        ui.strong("Archived P geographic inspection");
+        ui.strong(match field.phase {
+            Phase::P => "Archived P geographic inspection",
+            Phase::S => "Archived S geographic inspection",
+        });
         let original = NativeField::Arrival(field);
         native_cell_picker(ui, original, &mut self.held);
-        self.draw_grid(ui, original);
+        self.draw_grid(ui, field);
         if let Some(held) = &self.held {
             inspect_native_field(ui, original, Some(held), None, false, true);
         }
     }
 
-    fn draw_grid(&mut self, ui: &mut Ui, original: NativeField<'_>) {
-        let grid = original.grid();
+    fn draw_grid(&mut self, ui: &mut Ui, field: &ArrivalField) {
+        let grid = &field.grid;
         let (frame, response) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), 170.0),
             egui::Sense::click(),
@@ -447,7 +450,7 @@ impl ArchivedPInspection {
             return;
         };
         ui.ctx().accesskit_node_builder(response.id, |node| {
-            node.set_label("Archived P geographic grid");
+            node.set_label(format!("Archived {} geographic grid", field.phase.label()));
         });
         if response.clicked()
             && let Some(point) = response.interact_pointer_pos()
@@ -548,7 +551,11 @@ impl Record {
         })
     }
 
-    fn bind_archived_p(&mut self, sources: &BTreeMap<String, LiveSourceTiming>, processing: u64) {
+    fn bind_archived_arrival(
+        &mut self,
+        sources: &BTreeMap<String, LiveSourceTiming>,
+        processing: u64,
+    ) {
         let Detail::Arrival(arrival) = &mut self.detail else {
             return;
         };
@@ -558,8 +565,7 @@ impl Record {
                 && timing.published_monotonic.nanos() <= processing
                 && processing < timing.expiry_monotonic.nanos()
         });
-        let eligible = field.phase == Phase::P
-            && self.envelope.lifecycle.is_current()
+        let eligible = self.envelope.lifecycle.is_current()
             && field.schema_version == ArrivalField::SCHEMA
             && field.product_id == self.envelope.product_id.as_str()
             && field.validate().is_ok()
@@ -568,7 +574,7 @@ impl Record {
                 reference.kind == LineageKind::Product
                     && reference.id.as_str() == field.source_revision_id
             });
-        arrival.inspection = eligible.then(ArchivedPInspection::default);
+        arrival.inspection = eligible.then(ArchivedArrivalInspection::default);
     }
 
     fn show(&mut self, ui: &mut Ui) {
@@ -625,7 +631,7 @@ impl Record {
                     field(ui, "Velocity model", &arrival.field.velocity_model_id);
                     if let Some(inspection) = &mut arrival.inspection {
                         inspection.show(ui, &arrival.field);
-                    } else if arrival.field.phase == Phase::P && envelope.lifecycle.is_current() {
+                    } else if envelope.lifecycle.is_current() {
                         note(
                             ui,
                             "Archived geographic inspection unavailable for this cut.",
@@ -734,6 +740,19 @@ mod tests {
     #[ignore = "requires the retained sealed run, native inspector receipt and local eewd binary"]
     async fn sealed_archive_p_geography_uses_the_exact_recorded_cut()
     -> Result<(), Box<dyn std::error::Error>> {
+        verify_sealed_arrival_geography(Phase::P).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the retained sealed run, native inspector receipt and local eewd binary"]
+    async fn sealed_archive_s_geography_uses_the_exact_recorded_cut()
+    -> Result<(), Box<dyn std::error::Error>> {
+        verify_sealed_arrival_geography(Phase::S).await
+    }
+
+    async fn verify_sealed_arrival_geography(
+        phase: Phase,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         use sha2::{Digest, Sha256};
 
         let run = PathBuf::from(std::env::var_os("EEW_SEALED_ARCHIVE_P_RUN").ok_or("sealed run")?);
@@ -771,8 +790,12 @@ mod tests {
         )?;
         let original = raw["products"]
             .as_array()
-            .and_then(|products| products.iter().find(|p| p["payload"]["phase"] == "P"))
-            .ok_or("original P envelope")?;
+            .and_then(|products| {
+                products
+                    .iter()
+                    .find(|p| p["payload"]["phase"] == phase.label())
+            })
+            .ok_or("original phase envelope")?;
         let mut cut = tokio::time::timeout(READ_DEADLINE, inspect_with(&daemon, &active)).await??;
         assert_eq!(cut.ordinal, active.ordinal.ok_or("selected ordinal")?);
         let sources = cut
@@ -786,15 +809,21 @@ mod tests {
             .find(|record| {
                 original["product_id"].as_str() == Some(record.envelope.product_id.as_str())
             })
-            .ok_or("bound original P envelope")?;
+            .ok_or("bound original phase envelope")?;
         assert_eq!(
             original["revision"].as_u64(),
             Some(record.envelope.revision.get())
         );
         let Detail::Arrival(arrival) = &mut record.detail else {
-            return Err("expected original P arrival".into());
+            return Err("expected original phase arrival".into());
         };
-        let inspection = arrival.inspection.as_mut().ok_or("P geography admission")?;
+        let raw_body = &original["payload"];
+        assert_eq!(arrival.field.phase, phase);
+        assert_eq!(serde_json::to_value(&arrival.field.grid)?, raw_body["grid"]);
+        let inspection = arrival
+            .inspection
+            .as_mut()
+            .ok_or("phase geography admission")?;
         inspection.held = Some(arrival.field.grid.cell_center(0, 0)?);
         let rendered = crate::a11y::tree_of(|ui| inspection.show(ui, &arrival.field));
         let text = rendered
@@ -803,7 +832,6 @@ mod tests {
             .flat_map(|(_, node)| node.label().into_iter().chain(node.value()))
             .collect::<Vec<_>>()
             .join(" ");
-        let raw_body = &original["payload"];
         let cell = |surface: &str| raw_body[surface][0].as_f64().ok_or("original cell value");
         let expected = format!(
             "{:.6} / {:.6} / {:.6} s; original field epoch",
@@ -811,19 +839,40 @@ mod tests {
             cell("nominal_s")?,
             cell("latest_s")?
         );
+        let grid_label = format!("Archived {} geographic grid", phase.label());
+        let reference_only = format!("{} conditional reference; no countdown", phase.label());
         for value in [
-            "Archived P geographic grid",
+            grid_label.as_str(),
             "r000c000 · index 0 · held",
             raw_body["source_revision_id"]
                 .as_str()
                 .ok_or("original source reference")?,
-            &expected,
+            expected.as_str(),
+            reference_only.as_str(),
         ] {
             assert!(text.contains(value), "{value}: {text}");
         }
         record.envelope.lineage.clear();
-        record.bind_archived_p(&sources, active.processing);
+        record.bind_archived_arrival(&sources, active.processing);
         assert!(matches!(&record.detail, Detail::Arrival(arrival) if arrival.inspection.is_none()));
+        let other = cut
+            .products
+            .iter()
+            .find_map(|record| match &record.detail {
+                Detail::Arrival(arrival) if arrival.field.phase != phase => Some(arrival),
+                _ => None,
+            })
+            .ok_or("other original phase")?;
+        assert_ne!(
+            other.field.nominal_s[0].to_bits(),
+            cell("nominal_s")?.to_bits()
+        );
+        assert!(
+            other
+                .inspection
+                .as_ref()
+                .is_some_and(|inspection| inspection.held.is_none())
+        );
 
         let mut ambiguous = query_for("active")?;
         ambiguous.ordinal = None;
@@ -840,7 +889,7 @@ mod tests {
             .find(|record| {
                 original["product_id"].as_str() == Some(record.envelope.product_id.as_str())
             })
-            .ok_or("original cancelled P envelope")?;
+            .ok_or("original cancelled phase envelope")?;
         assert_eq!(
             record.envelope.lifecycle,
             eew_protocol::Lifecycle::Cancelled
