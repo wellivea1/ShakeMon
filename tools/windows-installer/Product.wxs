@@ -19,13 +19,10 @@
       <RegistrySearch Id="ReadInstallFolder" Root="HKCU" Key="$(var.VersionRegistryKey)"
                       Name="InstallFolder" Type="raw" Bitness="always64" />
     </Property>
-    <!-- AppSearch keeps a supplied value when its search finds no registry value. -->
-    <SetProperty Id="SAVEDINSTALLFOLDER" Action="ClearSuppliedInstallFolder" Value="[~]"
-                 Before="AppSearch" Sequence="first" />
     <Launch Condition="NOT ALLUSERS" Message="ShakeMon installs for the current user." />
     <Launch Condition="Installed OR NOT SHAKEMON_EXISTING_PRODUCT"
             Message="This ShakeMon runtime version is already installed. Use its original installer for maintenance." />
-    <Launch Condition="NOT Installed OR SAVEDINSTALLFOLDER"
+    <Launch Condition="NOT Installed OR SAVEDINSTALLFOLDER OR SHAKEMON_TARGET_FOLDER"
             Message="ShakeMon could not locate the installed program folder." />
     <InstallUISequence>
       <LaunchConditions After="AppSearch" />
@@ -37,9 +34,9 @@
     <SetProperty Id="INSTALLFOLDER" Action="UseSavedInstallFolder" Value="[SAVEDINSTALLFOLDER]"
                  Before="CostFinalize" Condition="SAVEDINSTALLFOLDER" />
     <SetProperty Id="INSTALLFOLDER" Action="UseRequestedInstallFolder" Value="[SHAKEMON_TARGET_FOLDER]\Versions\$(var.Version)"
-                 Before="CostFinalize" Condition="NOT Installed AND NOT SAVEDINSTALLFOLDER AND SHAKEMON_TARGET_FOLDER" />
+                 Before="CostFinalize" Condition="NOT SAVEDINSTALLFOLDER AND SHAKEMON_TARGET_FOLDER" />
     <SetProperty Id="INSTALLFOLDER" Action="UseDefaultInstallFolder" Value="[LocalAppDataFolder]Programs\ShakeMon\Versions\$(var.Version)"
-                 Before="CostFinalize" Condition="NOT Installed AND NOT SAVEDINSTALLFOLDER AND NOT SHAKEMON_TARGET_FOLDER" />
+                 Before="CostFinalize" Condition="NOT SAVEDINSTALLFOLDER AND NOT SHAKEMON_TARGET_FOLDER" />
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="INSTALLFOLDER" Name="$(var.Version)">
