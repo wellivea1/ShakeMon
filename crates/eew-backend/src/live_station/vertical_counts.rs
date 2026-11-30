@@ -624,7 +624,7 @@ impl Station {
                         valid_samples_offered,
                         &diagnostics,
                         outcome.held_quiet_detector(),
-                        outcome.detector_progress(),
+                        diagnostics.detector_progress,
                     )
                 } else {
                     None

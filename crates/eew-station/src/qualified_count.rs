@@ -233,6 +233,9 @@ pub struct QualifiedCountDetectorDiagnostics {
     pub first_test_offset_in_valid_suffix: Option<usize>,
     pub peak_tested_ratio: Option<f64>,
     pub max_samples_since_detector_reset: u64,
+    /// Detector startup after the frame committed. Not journaled.
+    #[serde(skip)]
+    pub detector_progress: Option<QualifiedCountDetectorProgress>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -240,7 +243,6 @@ pub struct QualifiedCountFrameOutcome {
     candidates: Vec<DetectionCandidate>,
     resets: Vec<QualifiedCountStationResetReason>,
     held_quiet_detector: bool,
-    detector_progress: Option<QualifiedCountDetectorProgress>,
 }
 
 /// Detector startup after the frame committed: samples since the last reset
@@ -262,12 +264,6 @@ impl QualifiedCountFrameOutcome {
     #[must_use]
     pub const fn held_quiet_detector(&self) -> bool {
         self.held_quiet_detector
-    }
-
-    /// Startup of the station's detector after this frame, when one exists.
-    #[must_use]
-    pub const fn detector_progress(&self) -> Option<QualifiedCountDetectorProgress> {
-        self.detector_progress
     }
 
     #[must_use]
@@ -412,7 +408,7 @@ where
         QualifiedCountStationError,
     > {
         let mut diagnostics = QualifiedCountDetectorDiagnostics::default();
-        let mut outcome = self.observe_using(frame, clock, |detector, value, eligibility| {
+        let outcome = self.observe_using(frame, clock, |detector, value, eligibility| {
             let mut tested = false;
             let step = detector.observe_with_trigger_test(value, eligibility, |ratio| {
                 diagnostics
@@ -437,7 +433,7 @@ where
                 .max(detector.samples_seen());
             step
         })?;
-        outcome.detector_progress = frame.summary().basis.as_ref().and_then(|basis| {
+        diagnostics.detector_progress = frame.summary().basis.as_ref().and_then(|basis| {
             let key = StationKey {
                 provider: basis.waveform_provider_id.clone(),
                 canonical_source: basis.canonical_source.clone(),

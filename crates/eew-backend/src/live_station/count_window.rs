@@ -201,7 +201,6 @@ impl Observation {
             && self.opening_tests <= self.samples_offered
             && self.detector_samples_since_reset.is_some()
                 == self.detector_startup_samples.is_some()
-            && self.detector_startup_samples != Some(0)
     }
 
     const fn has_progress(&self) -> bool {
@@ -573,7 +572,8 @@ mod tests {
         assert!(details(DETAILS_SCHEMA, both).valid());
         assert!(details(DETAILS_SCHEMA, none).valid());
         assert!(!details(DETAILS_SCHEMA, (Some(482), None)).valid());
-        assert!(!details(DETAILS_SCHEMA, (Some(0), Some(0))).valid());
+        // A detector configured without warmup reports zero startup samples.
+        assert!(details(DETAILS_SCHEMA, (Some(0), Some(0))).valid());
         let v2 = details(DETAILS_SCHEMA, both);
         assert_eq!(v2.observations().schema_version, SCHEMA);
         assert!(v2.observations().valid());
