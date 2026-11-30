@@ -240,6 +240,15 @@ pub struct QualifiedCountFrameOutcome {
     candidates: Vec<DetectionCandidate>,
     resets: Vec<QualifiedCountStationResetReason>,
     held_quiet_detector: bool,
+    detector_progress: Option<QualifiedCountDetectorProgress>,
+}
+
+/// Detector startup after the frame committed: samples since the last reset
+/// against the samples the detector needs before it tests for onsets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct QualifiedCountDetectorProgress {
+    pub samples_since_reset: u64,
+    pub startup_samples: u64,
 }
 
 impl QualifiedCountFrameOutcome {
@@ -253,6 +262,12 @@ impl QualifiedCountFrameOutcome {
     #[must_use]
     pub const fn held_quiet_detector(&self) -> bool {
         self.held_quiet_detector
+    }
+
+    /// Startup of the station's detector after this frame, when one exists.
+    #[must_use]
+    pub const fn detector_progress(&self) -> Option<QualifiedCountDetectorProgress> {
+        self.detector_progress
     }
 
     #[must_use]
@@ -397,7 +412,7 @@ where
         QualifiedCountStationError,
     > {
         let mut diagnostics = QualifiedCountDetectorDiagnostics::default();
-        let outcome = self.observe_using(frame, clock, |detector, value, eligibility| {
+        let mut outcome = self.observe_using(frame, clock, |detector, value, eligibility| {
             let mut tested = false;
             let step = detector.observe_with_trigger_test(value, eligibility, |ratio| {
                 diagnostics
@@ -422,6 +437,18 @@ where
                 .max(detector.samples_seen());
             step
         })?;
+        outcome.detector_progress = frame.summary().basis.as_ref().and_then(|basis| {
+            let key = StationKey {
+                provider: basis.waveform_provider_id.clone(),
+                canonical_source: basis.canonical_source.clone(),
+            };
+            self.stations
+                .get(&key)
+                .map(|station| QualifiedCountDetectorProgress {
+                    samples_since_reset: station.detector.samples_seen(),
+                    startup_samples: station.detector.warmup_samples(),
+                })
+        });
         Ok((outcome, diagnostics))
     }
 }

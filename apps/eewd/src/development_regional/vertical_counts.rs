@@ -330,7 +330,7 @@ mod tests {
                 );
                 if let super::WindowChange::Completed(batch) = &report.window {
                     for window in std::iter::once(&batch.latest).chain(&batch.earlier_refusals) {
-                        dispositions.push(serde_json::to_value(&window.disposition)?);
+                        dispositions.push(serde_json::to_value(window)?);
                     }
                 }
             }
@@ -422,9 +422,39 @@ mod tests {
                     .ends_with("-> eew-station/qualified-count-frame-to-candidate/7"))
         );
         assert_eq!(held_summary["counters"]["held_quiet_frames"], 1);
+        // Detector startup after each authored second's completed window.
+        let progress = |windows: &[serde_json::Value], second: i64| {
+            let window = windows
+                .iter()
+                .rev()
+                .find(|window| {
+                    window["observation"]["start_utc"].as_i64()
+                        == Some(1_484_006_400_000_093_000 + second * 1_000_000_000)
+                })
+                .ok_or(format!("missing window for authored second {second}"))?;
+            Ok::<_, String>((
+                window["observation"]["detector_samples_since_reset"].as_u64(),
+                window["observation"]["detector_startup_samples"].as_u64(),
+            ))
+        };
+        let warm = progress(&original_windows, 29)?;
+        assert!(warm.0 >= Some(1_000) && warm.1 == Some(1_000));
+        // The default reset removes the detector, which then restarts from zero.
+        assert_eq!(progress(&original_windows, 30)?, (None, None));
+        assert_eq!(progress(&original_windows, 31)?, (Some(100), Some(1_000)));
+        // The hold keeps the count across the skipped window and continues.
+        assert_eq!(progress(&held_windows, 29)?, warm);
+        assert_eq!(progress(&held_windows, 30)?, warm);
+        assert_eq!(
+            progress(&held_windows, 31)?,
+            (warm.0.map(|since| since + 100), Some(1_000))
+        );
         // The station monitor's completed window keeps the legacy form by default.
         let withheld = |windows: &[serde_json::Value], value: serde_json::Value| {
-            windows.iter().filter(|window| **window == value).count()
+            windows
+                .iter()
+                .filter(|window| window["disposition"] == value)
+                .count()
         };
         assert_eq!(
             withheld(

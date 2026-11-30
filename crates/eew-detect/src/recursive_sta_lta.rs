@@ -281,6 +281,12 @@ impl Detector {
         self.samples_seen
     }
 
+    /// Samples the long average must see after a reset before it is trusted.
+    #[must_use]
+    pub const fn warmup_samples(&self) -> u64 {
+        self.warmup_samples
+    }
+
     /// Discards the learned state.
     ///
     /// Section 5.1 property 2 requires reset behaviour to be exposed rather

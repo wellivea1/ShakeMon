@@ -125,6 +125,17 @@ fn input_state(
     }
 }
 
+/// Detector startup after the window, when the producer reported it.
+pub(crate) fn detector_startup_text(observation: &Observation) -> Option<String> {
+    let since = observation.detector_samples_since_reset?;
+    let required = observation.detector_startup_samples?;
+    Some(if since < required {
+        format!("Detector startup {since}/{required} samples since reset")
+    } else {
+        format!("Detector started · {since} samples since reset")
+    })
+}
+
 pub(crate) fn count_window_explanation(
     disposition: Option<&Disposition>,
     observation: &Observation,
@@ -253,6 +264,9 @@ pub(crate) fn show(
                             if let Some(explanation) = count_window_explanation(disposition, frame)
                             {
                                 ui.small(explanation);
+                            }
+                            if let Some(startup) = detector_startup_text(frame) {
+                                ui.small(startup);
                             }
                             if let Some(batch) = batch {
                                 if !batch.earlier_refusals.is_empty() {
@@ -541,7 +555,22 @@ mod tests {
             samples_offered: 0,
             warmup_samples: 0,
             opening_tests: 0,
+            detector_samples_since_reset: None,
+            detector_startup_samples: None,
         };
+        assert_eq!(detector_startup_text(&observation), None);
+        let mut startup = observation.clone();
+        startup.detector_samples_since_reset = Some(482);
+        startup.detector_startup_samples = Some(1_000);
+        assert_eq!(
+            detector_startup_text(&startup).as_deref(),
+            Some("Detector startup 482/1000 samples since reset")
+        );
+        startup.detector_samples_since_reset = Some(3_100);
+        assert_eq!(
+            detector_startup_text(&startup).as_deref(),
+            Some("Detector started · 3100 samples since reset")
+        );
         let windows = count_window::Windows {
             schema_version: count_window::SCHEMA.to_owned(),
             lanes: vec![count_window::Lane {

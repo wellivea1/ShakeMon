@@ -221,6 +221,9 @@ fn show_count_window(
             "{} samples offered · {} opening tests",
             frame.samples_offered, frame.opening_tests
         ));
+        if let Some(startup) = crate::station_monitor::detector_startup_text(frame) {
+            ui.label(startup);
+        }
         let batch = projected.regional_count_batch(&lane.canonical_source, frame);
         let disposition = batch.and_then(|batch| batch.latest.disposition.as_ref());
         if let Some(explanation) =

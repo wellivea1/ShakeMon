@@ -505,6 +505,7 @@ impl Station {
         offered: u64,
         diagnostics: &QualifiedCountDetectorDiagnostics,
         detector_held: bool,
+        progress: Option<eew_station::QualifiedCountDetectorProgress>,
     ) -> Option<super::count_window::CompletedWindow> {
         let ownership = &frame.source_ownership;
         let record = window
@@ -538,6 +539,8 @@ impl Station {
             samples_offered: u32::try_from(offered).ok()?,
             warmup_samples: u32::try_from(diagnostics.warmup_samples_after_step).ok()?,
             opening_tests: u32::try_from(diagnostics.opening_threshold_tests).ok()?,
+            detector_samples_since_reset: progress.map(|progress| progress.samples_since_reset),
+            detector_startup_samples: progress.map(|progress| progress.startup_samples),
         };
         Some(super::count_window::CompletedWindow::for_frame(
             observation,
@@ -591,6 +594,7 @@ impl Station {
                         valid_samples_offered,
                         &diagnostics,
                         outcome.held_quiet_detector(),
+                        outcome.detector_progress(),
                     )
                 } else {
                     None
