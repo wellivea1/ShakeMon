@@ -229,6 +229,22 @@ pub fn qualified_count_packet_on_grid(
     let signal = (0..samples)
         .map(|i| scale * ([1, 3, 5, 2, -1, -3, -5, -2][i % 8]))
         .collect();
+    qualified_count_samples_on_grid(channel, second, nanosecond, microseconds, signal, seq)
+}
+
+/// Authored registered PASC MiniSEED 2 input carrying exactly these counts.
+#[allow(
+    dead_code,
+    reason = "only tests that author their own count values use this builder"
+)]
+pub fn qualified_count_samples_on_grid(
+    channel: &str,
+    second: u8,
+    nanosecond: u32,
+    microseconds: i8,
+    signal: Vec<i32>,
+    seq: u64,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut m = MseedRecord::new()
         .with_nslc("CI", "PASC", "00", channel)
         .with_start_time(NanoTime {
