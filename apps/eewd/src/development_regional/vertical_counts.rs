@@ -497,6 +497,17 @@ mod tests {
                         == Some(1_484_006_400_000_093_000 + second * 1_000_000_000)
                 })
                 .ok_or(format!("missing window for authored second {second}"))?;
+            // The trigger accompanies startup progress; a peak needs tests.
+            assert_eq!(
+                window["observation"]["opening_threshold_millis"].as_u64(),
+                window["observation"]["detector_startup_samples"]
+                    .as_u64()
+                    .map(|_| 4_000)
+            );
+            assert_eq!(
+                window["observation"]["peak_tested_ratio_millis"].is_u64(),
+                window["observation"]["opening_tests"].as_u64() > Some(0)
+            );
             Ok::<_, String>((
                 window["observation"]["detector_samples_since_reset"].as_u64(),
                 window["observation"]["detector_startup_samples"].as_u64(),

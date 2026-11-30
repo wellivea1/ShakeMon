@@ -136,6 +136,15 @@ pub(crate) fn detector_startup_text(observation: &Observation) -> Option<String>
     })
 }
 
+/// Largest tested STA/LTA ratio against the opening threshold, when reported.
+pub(crate) fn detector_ratio_text(observation: &Observation) -> Option<String> {
+    let peak = observation.peak_tested_ratio_millis?;
+    let threshold = observation.opening_threshold_millis?;
+    #[expect(clippy::cast_precision_loss, reason = "display of a thousandths ratio")]
+    let (peak, threshold) = (peak as f64 / 1000.0, threshold as f64 / 1000.0);
+    Some(format!("Peak STA/LTA {peak:.2} of {threshold:.2} to open"))
+}
+
 pub(crate) fn count_window_explanation(
     disposition: Option<&Disposition>,
     observation: &Observation,
@@ -267,6 +276,9 @@ pub(crate) fn show(
                             }
                             if let Some(startup) = detector_startup_text(frame) {
                                 ui.small(startup);
+                            }
+                            if let Some(ratio) = detector_ratio_text(frame) {
+                                ui.small(ratio);
                             }
                             if let Some(batch) = batch {
                                 if !batch.earlier_refusals.is_empty() {
@@ -557,6 +569,8 @@ mod tests {
             opening_tests: 0,
             detector_samples_since_reset: None,
             detector_startup_samples: None,
+            peak_tested_ratio_millis: None,
+            opening_threshold_millis: None,
         };
         assert_eq!(detector_startup_text(&observation), None);
         let mut startup = observation.clone();
@@ -565,6 +579,13 @@ mod tests {
         assert_eq!(
             detector_startup_text(&startup).as_deref(),
             Some("Detector startup 482/1000 samples since reset")
+        );
+        assert_eq!(detector_ratio_text(&startup), None);
+        startup.opening_threshold_millis = Some(4_000);
+        startup.peak_tested_ratio_millis = Some(2_310);
+        assert_eq!(
+            detector_ratio_text(&startup).as_deref(),
+            Some("Peak STA/LTA 2.31 of 4.00 to open")
         );
         startup.detector_samples_since_reset = Some(3_100);
         assert_eq!(

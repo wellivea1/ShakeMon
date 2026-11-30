@@ -164,6 +164,12 @@ pub struct Observation {
     /// Samples the detector needs after a reset before it tests for onsets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detector_startup_samples: Option<u64>,
+    /// Largest STA/LTA ratio among this window's opening tests, in thousandths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_tested_ratio_millis: Option<u64>,
+    /// The detector's opening threshold, in thousandths (schema /2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_threshold_millis: Option<u64>,
 }
 
 impl Observation {
@@ -201,10 +207,16 @@ impl Observation {
             && self.opening_tests <= self.samples_offered
             && self.detector_samples_since_reset.is_some()
                 == self.detector_startup_samples.is_some()
+            && self.opening_threshold_millis.is_some() == self.detector_startup_samples.is_some()
+            && (self.peak_tested_ratio_millis.is_none() || self.opening_tests > 0)
     }
 
+    /// Whether the observation carries any field introduced by schema /2.
     const fn has_progress(&self) -> bool {
-        self.detector_samples_since_reset.is_some() || self.detector_startup_samples.is_some()
+        self.detector_samples_since_reset.is_some()
+            || self.detector_startup_samples.is_some()
+            || self.peak_tested_ratio_millis.is_some()
+            || self.opening_threshold_millis.is_some()
     }
 }
 
@@ -533,6 +545,8 @@ mod tests {
             opening_tests: 100,
             detector_samples_since_reset: progress.0,
             detector_startup_samples: progress.1,
+            peak_tested_ratio_millis: None,
+            opening_threshold_millis: progress.1.map(|_| 4_000),
         }
     }
 

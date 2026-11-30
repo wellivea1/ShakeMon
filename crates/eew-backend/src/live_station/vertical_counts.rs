@@ -53,6 +53,21 @@ fn detector(rate: f64) -> Result<Detector, QualifiedCountStationError> {
         }
     })
 }
+/// The opening threshold of the unselected detector every count lane builds.
+fn opening_threshold() -> f64 {
+    Config::unselected().thresholds.trigger
+}
+
+/// A finite, non-negative ratio in rounded thousandths for display products.
+fn thousandths(value: f64) -> Option<u64> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the value is checked finite, non-negative and in range first"
+    )]
+    (value.is_finite() && (0.0..1.0e15).contains(&value)).then(|| (value * 1000.0).round() as u64)
+}
+
 fn fail(error: impl std::fmt::Display) -> crate::BackendError {
     super::failed(error.to_string())
 }
@@ -571,6 +586,8 @@ impl Station {
             opening_tests: u32::try_from(diagnostics.opening_threshold_tests).ok()?,
             detector_samples_since_reset: progress.map(|progress| progress.samples_since_reset),
             detector_startup_samples: progress.map(|progress| progress.startup_samples),
+            peak_tested_ratio_millis: diagnostics.peak_tested_ratio.and_then(thousandths),
+            opening_threshold_millis: progress.and_then(|_| thousandths(opening_threshold())),
         };
         Some(super::count_window::CompletedWindow::for_frame(
             observation,
