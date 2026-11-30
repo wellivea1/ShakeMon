@@ -255,11 +255,16 @@ mod tests {
         Ok((records, utc, root))
     }
 
+    /// Journal frames, completed-window dispositions and the lane summary.
+    type LaneReplay = (
+        Vec<serde_json::Value>,
+        Vec<serde_json::Value>,
+        serde_json::Value,
+    );
+
     /// Replays authored quiet PASC counts with one confirmed spike in second 30
     /// through the default lane and the research-only quiet hold.
-    fn authored_spike_lane_frames(
-        hold: bool,
-    ) -> Result<(Vec<serde_json::Value>, serde_json::Value), Box<dyn std::error::Error>> {
+    fn authored_spike_lane_frames(hold: bool) -> Result<LaneReplay, Box<dyn std::error::Error>> {
         use eew_core::ManualClock;
         use eew_domain::{DurationNanos, MonotonicTimestamp, ServerReceiptTimestamp};
         use eew_protocol::{BuildIdentity, OpaqueId, ProducerIdentity, Sha256Hex};
@@ -308,6 +313,7 @@ mod tests {
             MonotonicTimestamp::from_nanos(0),
         );
         let mut frames = Vec::new();
+        let mut dispositions = Vec::new();
         for record in &records {
             clock.advance(DurationNanos::from_nanos(1_000_000_000))?;
             let reports = lane
@@ -322,9 +328,14 @@ mod tests {
                         .flatten()
                         .cloned(),
                 );
+                if let super::WindowChange::Completed(batch) = &report.window {
+                    for window in std::iter::once(&batch.latest).chain(&batch.earlier_refusals) {
+                        dispositions.push(serde_json::to_value(&window.disposition)?);
+                    }
+                }
             }
         }
-        Ok((frames, lane.summary()))
+        Ok((frames, dispositions, lane.summary()))
     }
 
     #[test]
@@ -363,7 +374,7 @@ mod tests {
             {"reason":"noise_unavailable","detail":"faulted_record_excluded_from_baseline"},
         ]);
 
-        let (original, original_summary) = authored_spike_lane_frames(false)?;
+        let (original, original_windows, original_summary) = authored_spike_lane_frames(false)?;
         let excluded = at(&original, 30)?;
         assert_eq!(
             excluded["input"]["health"]["detection_recommendation"],
@@ -384,7 +395,7 @@ mod tests {
         assert_eq!(restarted["diagnostics"]["opening_threshold_tests"], 0);
         assert!(candidates(&original).is_empty());
 
-        let (held, held_summary) = authored_spike_lane_frames(true)?;
+        let (held, held_windows, held_summary) = authored_spike_lane_frames(true)?;
         assert_eq!(
             at(&held, 29)?["diagnostics"]["opening_threshold_tests"],
             100
@@ -411,6 +422,31 @@ mod tests {
                     .ends_with("-> eew-station/qualified-count-frame-to-candidate/7"))
         );
         assert_eq!(held_summary["counters"]["held_quiet_frames"], 1);
+        // The station monitor's completed window keeps the legacy form by default.
+        let withheld = |windows: &[serde_json::Value], value: serde_json::Value| {
+            windows.iter().filter(|window| **window == value).count()
+        };
+        assert_eq!(
+            withheld(
+                &original_windows,
+                serde_json::json!({"state":"health_withheld"})
+            ),
+            1
+        );
+        assert_eq!(
+            withheld(
+                &held_windows,
+                serde_json::json!({"state":"health_withheld","detector_held":true})
+            ),
+            1
+        );
+        assert_eq!(
+            withheld(
+                &held_windows,
+                serde_json::json!({"state":"health_withheld"})
+            ),
+            0
+        );
         assert!(
             original_summary["counters"]
                 .get("held_quiet_frames")

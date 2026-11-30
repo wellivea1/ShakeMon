@@ -232,7 +232,11 @@ pub enum Disposition {
     InputRefused {
         reason: QualifiedCountUnavailableReason,
     },
-    HealthWithheld,
+    HealthWithheld {
+        /// The research-only quiet hold kept the detector warm across this window.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        detector_held: bool,
+    },
     FilterWarmup {
         samples_after_frame: usize,
         required_samples: usize,
@@ -251,6 +255,7 @@ impl CompletedWindow {
     pub(crate) fn for_frame(
         observation: Observation,
         frame: &QualifiedCountDetectorInputFrameSummary,
+        detector_held: bool,
     ) -> Self {
         let disposition = match &frame.availability {
             QualifiedCountAvailability::Unavailable { reason } => Some(Disposition::InputRefused {
@@ -259,7 +264,7 @@ impl CompletedWindow {
             QualifiedCountAvailability::Available
                 if frame.health.detection_recommendation == HealthUseRecommendation::Exclude =>
             {
-                Some(Disposition::HealthWithheld)
+                Some(Disposition::HealthWithheld { detector_held })
             }
             QualifiedCountAvailability::Available => frame.validity.and_then(|validity| {
                 if validity.valid_from_sample_index.is_none() {
@@ -292,7 +297,7 @@ impl CompletedWindow {
                             _ => true,
                         }
                 }
-                Some(Disposition::HealthWithheld) => self.observation.samples_offered == 0,
+                Some(Disposition::HealthWithheld { .. }) => self.observation.samples_offered == 0,
                 Some(Disposition::FilterWarmup {
                     samples_after_frame,
                     required_samples,
@@ -307,7 +312,7 @@ impl CompletedWindow {
     fn is_refusal(&self) -> bool {
         matches!(
             self.disposition,
-            Some(Disposition::InputRefused { .. } | Disposition::HealthWithheld)
+            Some(Disposition::InputRefused { .. } | Disposition::HealthWithheld { .. })
         )
     }
 }

@@ -504,6 +504,7 @@ impl Station {
         frame: &QualifiedCountDetectorInputFrameSummary,
         offered: u64,
         diagnostics: &QualifiedCountDetectorDiagnostics,
+        detector_held: bool,
     ) -> Option<super::count_window::CompletedWindow> {
         let ownership = &frame.source_ownership;
         let record = window
@@ -541,6 +542,7 @@ impl Station {
         Some(super::count_window::CompletedWindow::for_frame(
             observation,
             frame,
+            detector_held,
         ))
     }
 
@@ -588,6 +590,7 @@ impl Station {
                         frame.summary(),
                         valid_samples_offered,
                         &diagnostics,
+                        outcome.held_quiet_detector(),
                     )
                 } else {
                     None

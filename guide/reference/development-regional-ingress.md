@@ -190,6 +190,7 @@ again. With the option, a Quiet detector keeps its state across an available,
 continuous window that health excluded only for confirmed causal spikes and
 the accompanying unavailable noise baseline. That window feeds no samples,
 tests or noise updates, and its frame records `"detector_held_quiet": true`.
+The station monitor labels that window *research hold kept the detector*.
 Every other exclusion, discontinuity, basis change and non-Quiet state keeps
 the original reset. Candidates keep exact original sample UTC across the
 skipped window and carry their own processor and lane identities. The count
