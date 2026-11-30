@@ -1,4 +1,4 @@
-use eew_core::ClockReading;
+use eew_core::{ClockReading, DecisionLifecycleRecord};
 use eew_domain::MonotonicTimestamp;
 use eew_protocol::{
     Lifecycle, LineageKind, LineageReference, PRODUCT_ENVELOPE_SCHEMA, ProductEnvelope,
@@ -135,9 +135,10 @@ impl BackendService {
             };
             if !accepted {
                 owner.refuse();
-            } else if !matches!(owner.latest, Some(Status::Terminal { .. }))
-                || matches!(status, Status::Active { .. } | Status::Terminal { .. })
-            {
+            } else if match &owner.latest {
+                Some(Status::Terminal { record, .. }) => replaces_terminal(record, &status),
+                _ => true,
+            } {
                 owner.latest = Some(status);
             }
         }
@@ -210,6 +211,27 @@ impl BackendService {
             payload,
         };
         Ok((Some(product), timed))
+    }
+}
+
+/// A terminal decision stays current until a newer decision arrives or the site
+/// is evaluated after it on direct motion the terminal did not consider. The
+/// terminal record itself remains in the decision ledger.
+fn replaces_terminal(terminal: &DecisionLifecycleRecord, status: &Status) -> bool {
+    match status {
+        Status::Active { .. } | Status::Terminal { .. } => true,
+        Status::EvaluatedBelowThreshold {
+            parent,
+            evaluated_at,
+            ..
+        } => {
+            evaluated_at.monotonic > terminal.generated_at_monotonic
+                && !terminal
+                    .basis
+                    .evidence_refs
+                    .contains(&parent.payload_sha256)
+        }
+        Status::Unavailable { .. } => false,
     }
 }
 
