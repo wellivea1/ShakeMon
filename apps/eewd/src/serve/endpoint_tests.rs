@@ -77,6 +77,71 @@ async fn pipe_replacement_failure_stops_the_actual_accept_loop() {
     pipe_fault_stops_accepting(super::PipeFault::Replacement).await;
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn pipe_first_and_replacement_instances_are_same_user_byte_duplex() {
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::windows::named_pipe::{ClientOptions, PipeMode},
+    };
+
+    let name = format!(
+        r"\\.\pipe\{}",
+        super::runtime_identity("endpoint-replacement")
+    );
+    let mut endpoint = super::Endpoint::bind(&name).expect("bind first instance");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut peers = Vec::new();
+        for request in [b"first".as_slice(), b"second".as_slice()] {
+            let mut client = ClientOptions::new().open(&name).expect("open as owner");
+            let mut server = endpoint.accept().await.expect("accept and replace");
+            assert_eq!(server.info().expect("pipe info").mode, PipeMode::Byte);
+
+            client.write_all(request).await.expect("client write");
+            let mut received = [0; 6];
+            let received = &mut received[..request.len()];
+            server.read_exact(received).await.expect("server read");
+            assert_eq!(received, request);
+
+            server.write_all(b"ok").await.expect("server write");
+            let mut response = [0; 2];
+            client.read_exact(&mut response).await.expect("client read");
+            assert_eq!(&response, b"ok");
+
+            // Hold previous instances open to require the prepared replacement.
+            peers.push((client, server));
+        }
+    })
+    .await
+    .expect("bounded first and replacement round trips");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn pipe_bind_refuses_an_occupied_name_and_preserves_the_listener() {
+    use std::{io, time::Duration};
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    let name = format!(r"\\.\pipe\{}", super::runtime_identity("endpoint-occupied"));
+    let mut original = super::Endpoint::bind(&name).expect("bind original listener");
+    let refusal = super::Endpoint::bind(&name)
+        .err()
+        .expect("first-instance bind must refuse the occupied name");
+    assert_eq!(
+        refusal.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::PermissionDenied)
+    );
+
+    let _client = ClientOptions::new()
+        .open(&name)
+        .expect("owner can still open the original listener");
+    tokio::time::timeout(Duration::from_secs(5), original.accept())
+        .await
+        .expect("bounded original accept")
+        .expect("original listener remains usable");
+}
+
 #[cfg(unix)]
 mod unix {
     use super::super::{Endpoint, SocketIdentity};

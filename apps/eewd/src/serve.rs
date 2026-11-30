@@ -10,6 +10,8 @@
 //! killed ends one session; the service keeps its state, and the next console
 //! to connect is caught up from it.
 
+#[cfg(windows)]
+use std::ffi::OsStr;
 use std::{
     io,
     path::PathBuf,
@@ -25,6 +27,8 @@ use eew_protocol::{
 };
 use eewd::current_binary_hash;
 use sha2::{Digest, Sha256};
+#[cfg(windows)]
+use weida_winpipe::{OwnerOnlyDacl, create_instance};
 
 mod decision;
 mod recorded_policy_relay;
@@ -713,6 +717,8 @@ struct Endpoint {
     #[cfg(windows)]
     name: String,
     #[cfg(windows)]
+    dacl: OwnerOnlyDacl,
+    #[cfg(windows)]
     server: tokio::net::windows::named_pipe::NamedPipeServer,
     #[cfg(all(test, windows))]
     fault: Option<PipeFault>,
@@ -760,14 +766,13 @@ impl SocketIdentity {
 #[cfg(windows)]
 impl Endpoint {
     fn bind(endpoint: &str) -> Result<Self> {
-        use tokio::net::windows::named_pipe::ServerOptions;
-        let server = ServerOptions::new()
-            .first_pipe_instance(true)
-            .reject_remote_clients(true)
-            .create(endpoint)
+        let dacl = OwnerOnlyDacl::for_current_user()
+            .context("create the named pipe ACL for the daemon process user and LocalSystem")?;
+        let server = create_instance(OsStr::new(endpoint), &dacl, true)
             .with_context(|| format!("creating the named pipe {endpoint}"))?;
         Ok(Self {
             name: endpoint.to_owned(),
+            dacl,
             server,
             #[cfg(test)]
             fault: None,
@@ -777,7 +782,6 @@ impl Endpoint {
     }
 
     async fn accept(&mut self) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
-        use tokio::net::windows::named_pipe::ServerOptions;
         // A named pipe instance *is* the connection once a client attaches, so
         // the next instance is created before this one is handed out. Creating
         // it afterwards leaves a window where a connecting client is refused.
@@ -796,9 +800,7 @@ impl Endpoint {
                 "injected replacement pipe creation failure",
             ));
         }
-        let next = ServerOptions::new()
-            .reject_remote_clients(true)
-            .create(&self.name)?;
+        let next = create_instance(OsStr::new(&self.name), &self.dacl, false)?;
         Ok(std::mem::replace(&mut self.server, next))
     }
 }

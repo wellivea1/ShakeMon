@@ -25,7 +25,7 @@ Give initial installation, maintenance and rollback their own phase labels. Duri
 
 ### Windows handoff
 
-Use a signed WiX Burn bundle with a fixed per-user Windows Installer payload and a branded native bootstrapper application. The bootstrapper owns the wizard and reports the installer transaction. Include the paired daemon and console, the packaged launcher, exact replay catalog, licenses, notices and build provenance. Keep mutable site, preference, capture and journal data under the current user's ShakeMon data directory. The launcher starts only the installed pair, binds its intended current-user local IPC peer, and waits for readiness before handing over to the console. The daemon owns scientific input, policy and recovery. [WiX bundles and native bootstrapper applications](https://docs.firegiant.com/wix/tools/burn/) · [Per-user installation](https://learn.microsoft.com/en-us/windows/win32/msi/installation-context) · [Verified signed installation](https://learn.microsoft.com/en-us/windows/win32/msi/authoring-a-fully-verified-signed-installation) · [Windows Installer rollback](https://learn.microsoft.com/en-us/windows/win32/msi/rollback-installation)
+Use a signed WiX Burn bundle with a fixed per-user Windows Installer payload and a branded native bootstrapper application. The bootstrapper owns the wizard and reports the installer transaction. Include the paired daemon and console, the packaged launcher, exact replay catalog, licenses, notices and build provenance. Keep mutable site, preference, capture and journal data under the current user's ShakeMon data directory. The launcher starts the verified pair and checks the owned daemon's readiness before opening the console. Installer qualification requires [Windows pipe isolation](#windows-pipe-isolation). The daemon owns scientific input, policy and recovery. [WiX bundles and native bootstrapper applications](https://docs.firegiant.com/wix/tools/burn/) · [Per-user installation](https://learn.microsoft.com/en-us/windows/win32/msi/installation-context) · [Verified signed installation](https://learn.microsoft.com/en-us/windows/win32/msi/authoring-a-fully-verified-signed-installation) · [Windows Installer rollback](https://learn.microsoft.com/en-us/windows/win32/msi/rollback-installation)
 
 Closing the map leaves the managed daemon able to finish and persist local processing. The installer and app use an orderly stop for upgrade, repair and remove, with a bounded wait and a retry or exit when ownership cannot be verified. Only an explicit in-app preference can enable launch at sign-in. The install transaction works offline and carries no provider credentials, private locations or retained provider recordings.
 
@@ -46,8 +46,176 @@ authoring step. Resolve names relative to that directory using
 listed station and that each position matches the bundled StationXML for all
 three channels. The separate `stage-receipt.json` binds this inventory to the
 original rehearsal ZIP and manifest. The developer setup and
-launcher scripts are excluded from the payload. The native launcher, WiX
-bundle, publisher signing and clean-user installation checks remain pending.
+launcher scripts are excluded from the payload. The WiX bundle, publisher
+signing and clean-user installation checks remain pending.
+
+### Build the offline launcher
+
+Use CMake and the Windows x64 MSVC toolchain on the packaging host. Use
+the same independently verified ZIP and manifest digests used for staging.
+To add the launcher during staging, also supply the staged manifest digest
+from the verified picker-compatible pair's receipt.
+
+```powershell
+python tools/stage-windows-runtime.py VERIFIED_ZIP FRESH_STAGE `
+    --archive-sha256 ZIP_SHA256 --manifest-sha256 MANIFEST_SHA256 `
+    --build-offline-launcher PICKER_STAGE_SHA256
+```
+
+The stager matches `PICKER_STAGE_SHA256` before invoking CMake. It places
+`payload/ShakeMon.exe` beside the exact binaries and catalog.
+`launcher-receipt.json` records its SHA-256 and binds it to the unchanged
+`stage-receipt.json` and payload manifest. No compiler outputs are kept
+in the stage. A failed launcher build leaves the destination absent.
+
+For a separate launcher build, use the staged manifest digest from the
+independently verified stage receipt.
+
+```powershell
+cmake -S tools/windows-offline-launcher -B LAUNCHER_BUILD -G "Visual Studio 17 2022" -A x64 `
+    -DSHAKEMON_STAGED_MANIFEST=PAYLOAD/package-manifest.json `
+    -DSHAKEMON_STAGED_MANIFEST_SHA256=STAGED_MANIFEST_SHA256
+cmake --build LAUNCHER_BUILD --config Release
+```
+
+Put the resulting `ShakeMon.exe` beside the staged manifest, paired binaries
+and catalog. `ShakeMon.exe --check-payload` verifies those installed bytes
+without opening a window or starting the pair. Opening `ShakeMon.exe` starts
+the offline daemon and verifies that its owned process is serving the new
+local pipe before opening the console. The console receives the absolute
+catalog path and its original digest. Closing the console leaves the offline
+daemon available. Opening `ShakeMon.exe` again uses the same owner for that
+Windows user, session and version directory. `ShakeMon.exe --stop`
+terminates that owner's offline process group.
+
+This launch path is limited to the authored, session-only offline runtime.
+A durable live runtime requires its own drain and maintenance protocol.
+
+Include the original `payload/package-manifest.json` and the separately
+receipted `payload/ShakeMon.exe` alongside the manifest's 28 listed members.
+The launcher embeds the exact manifest, daemon, console and catalog pins.
+`--check-payload` checks those four files. Verify the remaining members and
+the publisher through the package.
+
+Finalize any signing of the daemon and console executables before generating
+the payload manifest and building the matching launcher. Signing the launcher
+changes its SHA-256. Record the final launcher digest in the release inventory.
+
+### Windows pipe isolation
+
+Developer-host runs verified same-user console close and reopen, explicit stop,
+and cleanup after the launcher exits forcibly. The launcher keys its owner
+mutex and reopen and stop events to the user SID and canonical version
+directory in the Windows session namespace. Their ACL grants access to the
+owning user and LocalSystem. The launcher's readiness probe checks the daemon
+PID, then the console opens its own connection. [Launcher source](../tools/windows-offline-launcher/launcher.cpp) · [Windows kernel object namespaces](https://learn.microsoft.com/en-us/windows/win32/termserv/kernel-object-namespaces)
+
+The daemon creates the first and replacement pipe instances with an explicit
+ACL granting access to its process user and LocalSystem. It rejects remote
+clients and stops on descriptor, initial bind or replacement failure. The
+client hello checks protocol compatibility after Windows admits a connection.
+The developer-host lifecycle runs predate the daemon ACL. Cross-account
+installation acceptance remains open.
+[Daemon endpoint](../apps/eewd/src/serve.rs) · [Client admission](../crates/eew-backend/src/session/owned.rs) · [Windows named-pipe security](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)
+
+Use two authorized, non-elevated Windows accounts on a clean host with the
+exact candidate and its bundled authored replay.
+
+1. Under account A, start the exact candidate daemon with `--serve` and a
+   fresh local `--endpoint`. Record its PID and confirm the initial listener
+   is available without opening the pipe. Run the initial access checks,
+   then open the bundled authored replay in the console. Close the console
+   and repeat the access checks on the available replacement listener before
+   reopening it.
+2. Under account B, check read-only and ordinary read/write opens against
+   each of those exact live test instances. Require `ERROR_ACCESS_DENIED`
+   before the protocol hello. A busy or missing pipe leaves the case unverified.
+3. Reopen A's console and verify it receives the original replay from the
+   same daemon PID. Exercise the normal launcher separately because its
+   readiness probe consumes the initial listener. Start and stop B's own
+   launcher and verify that A's daemon and replay remain current.
+
+### Build the per-user MSI
+
+Use the staged launcher and its independently recorded receipt SHA-256.
+Use a new three-part Windows Installer version for each candidate.
+The Windows x64 build path has been exercised with WiX 5.0.2.
+
+```powershell
+python tools/build-windows-msi.py FRESH_STAGE FRESH_MSI_OUTPUT `
+    --launcher-receipt-sha256 LAUNCHER_RECEIPT_SHA256 `
+    --version 0.1.1 --wix PATH_TO_WIX_EXE
+```
+
+This builds the unsigned `ShakeMon-x64.msi` and its `msi-build-receipt.json`.
+The builder checks the pinned receipt chain and snapshots the verified files
+before WiX reads them. Standard Windows Installer validation runs before the
+output appears. WiX reports the current-user file locations.
+
+The MSI installs the paired runtime, both offline replays and the icon under
+`Versions\VERSION` in the program directory. The default program directory
+is `%LOCALAPPDATA%\Programs\ShakeMon`. The bootstrapper can pass a validated
+program directory through `SHAKEMON_TARGET_FOLDER`. Each version has its own
+files, Windows Installer identity and registration under
+`HKCU\Software\ShakeMon\Installer\Versions\VERSION`. A second package
+with the same version is refused. Repair and removal use that version's
+registered directory. Settings and user recordings live outside the installer
+inventory. The runtime MSI leaves the current Start menu shortcut alone.
+
+The Windows rehearsal stages two versions and uses the native shortcut
+helper to switch a test link with one move in the same directory. It
+exercises the installed files, registration and link independently. The
+release launcher needs a stable program path for the Start menu and copies of
+the shortcut pinned elsewhere. The installer can use the same helper to
+publish or repair the branded link to that stable launcher.
+
+The signed bootstrapper will hold current-user installer ownership from the
+first state read through activation. It stages the incoming version while the
+prior one is available. Its active installation record binds the program
+directory, version, MSI product and verified inventory. The stable launcher
+reads and verifies that record before starting a version. The installed
+inventory must match a publisher-verified manifest bound to the bundle.
+Sign the runtime binaries before hashing them into the stage. Build the
+launcher from those file identities, sign it, and bind its final bytes,
+the replay files and the MSI to the release manifest. Verify the publisher
+and signing policy before staging. [WiX signing](https://docs.firegiant.com/wix/tools/signing/)
+
+Keep the previous bundle registration and runtime throughout incoming
+verification and readiness checks. Switch the active installation record in
+one operation after the verified successor is ready. If readiness requires
+stopping the prior runtime first, restore it on failure and report whether it
+resumed. Retiring the former bundle is a separate, version-scoped step.
+Defer Burn's related-bundle removal during staging. Only the confirmed
+successor can authorize retirement of the prior version. Keep the distinct
+runtime packages out of the release's Apps & Features listing and make
+maintenance available from the branded bundle.
+
+On restart, match the active record to the registered MSI and verified files.
+Repair a missing or modified shortcut using that verified installation.
+An interrupted stage remains available for retry or removal. When the active
+installation cannot be verified, offer repair choices for verified installed
+packages and leave both versions available for recovery.
+
+| Recovery state | Installer text and available action |
+| --- | --- |
+| Staging or signature check failed and the current version is verified | **Update didn't finish**. Show the verified current version and whether it is running. Offer **Open current version** and **Details**. |
+| The owned runtime did not stop | **ShakeMon is still running**. Keep the current version selected. Offer **Retry** after the owner can respond. |
+| The new version failed its readiness check after the previous runtime stopped | **The new version didn't start**. Verify the previous version, restart it if the installer stopped it, and show whether monitoring resumed. Offer **Open current version** when its launch target is verified. |
+| The active record or installation is inconsistent | **Installation needs repair**. Offer **Details** and repair choices for verified packages. Announce the state and focus the next available action. |
+| The new version is ready and cleanup of the previous version failed | **ShakeMon is ready**. Show the active version and offer **Retry removing the previous version**. |
+
+Keep the diagnostic code and log location copyable in **Details**. A retry
+revalidates the active record, MSI identity and program directory before it
+acts. State the actual replay or live-test mode in the launched app.
+
+An authored major-upgrade fault restored files but left incorrect Windows
+Installer registration with both standard removal schedules tested. The
+version-specific MSI keeps the previous installation out of the incoming
+transaction.
+
+This build is an input to the signed GUI bundle. The signed installer still
+needs a publisher trust anchor, pipe access verification from another local
+account, and clean-user installation and recovery checks.
 
 ## First run inside ShakeMon
 

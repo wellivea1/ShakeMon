@@ -5,8 +5,10 @@ import argparse
 import hashlib
 import json
 import re
+import shutil
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -284,9 +286,49 @@ def json_bytes(data):
     return (json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
 
 
-def stage(archive_path, archive_sha256, manifest_sha256, output):
+def build_offline_launcher(payload, build, manifest_sha256):
+    source = Path(__file__).resolve().with_name("windows-offline-launcher")
+    manifest = (payload / "package-manifest.json").resolve()
+    build = build.resolve()
+    subprocess.run(
+        [
+            "cmake", "-S", str(source), "-B", str(build),
+            "-G", "Visual Studio 17 2022", "-A", "x64",
+            f"-DSHAKEMON_STAGED_MANIFEST={manifest}",
+            f"-DSHAKEMON_STAGED_MANIFEST_SHA256={manifest_sha256}",
+        ],
+        check=True,
+        stdout=sys.stderr,
+    )
+    subprocess.run(
+        ["cmake", "--build", str(build), "--config", "Release", "--target", "ShakeMon", "--parallel", "1"],
+        check=True,
+        stdout=sys.stderr,
+    )
+    destination = payload / "ShakeMon.exe"
+    with (build / "Release" / destination.name).open("rb") as binary, destination.open("xb") as output:
+        shutil.copyfileobj(binary, output)
+    verify_x64(destination)
+    with destination.open("rb") as binary:
+        launcher_sha256 = hashlib.file_digest(binary, "sha256").hexdigest()
+    require(
+        digest_bytes(manifest.read_bytes()) == manifest_sha256,
+        "staged manifest changed during launcher build",
+    )
+    return {
+        "path": f"payload/{destination.name}",
+        "bytes": destination.stat().st_size,
+        "sha256": launcher_sha256,
+    }
+
+
+def stage(archive_path, archive_sha256, manifest_sha256, output, *, launcher_manifest_sha256=None):
     require(SHA256.fullmatch(archive_sha256), "expected a lowercase ZIP SHA-256")
     require(SHA256.fullmatch(manifest_sha256), "expected a lowercase manifest SHA-256")
+    require(
+        launcher_manifest_sha256 is None or SHA256.fullmatch(launcher_manifest_sha256),
+        "expected a lowercase picker-compatible staged manifest SHA-256",
+    )
     require(not output.exists() and not output.is_symlink(), "staging destination already exists")
     with archive_path.open("rb") as source:
         require(archive_path.stat().st_size <= MAXIMUM_ARCHIVE_BYTES, "oversized rehearsal ZIP")
@@ -294,8 +336,8 @@ def stage(archive_path, archive_sha256, manifest_sha256, output):
         with ZipFile(source) as archive:
             manifest, members, allowed, build_bytes = verify_zip(archive, manifest_sha256)
             output.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix=".windows-payload-", dir=output.parent) as name:
-                staged = Path(name) / "stage"
+            with tempfile.TemporaryDirectory(prefix=".windows-payload-", dir=output.parent) as workspace:
+                staged = Path(workspace) / "stage"
                 payload = staged / "payload"
                 payload.mkdir(parents=True)
                 for path, expected in sorted(members.items()):
@@ -324,7 +366,21 @@ def stage(archive_path, archive_sha256, manifest_sha256, output):
                     "release_stage": manifest["release_stage"],
                     "manifest_members": len(staged_members),
                 }
-                (staged / "stage-receipt.json").write_bytes(json_bytes(receipt))
+                receipt_bytes = json_bytes(receipt)
+                (staged / "stage-receipt.json").write_bytes(receipt_bytes)
+                if launcher_manifest_sha256 is not None:
+                    require(
+                        launcher_manifest_sha256 == receipt["staged_manifest_sha256"],
+                        "stage differs from the verified picker-compatible manifest",
+                    )
+                    launcher_receipt = {
+                        "stage_receipt_sha256": digest_bytes(receipt_bytes),
+                        "staged_manifest_sha256": launcher_manifest_sha256,
+                        "launcher": build_offline_launcher(
+                            payload, Path(workspace) / "launcher-build", launcher_manifest_sha256,
+                        ),
+                    }
+                    (staged / "launcher-receipt.json").write_bytes(json_bytes(launcher_receipt))
                 source.seek(0)
                 require(
                     hashlib.file_digest(source, "sha256").hexdigest() == archive_sha256,
@@ -341,10 +397,20 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--archive-sha256", required=True)
     parser.add_argument("--manifest-sha256", required=True)
+    parser.add_argument(
+        "--build-offline-launcher", metavar="PICKER_STAGE_SHA256",
+        help="Build the unsigned Windows x64 offline launcher for a verified picker-compatible staged manifest.",
+    )
     args = parser.parse_args()
     try:
-        receipt = stage(args.archive, args.archive_sha256, args.manifest_sha256, args.output)
-    except (BadZipFile, ElementTree.ParseError, KeyError, OSError, TypeError, ValueError) as error:
+        receipt = stage(
+            args.archive, args.archive_sha256, args.manifest_sha256, args.output,
+            launcher_manifest_sha256=args.build_offline_launcher,
+        )
+    except (
+        BadZipFile, ElementTree.ParseError, KeyError, OSError,
+        subprocess.CalledProcessError, TypeError, ValueError,
+    ) as error:
         print(f"Windows runtime staging refused: {error}", file=sys.stderr)
         return 1
     print(json_bytes(receipt).decode("utf-8").rstrip())

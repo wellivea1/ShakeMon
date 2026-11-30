@@ -1289,6 +1289,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "weida-winpipe",
 ]
 
 [[package]]
@@ -4521,6 +4522,16 @@ name = "weezl"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
+
+[[package]]
+name = "weida-winpipe"
+version = "0.1.0-alpha.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57cd4426ed6f88c7f94684f6bd3ed042d78a623ca8a0afdf2fbcfaf24cc77fe2"
+dependencies = [
+ "tokio",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "wgpu"
