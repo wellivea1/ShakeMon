@@ -78,7 +78,7 @@ impl ClosedPrefix {
     }
 
     fn valid(&self) -> bool {
-        super::vertical_counts::SOURCES.contains(&self.canonical_source.as_str())
+        super::vertical_counts::is_registered_source(&self.canonical_source)
             && Sha256Hex::parse(self.capture_record_id.as_str()).is_ok()
             && !self.transport_session.is_empty()
             && self.transport_session.len() <= 1024
@@ -121,7 +121,7 @@ impl Intake {
     #[must_use]
     pub fn valid(&self) -> bool {
         self.schema_version == INTAKE_SCHEMA
-            && self.prefixes.len() <= super::vertical_counts::SOURCES.len()
+            && self.prefixes.len() <= super::vertical_counts::MAX_REGISTERED_SOURCES
             && self.prefixes.iter().all(ClosedPrefix::valid)
             && self
                 .prefixes
@@ -493,12 +493,12 @@ impl Details {
 }
 
 fn valid_lanes<T>(lanes: &[Lane<T>], valid: fn(&T) -> bool) -> bool {
-    (1..=super::vertical_counts::SOURCES.len()).contains(&lanes.len())
+    (1..=super::vertical_counts::MAX_REGISTERED_SOURCES).contains(&lanes.len())
         && lanes
             .windows(2)
             .all(|pair| pair[0].canonical_source < pair[1].canonical_source)
         && lanes.iter().all(|lane| {
-            super::vertical_counts::SOURCES.contains(&lane.canonical_source.as_str())
+            super::vertical_counts::is_registered_source(&lane.canonical_source)
                 && lane.last_completed.as_ref().is_none_or(valid)
         })
 }

@@ -174,6 +174,14 @@ gap, overlap or signed residual within the encoded timing precision. A
 closed-prefix hole clears health history and discards any pending spike run.
 The reported health recommendation applies to the whole emitted window.
 
+Besides the registered PASC and GSC pair, a selection can name the development
+verticals `FDSN:CI_DJJ__H_H_Z`, `FDSN:CI_GR2__H_H_Z`, `FDSN:CI_SPF__H_H_Z` and
+`FDSN:CI_WSS__H_H_Z`. Their retained records use the same qualified header
+profiles, and they pass through the same profile gate, count passband,
+unselected detector and health rules. They are outside the frozen EXP-0018
+population, carry their own configuration identity, and are never selected by
+default. PASC correction continuity stays PASC-only.
+
 A source object for `FDSN:CI_PASC_00_H_H_Z` can opt into the separate
 experimental count representation with `"pasc_correction_continuity": true`.
 It carries count conditioning across the two admitted +94/+93 µs profiles

@@ -22,6 +22,23 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const SOURCES: [&str; 2] = [QUALIFIED_COUNT_PASC_SOURCE, "FDSN:CI_GSC__H_N_Z"];
+/// Further 100 Hz verticals whose retained records pass the same qualified
+/// header profiles. Selectable only by explicit development configuration
+/// (proposed ADR-0113); they are outside the frozen EXP-0018 population.
+pub const DEVELOPMENT_ADDITIONAL_SOURCES: [&str; 4] = [
+    "FDSN:CI_DJJ__H_H_Z",
+    "FDSN:CI_GR2__H_H_Z",
+    "FDSN:CI_SPF__H_H_Z",
+    "FDSN:CI_WSS__H_H_Z",
+];
+/// The most count lanes one regional selection can register.
+pub const MAX_REGISTERED_SOURCES: usize = SOURCES.len() + DEVELOPMENT_ADDITIONAL_SOURCES.len();
+
+/// Whether a canonical source is a registered regional count vertical.
+#[must_use]
+pub fn is_registered_source(source: &str) -> bool {
+    SOURCES.contains(&source) || DEVELOPMENT_ADDITIONAL_SOURCES.contains(&source)
+}
 
 type Counter = QualifiedCountStationProcessor<
     Detector,
@@ -249,7 +266,7 @@ impl Station {
         quiet_hold: bool,
     ) -> Result<Self, crate::BackendError> {
         let configured = selection.unwrap_or_default();
-        if !SOURCES.contains(&vertical) {
+        if !is_registered_source(vertical) {
             return Err(fail("unregistered count source"));
         }
         let base = super::development_input_config()?;
@@ -360,6 +377,19 @@ impl Station {
             None => serde_json::to_vec(&basis),
         }
         .map_err(fail)?;
+        // Additional development verticals carry their own registration basis,
+        // so PASC and GSC keep their original configuration identities.
+        let bytes = if DEVELOPMENT_ADDITIONAL_SOURCES.contains(&vertical) {
+            let mut tagged = serde_json::to_vec(&(
+                "development-additional-qualified-vertical/1",
+                DEVELOPMENT_ADDITIONAL_SOURCES,
+            ))
+            .map_err(fail)?;
+            tagged.extend_from_slice(&bytes);
+            tagged
+        } else {
+            bytes
+        };
         let assembler = match extended_wait {
             Some(wait) if precision_aligned => {
                 ComponentAssembler::with_precision_aligned_single_channel_coverage_wait(

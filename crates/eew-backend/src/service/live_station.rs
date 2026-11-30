@@ -661,7 +661,7 @@ fn validate(view: &View, accepted: usize) -> Result<(), BackendError> {
         return Err(invalid("invalid active live transport session"));
     }
     if view.count_lane.as_ref().is_some_and(|lane| {
-        !crate::live_station::vertical_counts::SOURCES.contains(&lane.canonical_source.as_str())
+        !crate::live_station::vertical_counts::is_registered_source(&lane.canonical_source)
             || !view
                 .health
                 .configured_sources

@@ -5,7 +5,10 @@ use std::{collections::BTreeMap, sync::Arc};
 use anyhow::{Context, Result, ensure};
 use eew_backend::live_station::{
     count_window::{ClosedPrefix, CompletedBatch},
-    vertical_counts::{CountAssembly, SOURCES, Station, Update},
+    vertical_counts::{
+        CountAssembly, DEVELOPMENT_ADDITIONAL_SOURCES, MAX_REGISTERED_SOURCES, SOURCES, Station,
+        Update,
+    },
 };
 use eew_core::{
     Clock, DevelopmentSeedLinkFormat, NormalizedWaveformRecord, QUALIFIED_COUNT_PASC_SOURCE,
@@ -57,7 +60,7 @@ impl Selection {
             "regional registered vertical counts require MiniSEED 2"
         );
         ensure!(
-            (1..=SOURCES.len()).contains(&self.sources.len()),
+            (1..=MAX_REGISTERED_SOURCES).contains(&self.sources.len()),
             "regional vertical count selection requires a bounded nonempty source list"
         );
         self.assembly.validate_verified_regional()?;
@@ -81,6 +84,7 @@ impl Selection {
             assembly.validate_verified_regional()?;
             let registered = SOURCES
                 .into_iter()
+                .chain(DEVELOPMENT_ADDITIONAL_SOURCES)
                 .find(|name| *name == source)
                 .context("unregistered regional vertical count source")?;
             ensure!(
@@ -157,6 +161,67 @@ mod tests {
         assert!(resolve(serde_json::json!([{
             "source":"FDSN:CI_GSC__H_N_Z", "assembly": assembly, "pasc_correction_continuity": true,
         }])).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn additional_development_verticals_resolve_only_when_named() -> anyhow::Result<()> {
+        use eew_backend::live_station::vertical_counts::{
+            DEVELOPMENT_ADDITIONAL_SOURCES, SOURCES, Station,
+        };
+        let assembly = serde_json::json!({"release":"deadline","maximum_wait_nanos":250_000_000});
+        let resolve = |sources| -> anyhow::Result<_> {
+            let selection: Selection = serde_json::from_value(serde_json::json!({
+                "sources": sources, "assembly": assembly,
+            }))?;
+            selection.resolve(DevelopmentSeedLinkFormat::MiniSeed2)
+        };
+        let all: Vec<_> = SOURCES
+            .into_iter()
+            .chain(DEVELOPMENT_ADDITIONAL_SOURCES)
+            .collect();
+        assert_eq!(resolve(serde_json::json!(all))?.len(), 6);
+        assert!(resolve(serde_json::json!(["FDSN:CI_XYZ__H_H_Z"])).is_err());
+        assert!(
+            resolve(serde_json::json!([{
+                "source": DEVELOPMENT_ADDITIONAL_SOURCES[0], "assembly": assembly,
+                "pasc_correction_continuity": true,
+            }]))
+            .is_err()
+        );
+        // Added lanes get their own configuration identity.
+        let producer = eew_protocol::ProducerIdentity {
+            component: "selection-test".to_owned(),
+            build: eew_protocol::BuildIdentity {
+                build_id: eew_protocol::OpaqueId::new("build", "selection-test")?,
+                commit_sha: "0".repeat(40),
+                version: "0.1.0".to_owned(),
+                target: "test".to_owned(),
+                dirty: false,
+            },
+            configuration_sha256: eew_protocol::Sha256Hex::parse(&"0".repeat(64))
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+        };
+        let count = |source| -> anyhow::Result<String> {
+            Ok(Station::with_verified_regional_assembly(
+                source,
+                producer.clone(),
+                serde_json::from_value(assembly.clone())?,
+            )?
+            .configuration_sha256())
+        };
+        // Configuration identities describe the lane configuration, not the
+        // station: the registered pair shares one, the added verticals another.
+        let original = SOURCES
+            .into_iter()
+            .map(count)
+            .collect::<anyhow::Result<std::collections::BTreeSet<_>>>()?;
+        let added = DEVELOPMENT_ADDITIONAL_SOURCES
+            .into_iter()
+            .map(count)
+            .collect::<anyhow::Result<std::collections::BTreeSet<_>>>()?;
+        assert_eq!((original.len(), added.len()), (1, 1));
+        assert!(original.is_disjoint(&added));
         Ok(())
     }
 
