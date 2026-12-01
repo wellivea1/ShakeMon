@@ -354,6 +354,64 @@ impl State {
         self.map_pick_armed
     }
 
+    /// Saves a complete draft chosen in "Your location" through the same
+    /// bounded command path as the Sites editor.
+    pub(crate) fn create_site(&mut self, draft: MonitoredSiteDraft, client: &BackendClient) {
+        self.dispatch(
+            Outbound {
+                request: Request::CreateMonitoredSite(draft),
+                pending: PendingKind::Create,
+            },
+            client,
+        );
+    }
+
+    /// Replaces the saved location at its current revision.
+    pub(crate) fn replace_site(
+        &mut self,
+        site: &MonitoredSite,
+        replacement: MonitoredSiteDraft,
+        client: &BackendClient,
+    ) {
+        self.dispatch(
+            Outbound {
+                request: Request::ReplaceMonitoredSite(ReplaceMonitoredSite {
+                    site_id: site.site_id.clone(),
+                    expected_revision: site.revision,
+                    replacement,
+                }),
+                pending: PendingKind::Replace(site.site_id.clone()),
+            },
+            client,
+        );
+    }
+
+    /// Deletes the saved location at its current revision.
+    pub(crate) fn delete_site(&mut self, site: &MonitoredSite, client: &BackendClient) {
+        self.dispatch(
+            Outbound {
+                request: Request::DeleteMonitoredSite(DeleteMonitoredSite {
+                    site_id: site.site_id.clone(),
+                    expected_revision: site.revision,
+                }),
+                pending: PendingKind::Delete(site.site_id.clone()),
+            },
+            client,
+        );
+    }
+
+    /// The latest local site-command outcome and whether it was an error.
+    pub(crate) fn latest_notice(&self) -> Option<(&str, bool)> {
+        self.notice
+            .as_ref()
+            .map(|notice| (notice.text.as_str(), notice.error))
+    }
+
+    /// Whether a site command is still awaiting the backend.
+    pub(crate) const fn command_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// Applies one map coordinate to the local draft without issuing a command.
     pub fn accept_map_pick(
         &mut self,

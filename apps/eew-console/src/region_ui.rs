@@ -90,6 +90,12 @@ impl RegionUi {
         Some(&self.catalog.as_ref()?.regions[index].label)
     }
 
+    /// West, south, east, north of the admitted region, for ranking nearby places.
+    pub(super) fn current_extent(&self, backend: &BackendView) -> Option<[f64; 4]> {
+        let index = self.current(backend)?;
+        Some(self.catalog.as_ref()?.regions[index].extent)
+    }
+
     pub(super) fn open(&mut self, backend: &BackendView, return_focus: egui::Id) {
         self.return_focus = Some(return_focus);
         if let Some(current) = self.current(backend) {

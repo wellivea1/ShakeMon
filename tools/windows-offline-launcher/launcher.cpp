@@ -254,6 +254,19 @@ void wait_for_peer(const std::wstring& pipe, const Child& daemon) {
     fail(L"The offline daemon did not open its local pipe within ten seconds.");
 }
 
+// The offline daemon keeps the user's saved location beside the console's
+// settings, so a chosen location survives restarts. Without LOCALAPPDATA the
+// daemon runs session-only and the console says so.
+std::wstring site_registry_path() {
+    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
+    if (length < 2) return {};
+    std::wstring base(length, wchar_t{});
+    const DWORD written = GetEnvironmentVariableW(L"LOCALAPPDATA", base.data(), length);
+    if (written == 0 || written >= length) return {};
+    base.resize(written);
+    return base + LR"(\ShakeMon\monitored-sites.json)";
+}
+
 int own(Signals& signals, const Payload& payload) {
     const auto opening = signals.event(false);
     const auto stopping = signals.event(true);
@@ -268,9 +281,15 @@ int own(Signals& signals, const Payload& payload) {
     const auto nonce = hex(random);
     const auto pipe = LR"(\\.\pipe\shakemon.offline.)"s + nonce;
     JobStartup startup(job.get());
-    const auto daemon = start(startup, payload.daemon, payload.root,
-                              {L"--serve", L"--endpoint", pipe, L"--service-instance-id", L"service.offline." + nonce},
-                              CREATE_NO_WINDOW);
+    const auto instance = L"service.offline."s + nonce;
+    const auto sites = site_registry_path();
+    const auto daemon =
+        sites.empty()
+            ? start(startup, payload.daemon, payload.root,
+                    {L"--serve", L"--endpoint", pipe, L"--service-instance-id", instance}, CREATE_NO_WINDOW)
+            : start(startup, payload.daemon, payload.root,
+                    {L"--serve", L"--endpoint", pipe, L"--service-instance-id", instance, L"--site-registry", sites},
+                    CREATE_NO_WINDOW);
     if (!SetEnvironmentVariableW(L"EEW_BACKEND_ENDPOINT", pipe.c_str())) win(L"Set console local endpoint");
     Child console;
     auto open_console = [&] {

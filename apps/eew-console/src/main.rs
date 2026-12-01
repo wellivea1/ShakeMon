@@ -14,6 +14,7 @@ mod field_ui;
 mod frame_report;
 mod glyphs;
 mod jma_map;
+mod location;
 mod map_interaction;
 mod motion_ui;
 mod operator;
@@ -738,6 +739,12 @@ struct Console {
     map_interactions: map_interaction::Controller,
     /// Private-site selection and drafts; saved state remains backend-owned.
     site_ui: site_ui::State,
+    /// "Your location" sheet and its lazily built offline gazetteer.
+    location: location::Picker,
+    gazetteer: Option<Result<location::Gazetteer, String>>,
+    /// A local-file save awaiting its outcome, retried once for the session.
+    location_retry: Option<location::Candidate>,
+    location_session_only: bool,
     archive_inspector: archive_inspector::Inspector,
 }
 
@@ -820,6 +827,10 @@ impl Console {
             context_render_error: None,
             map_interactions: map_interaction::Controller::default(),
             site_ui,
+            location: location::Picker::default(),
+            gazetteer: None,
+            location_retry: None,
+            location_session_only: false,
             archive_inspector: archive_inspector::Inspector::default(),
         }
     }
@@ -1755,6 +1766,7 @@ impl eframe::App for Console {
         } else {
             self.show_startup_setup(ctx, display_now, client::now_timestamp().ok());
         }
+        self.show_location_sheet(ctx);
         // Text fields and controls resolve focus and consume input before the
         // canvas/global bindings run. A click-and-type frame must not leak a
         // space into replay control or a letter into a layer toggle.

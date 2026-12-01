@@ -108,6 +108,7 @@ struct Draft {
     focus_profile: bool,
     preview: bool,
     error: Option<String>,
+    set_location: bool,
 }
 
 impl Draft {
@@ -119,6 +120,7 @@ impl Draft {
             focus_profile: true,
             preview: false,
             error: None,
+            set_location: false,
         }
     }
 
@@ -141,11 +143,19 @@ impl Draft {
         }
         ui.add_space(3.);
         ui.small("Experimental alerts appear in this window. External delivery is disabled.");
-        if self.layout.profile == Profile::Personal
-            && ui.button("Personal testing setup…").clicked()
-        {
-            self.step = Step::Review;
-            self.automatic = false;
+        if self.layout.profile == Profile::Personal {
+            if ui
+                .button("Set your location…")
+                .on_hover_text("Search a town, click the map or type coordinates")
+                .clicked()
+            {
+                self.set_location = true;
+                self.automatic = false;
+            }
+            if ui.button("Personal testing setup…").clicked() {
+                self.step = Step::Review;
+                self.automatic = false;
+            }
         }
     }
 
@@ -207,6 +217,9 @@ impl Draft {
         personal: Option<&PersonalWatchReview<'_>>,
     ) -> Option<Decision> {
         let mut decision = None;
+        if std::mem::take(&mut self.set_location) {
+            return Some(Decision::SetLocation(self.layout));
+        }
         if self.error.is_some() {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Use for this session").clicked() {
@@ -294,6 +307,8 @@ impl PersonalWatchReview<'_> {
 pub(super) enum Applied {
     Layout(StartupLayout),
     OpenWatch,
+    /// The layout was saved; open "Your location" next.
+    SetLocation(StartupLayout),
 }
 
 pub(super) struct Setup {
@@ -508,6 +523,9 @@ impl Setup {
             Some(Decision::Save(layout)) => self.apply(layout, true).map(Applied::Layout),
             Some(Decision::Session(layout)) => self.apply(layout, false).map(Applied::Layout),
             Some(Decision::OpenWatch) => Some(Applied::OpenWatch),
+            Some(Decision::SetLocation(layout)) => {
+                self.apply(layout, true).map(Applied::SetLocation)
+            }
             Some(Decision::Cancel) => {
                 self.close();
                 ctx.request_repaint();
@@ -522,6 +540,7 @@ enum Decision {
     Save(StartupLayout),
     Session(StartupLayout),
     OpenWatch,
+    SetLocation(StartupLayout),
     Cancel,
 }
 

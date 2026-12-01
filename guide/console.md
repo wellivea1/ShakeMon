@@ -23,6 +23,12 @@ The personal view is a map and one card at the lower left. Read the source line 
 
 **Details** shows the service connection, data source and alert output. For a current live-shadow assessment, **Inspect original motion field** opens the exact parent revision in the Map inspector. That inspection follows the original Watch assessment and lease. A below-threshold result shows the original site score and issue threshold in the decision's motion units. Map inspection shows published grid cells. Acknowledging an available local presentation records that choice on the device. To see more on the same map, expand **Workspaces and map layers** and turn on **Stations and traces** or **Published event and shaking layers**. Both start off for a personal user. Desktop notifications, sound, speech and automated protective actions are disabled.
 
+### Set your location
+
+Choose **Set your location…** on the first setup screen, or **Details → Your location** on the card. Search a town or city, click **Choose on map** and then your location, or enter decimal coordinates. Place search uses the place names bundled with the map and works offline. A chosen town is marked as accurate to about 5 km, a South Bay name to about 1 km, and a map click to its map scale. **Save location** stores it on this computer only; nothing is sent elsewhere. The map marks it with **Your location**. **Remove saved location** deletes it.
+
+The installed launcher keeps the location in `%LOCALAPPDATA%\ShakeMon\monitored-sites.json`. A service started without `--site-registry` keeps it for the session only, and the sheet says so. A saved location does not by itself produce alerts. Live alerts for it need a configured regional feed and a site policy, reviewed below.
+
 ### Review personal test alerts
 
 Open **Personal testing setup…** from first run, Watch **Details**, or the analytical **Tools** menu. The review reads the currently configured local regional session. It shows whether station receipts and publication timing are current, and whether an observed-motion policy applies to the recorded private site. Host UTC can remain unqualified while the local publication timing is available. A policy can be bound to a site while it awaits its first evaluation.

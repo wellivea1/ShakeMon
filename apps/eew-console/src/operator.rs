@@ -25,7 +25,8 @@ use eew_backend::{
     },
 };
 use eew_protocol::{
-    BackendMode, Lifecycle, OpaqueId, ProductEnvelope, ProductKind, ProtocolTimestamp,
+    BackendMode, Lifecycle, MonitoredSite, OpaqueId, ProductEnvelope, ProductKind,
+    ProtocolTimestamp, SitePersistencePolicy,
 };
 use eew_viz::{
     camera::{DisplayTransform, GeographicBounds},
@@ -180,6 +181,48 @@ pub(super) fn symbol(
         }
     }
 }
+/// The saved location in Map + alert: a pin, a label and, when it is larger
+/// than the pin, the declared uncertainty radius. Callers omit it from
+/// shareable captures. Returns the area labels should avoid.
+fn paint_my_location(
+    p: &egui::Painter,
+    tx: DisplayTransform,
+    site: &MonitoredSite,
+    frame: Rect,
+) -> Option<Rect> {
+    let point = tx.project(site.latitude_degrees, site.longitude_degrees);
+    let at = pos2(point.x, point.y);
+    if !frame.contains(at) {
+        return None;
+    }
+    let accent = theme::paint(neutral::ACCENT);
+    let north = tx.project(
+        site.latitude_degrees + site.horizontal_uncertainty_metres / 111_320.0,
+        site.longitude_degrees,
+    );
+    let radius = (at.y - north.y).abs();
+    if radius > 10.0 && radius < frame.width() {
+        p.circle(
+            at,
+            radius,
+            accent.gamma_multiply(0.08),
+            Stroke::new(1.0_f32, accent.gamma_multiply(0.6)),
+        );
+    }
+    p.circle(at, 8.0, Color32::WHITE, Stroke::new(2.0_f32, accent));
+    p.circle_filled(at, 3.5, accent);
+    let galley = p.layout_no_wrap(
+        "Your location".to_owned(),
+        FontId::proportional(12.0),
+        theme::paint(neutral::TEXT_PRIMARY),
+    );
+    let text_at = at + vec2(12.0, -galley.size().y / 2.0);
+    let label = Rect::from_min_size(text_at, galley.size()).expand(3.0);
+    p.rect_filled(label, 3, Color32::from_white_alpha(215));
+    p.galley(text_at, galley, Color32::PLACEHOLDER);
+    Some(label.union(Rect::from_center_size(at, vec2(18.0, 18.0))))
+}
+
 fn screen(tx: DisplayTransform, location: &eew_products::geometry::GeoPoint) -> Pos2 {
     let p = tx.project_point(location);
     pos2(p.x, p.y)
@@ -445,6 +488,15 @@ fn current_site_summary(
             UnavailableReason::ClockUnavailable => "Site decision clock unavailable",
         }),
     })
+}
+
+/// Haversine distance on a 6,371 km sphere, adequate for a display scale.
+fn great_circle_metres(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
+    let dp = p2 - p1;
+    let dl = (lon2 - lon1).to_radians();
+    let a = (dp / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
+    2.0 * 6_371_000.0 * a.sqrt().asin()
 }
 
 fn site_decision_remaining(
@@ -1147,6 +1199,10 @@ impl Console {
                 }
                 self.setup.open_watch_for_session()
             }
+            Some(Applied::SetLocation(layout)) => {
+                self.location.open();
+                Some(layout)
+            }
             None => None,
         };
         if let Some(layout) = layout {
@@ -1263,6 +1319,144 @@ impl Console {
             || mode(self.backend.mode).to_owned(),
             |region| format!("Offline replay · {region}"),
         )
+    }
+
+    /// The saved location the Watch card follows, if any.
+    /// Falls back to the most recently updated active saved site, because a
+    /// presentation selection does not survive a restart but the saved
+    /// location does.
+    fn my_location(&self) -> Option<&MonitoredSite> {
+        if let Some(site) = self
+            .site_ui
+            .watch_site_id(&self.projected, &self.backend)
+            .and_then(|id| self.projected.site(id))
+        {
+            return Some(&site.payload);
+        }
+        self.projected
+            .sites()
+            .iter()
+            .map(|site| &site.payload)
+            .filter(|site| site.active)
+            .max_by_key(|site| site.updated_utc.unix_nanos())
+    }
+
+    /// One armed map click becomes the location candidate. Its declared
+    /// uncertainty follows the current map scale.
+    fn pick_location_at(&mut self, at: Point) {
+        let Some(projection) =
+            crate::scene::map_projection(&self.projected, self.map_camera.as_ref())
+        else {
+            return;
+        };
+        let (latitude, longitude) = projection.unproject(at);
+        let (east_latitude, east_longitude) = projection.unproject(Point {
+            x: at.x + 1.0,
+            y: at.y,
+        });
+        let metres_per_point =
+            great_circle_metres(latitude, longitude, east_latitude, east_longitude);
+        self.location
+            .accept_map_pick(latitude, longitude, metres_per_point);
+    }
+
+    /// "Your location" beside the map. Not modal, so "Choose on map" works.
+    pub(super) fn show_location_sheet(&mut self, ctx: &egui::Context) {
+        if !self.location.is_open() {
+            return;
+        }
+        // A local-file save refused for want of a registry falls back once to
+        // this session, and says so.
+        if let Some(candidate) = self.location_retry.take() {
+            match self.site_ui.latest_notice() {
+                Some((text, true)) if text.contains("no registry path is configured") => {
+                    if let Ok(at) = crate::client::now_timestamp() {
+                        let draft = candidate.draft(at, SitePersistencePolicy::SessionOnly);
+                        self.site_ui.create_site(draft, &self.client);
+                        self.location_session_only = true;
+                    }
+                }
+                _ if self.site_ui.command_pending() => self.location_retry = Some(candidate),
+                _ => {}
+            }
+        }
+        if self.gazetteer.is_none() {
+            self.gazetteer = Some(crate::location::Gazetteer::bundled());
+        }
+        let extent = self.regions.current_extent(&self.backend);
+        let current = self.my_location().cloned();
+        let busy = self.site_ui.command_pending() || !self.backend.connection.is_current();
+        let session_note = self
+            .location_session_only
+            .then_some("Saved for this session only: the local service keeps no site file.");
+        // Plain outcomes for this sheet; errors keep the service's wording.
+        let status = session_note.map(|text| (text, false)).or_else(|| {
+            self.site_ui.latest_notice().map(|(text, error)| {
+                if error {
+                    (text, true)
+                } else if text.starts_with("Site deleted") {
+                    ("Removed from this computer.", false)
+                } else {
+                    ("Saved on this computer.", false)
+                }
+            })
+        });
+        let gazetteer = self.gazetteer.as_ref().map_or(Err("not loaded"), |result| {
+            result.as_ref().map_err(String::as_str)
+        });
+        let mut action = None;
+        egui::Area::new("your location sheet".into())
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .anchor(Align2::RIGHT_TOP, vec2(-14., 14.))
+            .show(ctx, |ui| {
+                egui::Frame::window(&ctx.style())
+                    .fill(crate::theme::paint(eew_viz::tokens::neutral::CANVAS))
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.set_width((ctx.content_rect().width() - 60.).clamp(220., 360.));
+                        action = self.location.show(
+                            ui,
+                            gazetteer,
+                            extent,
+                            current.as_ref(),
+                            status,
+                            busy,
+                        );
+                    });
+            });
+        let Some(action) = action else {
+            return;
+        };
+        match action {
+            crate::location::Action::Save(candidate) => {
+                let Ok(at) = crate::client::now_timestamp() else {
+                    return;
+                };
+                self.location_session_only = false;
+                let draft = candidate.draft(at, SitePersistencePolicy::LocalFile);
+                // The protocol refuses an inadmissible draft before sending;
+                // say why here rather than leave a command that never answers.
+                if let Err(error) = draft.validate_current_command() {
+                    self.location
+                        .refuse(format!("This location cannot be saved: {error}"));
+                    return;
+                }
+                match &current {
+                    Some(site) => self.site_ui.replace_site(site, draft, &self.client),
+                    None => {
+                        self.site_ui.create_site(draft, &self.client);
+                        self.location_retry = Some(candidate);
+                    }
+                }
+            }
+            crate::location::Action::Remove => {
+                if let Some(site) = &current {
+                    self.site_ui.delete_site(site, &self.client);
+                }
+            }
+            crate::location::Action::Close => {}
+        }
     }
 
     pub(super) fn watch_card(&mut self, ctx: &egui::Context, now: Instant) {
@@ -1386,6 +1580,28 @@ impl Console {
     }
 
     fn personal_monitor_details(&mut self, ui: &mut Ui, alert: &Summary) {
+        let saved = self.my_location().map(|site| {
+            format!(
+                "{} · {}",
+                site.label,
+                crate::location::format_position(site.latitude_degrees, site.longitude_degrees)
+            )
+        });
+        ui.strong("Your location");
+        ui.horizontal_wrapped(|ui| {
+            ui.label(saved.as_deref().unwrap_or("Not set"));
+            let caption = if saved.is_some() {
+                "Change…"
+            } else {
+                "Set your location…"
+            };
+            if ui.button(caption).clicked() {
+                self.operator.details = false;
+                self.setup.close();
+                self.location.open();
+            }
+        });
+        ui.separator();
         ui.strong("Alert monitor");
         crate::setup::service_facts(
             ui,
@@ -1706,11 +1922,13 @@ impl Console {
         self.ensure_map_camera(self.map_viewport, ui.ctx().pixels_per_point());
         let response = ui
             .allocate_rect(frame, Sense::click_and_drag())
-            .on_hover_cursor(if self.site_ui.map_pick_armed() {
-                egui::CursorIcon::Crosshair
-            } else {
-                egui::CursorIcon::Grab
-            });
+            .on_hover_cursor(
+                if self.site_ui.map_pick_armed() || self.location.map_armed() {
+                    egui::CursorIcon::Crosshair
+                } else {
+                    egui::CursorIcon::Grab
+                },
+            );
         self.map_keyboard_focus = Some(response.id);
         let p = ui.painter_at(frame);
         let Some(tx) = scene::geographic_projection(&self.projected, self.map_camera.as_ref())
@@ -1754,7 +1972,14 @@ impl Console {
         if self.operator.intensity {
             layers.set(Layer::Field, false);
         }
-        let scientific = show_science.then(|| {
+        // Map + alert always marks a saved location, even with the optional
+        // science layers off; then nothing else is drawn from the scene.
+        let marks_location =
+            watch && !self.capture_omits_private_sites() && self.my_location().is_some();
+        if !show_science {
+            layers = eew_viz::layers::LayerSet::none();
+        }
+        let scientific = (show_science || marks_location).then(|| {
             scene::build_layers(
                 &self.projected,
                 self.map_camera.as_ref(),
@@ -1765,10 +1990,15 @@ impl Console {
                     measure: self.measure,
                     layers: &layers,
                     pinned: self.pinned.as_ref().map(|c| (&c.grid, c.row, c.column)),
-                    show_sites: self.map_shows_private_sites(),
+                    show_sites: self.map_shows_private_sites() || marks_location,
                     selected_site_id: self
                         .site_ui
                         .selected_site_id()
+                        .or_else(|| {
+                            (self.view == View::Watch)
+                                .then(|| self.my_location().map(|site| &site.site_id))
+                                .flatten()
+                        })
                         .map(eew_protocol::OpaqueId::as_str),
                     selected_motion_id: self
                         .selected_motion
@@ -1939,6 +2169,9 @@ impl Console {
         if !watch && let Some(bar) = scene::scale_bar(&self.projected, self.map_camera.as_ref()) {
             reserved.push(panels::scale_label(&p, &bar));
         }
+        if marks_location && let Some(site) = self.my_location() {
+            reserved.extend(paint_my_location(&p, tx, site, frame));
+        }
         if show_context {
             self.atlas.labels(&p, tx, dark, &mut reserved);
         }
@@ -1972,7 +2205,9 @@ impl Console {
                 && let Some(at) = self.hovered
             {
                 response.request_focus();
-                if let Some(s) = hit.filter(|_| !self.site_ui.map_pick_armed()) {
+                if self.location.map_armed() {
+                    self.pick_location_at(at);
+                } else if let Some(s) = hit.filter(|_| !self.site_ui.map_pick_armed()) {
                     self.operator.station = Some(s.key.clone());
                     self.array.station = Some(s.key.clone());
                 } else {
