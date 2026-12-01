@@ -162,6 +162,10 @@ fn count_window_keeps_its_98_of_98_warmup_parent_and_withholds_after_loss()
         samples_offered: 98,
         warmup_samples: 98,
         opening_tests: 0,
+        detector_samples_since_reset: None,
+        detector_startup_samples: None,
+        peak_tested_ratio_millis: None,
+        opening_threshold_millis: None,
     };
     let refused = |record: String,
                    chunk: String,
@@ -364,6 +368,10 @@ fn regional_monitor_keeps_closed_prefix_only_for_the_exact_current_receipt()
                 samples_offered: 0,
                 warmup_samples: 0,
                 opening_tests: 0,
+                detector_samples_since_reset: None,
+                detector_startup_samples: None,
+                peak_tested_ratio_millis: None,
+                opening_threshold_millis: None,
             },
             disposition: Some(count_window::Disposition::FilterWarmup {
                 samples_after_frame: 72,

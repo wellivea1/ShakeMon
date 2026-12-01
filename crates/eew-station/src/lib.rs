@@ -49,9 +49,9 @@ pub use qualified_count::{
     QUALIFIED_COUNT_ANCHORED_STATION_PROCESSOR_IDENTITY,
     QUALIFIED_COUNT_DEVELOPMENT_STATION_PROCESSOR_IDENTITY,
     QUALIFIED_COUNT_STATION_PROCESSOR_IDENTITY, QualifiedCountDetectorDiagnostics,
-    QualifiedCountFrameOutcome, QualifiedCountStationError, QualifiedCountStationProcessor,
-    QualifiedCountStationProcessorConfig, QualifiedCountStationProcessorStatistics,
-    QualifiedCountStationResetReason,
+    QualifiedCountDetectorProgress, QualifiedCountFrameOutcome, QualifiedCountStationError,
+    QualifiedCountStationProcessor, QualifiedCountStationProcessorConfig,
+    QualifiedCountStationProcessorStatistics, QualifiedCountStationResetReason,
 };
 
 use std::{

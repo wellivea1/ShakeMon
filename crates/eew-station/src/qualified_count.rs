@@ -233,6 +233,9 @@ pub struct QualifiedCountDetectorDiagnostics {
     pub first_test_offset_in_valid_suffix: Option<usize>,
     pub peak_tested_ratio: Option<f64>,
     pub max_samples_since_detector_reset: u64,
+    /// Detector startup after the frame committed. Not journaled.
+    #[serde(skip)]
+    pub detector_progress: Option<QualifiedCountDetectorProgress>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -240,6 +243,14 @@ pub struct QualifiedCountFrameOutcome {
     candidates: Vec<DetectionCandidate>,
     resets: Vec<QualifiedCountStationResetReason>,
     held_quiet_detector: bool,
+}
+
+/// Detector startup after the frame committed: samples since the last reset
+/// against the samples the detector needs before it tests for onsets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct QualifiedCountDetectorProgress {
+    pub samples_since_reset: u64,
+    pub startup_samples: u64,
 }
 
 impl QualifiedCountFrameOutcome {
@@ -422,6 +433,18 @@ where
                 .max(detector.samples_seen());
             step
         })?;
+        diagnostics.detector_progress = frame.summary().basis.as_ref().and_then(|basis| {
+            let key = StationKey {
+                provider: basis.waveform_provider_id.clone(),
+                canonical_source: basis.canonical_source.clone(),
+            };
+            self.stations
+                .get(&key)
+                .map(|station| QualifiedCountDetectorProgress {
+                    samples_since_reset: station.detector.samples_seen(),
+                    startup_samples: station.detector.warmup_samples(),
+                })
+        });
         Ok((outcome, diagnostics))
     }
 }
