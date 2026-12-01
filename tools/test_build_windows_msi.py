@@ -112,3 +112,33 @@ class MsiVersionTest(TestCase):
         for rejected in ("0.1.0-test", "01.1.1", "0.1.1.1", "256.0.0", "0.0.65536"):
             with self.subTest(version=rejected), self.assertRaises(ValueError):
                 check_version(rejected)
+
+
+class MsiMaintenanceFolderTest(TestCase):
+    """Static guard for the saved-folder behavior verified in the per-user MSI lab."""
+
+    def test_maintenance_uses_only_the_recorded_folder(self):
+        namespace = {"w": "http://wixtoolset.org/schemas/v4/wxs"}
+        root = ElementTree.parse(Path(__file__).parent / "windows-installer/Product.wxs").getroot()
+        saved = root.find(".//w:Property[@Id='SAVEDINSTALLFOLDER']", namespace)
+        self.assertEqual(saved.get("Secure"), "yes")
+        resets = [
+            item for item in root.iterfind(".//w:SetProperty", namespace)
+            if item.get("Id") == "SAVEDINSTALLFOLDER"
+        ]
+        self.assertEqual(len(resets), 1)
+        self.assertEqual(
+            (resets[0].get("Value"), resets[0].get("Before"), resets[0].get("Sequence")),
+            ("", "AppSearch", "first"),
+        )
+        conditions = [item.get("Condition") for item in root.iterfind(".//w:Launch", namespace)]
+        self.assertIn("NOT Installed OR SAVEDINSTALLFOLDER", conditions)
+        self.assertFalse(any("SHAKEMON_TARGET_FOLDER" in condition for condition in conditions))
+        folders = {
+            item.get("Action"): item.get("Condition")
+            for item in root.iterfind(".//w:SetProperty", namespace)
+            if item.get("Id") == "INSTALLFOLDER"
+        }
+        self.assertEqual(folders["UseSavedInstallFolder"], "Installed AND SAVEDINSTALLFOLDER")
+        self.assertTrue(folders["UseRequestedInstallFolder"].startswith("NOT Installed AND "))
+        self.assertTrue(folders["UseDefaultInstallFolder"].startswith("NOT Installed AND "))
