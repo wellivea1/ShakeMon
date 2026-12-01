@@ -1643,6 +1643,298 @@ fn station_motion_uses_actual_compensated_frames_without_picks_and_recovers_loca
     Ok(())
 }
 
+/// Runs only one channel's records through a declared vertical-only pipeline.
+fn run_declared_vertical(
+    records: &[Arc<NormalizedWaveformRecord>],
+    channel: &str,
+    profile: ResponseCorrectionProfile,
+) -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
+    let selected = records
+        .iter()
+        .filter(|record| record.admitted_miniseed().source().channel() == channel)
+        .cloned()
+        .collect::<Vec<_>>();
+    let first = selected
+        .first()
+        .ok_or("no records for the declared channel")?;
+    let declared = crate::DeclaredVerticalChannel::new(
+        first
+            .admitted_miniseed()
+            .source()
+            .source()
+            .canonical()
+            .to_owned(),
+    )?;
+    let origin = selected
+        .iter()
+        .map(|record| record.admitted_miniseed().start_time_utc())
+        .min()
+        .ok_or("empty declared vertical stream")?;
+    let clock = manual_clock()?;
+    let mut pipeline = DetectorInputPipeline::with_declared_vertical_wait(
+        complete_anchor_config(profile)?,
+        &declared,
+        crate::VerticalRelease::CompleteChannelOrDeadline,
+        crate::ComponentAssembler::MAX_SINGLE_CHANNEL_COVERAGE_WAIT_NANOS,
+    )?;
+    let mut frames = drive_complete_anchor(&mut pipeline, &selected, &clock, origin)?;
+    frames.extend(pipeline.finish(&clock)?);
+    assert!(!pipeline.is_poisoned());
+    Ok(frames)
+}
+
+fn vertical_valid_from(frame: &DetectorInputFrame) -> Option<usize> {
+    frame
+        .resampling()
+        .summary()
+        .channels
+        .first()?
+        .validity
+        .as_ref()?
+        .valid_from_output_sample_index
+}
+
+#[test]
+fn declared_vertical_motion_matches_the_canonical_vertical_axis_without_horizontals()
+-> Result<(), Box<dyn Error>> {
+    for (station, profile) in [
+        ("ODD01", ResponseCorrectionProfile::CompensatedAnchorV5),
+        ("REG01", ResponseCorrectionProfile::NyquistRegularizedV6),
+    ] {
+        let metadata = if profile == ResponseCorrectionProfile::NyquistRegularizedV6 {
+            three_component_response_metadata(
+                station,
+                crate::response_correction::nyquist_response_test_fixture(),
+            )?
+        } else {
+            complete_anchor_metadata(station)?
+        };
+        let observers = || -> Result<_, crate::StationMotionError> {
+            Ok(
+                if profile == ResponseCorrectionProfile::NyquistRegularizedV6 {
+                    (
+                        crate::StationMotionObserver::for_nyquist_regularized_response(1)?,
+                        crate::VerticalMotionObserver::for_nyquist_regularized_response(1)?,
+                    )
+                } else {
+                    (
+                        crate::StationMotionObserver::new(1)?,
+                        crate::VerticalMotionObserver::new(1)?,
+                    )
+                },
+            )
+        };
+        let waveform = source_waveform(4_000);
+        let records = records_for_plan(&metadata, station, &waveform, &[100; 40], "vertical", 1)?;
+        let mut reference = BTreeMap::new();
+        let (mut three, _) = observers()?;
+        for frame in &run_complete_anchor(&records, profile)? {
+            let index = frame
+                .component_window()
+                .summary()
+                .window_timing_basis
+                .window_index;
+            reference.insert(index, three.observe(frame)?);
+        }
+        let (mut blind, mut vertical) = observers()?;
+        let (mut native, mut converted, mut compared) = (0, 0, 0);
+        for frame in &run_declared_vertical(&records, "HHZ", profile)? {
+            assert!(
+                frame.canonical().is_none(),
+                "one channel has no canonical axes"
+            );
+            assert_eq!(
+                blind.observe(frame)?.pgv.unavailable,
+                Some(crate::MotionUnavailable::CanonicalInputUnavailable)
+            );
+            let motion = vertical.observe(frame)?;
+            assert_eq!(motion.component_basis, crate::ComponentBasis::VerticalOnly);
+            assert_eq!(motion.declared_dip_degrees, Some(-90.0));
+            let encoded = serde_json::to_string(&motion)?;
+            assert!(encoded.contains("\"component_basis\":\"vertical_only\""));
+            for absent in ["north", "east", "horizontal", "three_component", "peaks"] {
+                assert!(!encoded.contains(absent), "{absent} in {encoded}");
+            }
+            native += usize::from(motion.pgv.vertical_peak.is_some());
+            converted += usize::from(motion.pga.vertical_peak.is_some());
+            let index = frame
+                .component_window()
+                .summary()
+                .window_timing_basis
+                .window_index;
+            let expected = reference.get(&index).ok_or("missing triplet window")?;
+            for (actual, expected) in [(&motion.pga, &expected.pga), (&motion.pgv, &expected.pgv)] {
+                assert_eq!(actual.unit, expected.unit);
+                if actual.conversion_history_samples != 1 {
+                    assert_eq!(actual.method, expected.method);
+                }
+                match (actual.vertical_peak, expected.peaks.as_ref()) {
+                    (Some(actual_peak), Some(expected_peaks)) => {
+                        compared += 1;
+                        assert_eq!(actual.valid_sample_count, expected.valid_sample_count);
+                        assert_eq!(actual.valid_grid_start_utc, expected.valid_grid_start_utc);
+                        let tolerance = 1e-9 * expected_peaks.z_up.abs().max(f64::MIN_POSITIVE);
+                        assert!(
+                            (actual_peak - expected_peaks.z_up).abs() <= tolerance,
+                            "{station} window {index}: {actual_peak} != {}",
+                            expected_peaks.z_up
+                        );
+                    }
+                    (None, None) => {
+                        assert_eq!(actual.unavailable.is_some(), expected.unavailable.is_some())
+                    }
+                    other => {
+                        return Err(format!(
+                            "{station} window {index} availability differs: {other:?}"
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+        assert!(native > 0 && converted > 0);
+        assert_eq!(compared, native + converted);
+    }
+    Ok(())
+}
+
+#[test]
+fn declared_vertical_motion_requires_vertical_geometry_one_channel_and_its_profile()
+-> Result<(), Box<dyn Error>> {
+    let metadata = complete_anchor_metadata("ODD01")?;
+    let waveform = source_waveform(2_000);
+    let records = records_for_plan(&metadata, "ODD01", &waveform, &[100; 20], "vertical", 1)?;
+    let profile = ResponseCorrectionProfile::CompensatedAnchorV5;
+    assert!(crate::DeclaredVerticalChannel::new("not-a-source".to_owned()).is_err());
+
+    // A declaration never establishes direction: the admitted north dip is horizontal.
+    let mut observer = crate::VerticalMotionObserver::new(2)?;
+    let north = run_declared_vertical(&records, "HHN", profile)?;
+    assert!(!north.is_empty());
+    for frame in &north {
+        let motion = observer.observe(frame)?;
+        assert_eq!(motion.declared_dip_degrees, Some(0.0));
+        for window in [&motion.pga, &motion.pgv] {
+            assert_eq!(
+                window.unavailable,
+                Some(crate::VerticalMotionUnavailable::OrientationNotVertical)
+            );
+            assert!(window.vertical_peak.is_none());
+        }
+    }
+    for frame in &run_complete_anchor(&records, profile)? {
+        let motion = observer.observe(frame)?;
+        assert_eq!(
+            motion.pgv.unavailable,
+            Some(crate::VerticalMotionUnavailable::NotSingleChannel)
+        );
+        assert!(motion.canonical_source.is_none());
+    }
+    let vertical = run_declared_vertical(&records, "HHZ", profile)?;
+    for frame in &vertical {
+        let window = frame.component_window().summary();
+        assert_eq!(
+            window.component_basis,
+            Some(crate::ComponentBasis::VerticalOnly)
+        );
+        assert_eq!(
+            window.assembler_identity,
+            "eew-core/bounded-declared-vertical-window/1"
+        );
+        assert_eq!(window.eligibility, crate::ComponentEligibility::Eligible);
+        assert!(!window.coverage_is_incomplete());
+    }
+    // The undeclared single-channel release keeps its triplet requirement and
+    // its summary bytes: no basis field, ineligible, and a station barrier.
+    let source = vertical[0].component_window().summary().components[0]
+        .normalization
+        .canonical_source
+        .clone();
+    let mut pipeline = DetectorInputPipeline::with_release_policy(
+        complete_anchor_config(profile)?,
+        crate::ComponentReleasePolicy::CompleteChannelOrDeadline {
+            canonical_source: source,
+        },
+    );
+    let selected = records
+        .iter()
+        .filter(|record| record.admitted_miniseed().source().channel() == "HHZ")
+        .cloned()
+        .collect::<Vec<_>>();
+    let origin = selected[0].admitted_miniseed().start_time_utc();
+    let clock = manual_clock()?;
+    let mut undeclared = drive_complete_anchor(&mut pipeline, &selected, &clock, origin)?;
+    undeclared.extend(pipeline.finish(&clock)?);
+    assert!(!undeclared.is_empty());
+    for frame in &undeclared {
+        let window = frame.component_window().summary();
+        assert_eq!(window.component_basis, None);
+        assert!(!serde_json::to_string(window)?.contains("component_basis"));
+        assert_eq!(window.eligibility, crate::ComponentEligibility::Ineligible);
+        assert!(window.coverage_is_incomplete());
+    }
+    let mut regularized = crate::VerticalMotionObserver::for_nyquist_regularized_response(1)?;
+    let mut refused = 0;
+    for frame in &vertical {
+        let motion = regularized.observe(frame)?;
+        if frame.resampling().channels()[0].resampled().is_some() {
+            refused += 1;
+            assert_eq!(
+                motion.pga.unavailable,
+                Some(crate::VerticalMotionUnavailable::UnsupportedBasis)
+            );
+        }
+    }
+    assert!(refused > 0);
+    Ok(())
+}
+
+#[test]
+fn declared_vertical_motion_recovers_locally_and_is_packetization_invariant()
+-> Result<(), Box<dyn Error>> {
+    let metadata = complete_anchor_metadata("ODD01")?;
+    let waveform = source_waveform(4_000);
+    let profile = ResponseCorrectionProfile::CompensatedAnchorV5;
+    let records = records_for_plan(&metadata, "ODD01", &waveform, &[100; 40], "vertical-a", 1)?;
+    let frames = run_declared_vertical(&records, "HHZ", profile)?;
+    let available = frames
+        .iter()
+        .filter(|frame| vertical_valid_from(frame).is_some())
+        .collect::<Vec<_>>();
+    assert!(available.len() > 4);
+    let mut one = crate::VerticalMotionObserver::new(1)?;
+    let _first = one.observe(available[0])?;
+    let mut expected = one.clone();
+    assert!(matches!(
+        one.observe(available[0]),
+        Err(crate::StationMotionError::Backwards { .. })
+    ));
+    assert_eq!(one.observe(available[1])?, expected.observe(available[1])?);
+    let gap = one.observe(available[3])?;
+    let fresh = crate::VerticalMotionObserver::new(1)?.observe(available[3])?;
+    assert_eq!(gap.reset, Some(crate::MotionReset::Gap));
+    assert_eq!((gap.pga, gap.pgv), (fresh.pga, fresh.pgv));
+
+    let mut published = crate::VerticalMotionObserver::new(1)?;
+    let published = frames
+        .iter()
+        .map(|frame| published.observe(frame))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(
+        published
+            .iter()
+            .any(|motion| motion.pga.vertical_peak.is_some())
+    );
+    let records = records_for_plan(&metadata, "ODD01", &waveform, &[1_000; 4], "vertical-b", 1)?;
+    let mut packetized = crate::VerticalMotionObserver::new(1)?;
+    let alternate = run_declared_vertical(&records, "HHZ", profile)?
+        .iter()
+        .map(|frame| packetized.observe(frame))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(published, alternate);
+    Ok(())
+}
+
 fn run_complete_anchor(
     records: &[Arc<NormalizedWaveformRecord>],
     profile: ResponseCorrectionProfile,

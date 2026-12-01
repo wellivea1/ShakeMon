@@ -20,6 +20,12 @@ use crate::{
 mod coefficients;
 #[cfg(test)]
 mod tests;
+mod vertical;
+
+pub use vertical::{
+    VERTICAL_MOTION_IDENTITY, VerticalMotionFrame, VerticalMotionObserver,
+    VerticalMotionUnavailable, VerticalWindowMotion,
+};
 
 pub const STATION_MOTION_IDENTITY: &str = "eew-core/causal-band-limited-station-motion/1";
 pub const MOTION_SAMPLE_RATE_HZ: u32 = 50;

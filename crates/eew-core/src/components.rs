@@ -897,6 +897,55 @@ impl TripletRelease {
     }
 }
 
+/// Which components a measurement was computed from (ADR-0114).
+///
+/// Released three-component products carry no basis field, and its absence
+/// means [`Self::ThreeComponent`]. Vertical-only products always name their
+/// basis, so no consumer can take them for horizontal or triplet evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComponentBasis {
+    ThreeComponent,
+    VerticalOnly,
+}
+
+/// One explicitly declared vertical-only channel (ADR-0114 stage 0).
+///
+/// The declaration names one full source identifier and selects the
+/// single-channel release. It does not establish direction: vertical-only
+/// consumers require admitted StationXML geometry classified as vertical and
+/// never read the channel code.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct DeclaredVerticalChannel {
+    source: String,
+}
+
+impl DeclaredVerticalChannel {
+    pub fn new(source: String) -> Result<Self, ComponentAssemblyError> {
+        eew_ingest::WaveformSourceIdentity::from_fdsn_source_id(&source).map_err(|_| {
+            ComponentAssemblyError::InvalidConfig {
+                reason: "invalid declared vertical source identifier",
+            }
+        })?;
+        Ok(Self { source })
+    }
+
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+}
+
+/// Coverage release for a declared vertical-only channel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerticalRelease {
+    /// Complete coverage of the declared channel releases at once.
+    CompleteChannelOrDeadline,
+    /// Early release also requires the channel's unique timing precision.
+    PrecisionAlignedChannelOrDeadline,
+}
+
 impl ComponentReleasePolicy {
     fn coverage_reason(
         &self,
@@ -1362,6 +1411,10 @@ pub struct AssembledComponentWindowSummary {
     pub quality_reasons: Vec<ComponentQualityReason>,
     pub component_count: usize,
     pub components: Vec<ComponentRecordSummary>,
+    /// Present only for a declared vertical-only group (ADR-0114). Absence
+    /// means the three-component requirement applied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub component_basis: Option<ComponentBasis>,
     pub original_records_retained: bool,
     pub sample_values_displayed: bool,
     pub experimental: bool,
@@ -1656,6 +1709,8 @@ pub struct ComponentAssembler {
     config: ComponentAssemblyConfig,
     release_policy: ComponentReleasePolicy,
     precision_aligned_single_channel: bool,
+    /// Declared vertical-only group: one vertical channel is the complete set.
+    vertical_only: bool,
     deadline_wait_nanos: u64,
     last_processing_time: Option<MonotonicTimestamp>,
     pending: BTreeMap<WindowKey, PendingWindow>,
@@ -1692,6 +1747,7 @@ impl ComponentAssembler {
             config,
             release_policy,
             precision_aligned_single_channel: false,
+            vertical_only: false,
             deadline_wait_nanos: config.reorder_window_nanos(),
             last_processing_time: None,
             pending: BTreeMap::new(),
@@ -1733,6 +1789,36 @@ impl ComponentAssembler {
         let mut assembler =
             Self::with_single_channel_coverage_wait(config, canonical_source, deadline_wait_nanos)?;
         assembler.precision_aligned_single_channel = true;
+        Ok(assembler)
+    }
+
+    /// Declared vertical-only group (ADR-0114): the same single-channel
+    /// release, with one admitted vertical as the complete component set.
+    ///
+    /// Coverage, continuity, geometry, compatibility and channel-code checks
+    /// are unchanged. Only the required count changes, from one vertical and
+    /// two horizontals to one vertical and none, and each window names its
+    /// basis. Three-component assemblers are unaffected.
+    pub fn with_declared_vertical_coverage_wait(
+        config: ComponentAssemblyConfig,
+        vertical: &DeclaredVerticalChannel,
+        release: VerticalRelease,
+        deadline_wait_nanos: u64,
+    ) -> Result<Self, ComponentAssemblyError> {
+        let source = vertical.source().to_owned();
+        let mut assembler = match release {
+            VerticalRelease::CompleteChannelOrDeadline => {
+                Self::with_single_channel_coverage_wait(config, source, deadline_wait_nanos)?
+            }
+            VerticalRelease::PrecisionAlignedChannelOrDeadline => {
+                Self::with_precision_aligned_single_channel_coverage_wait(
+                    config,
+                    source,
+                    deadline_wait_nanos,
+                )?
+            }
+        };
+        assembler.vertical_only = true;
         Ok(assembler)
     }
 
@@ -3198,10 +3284,11 @@ impl ComponentAssembler {
         }
 
         let (eligibility, quality_reasons) =
-            evaluate_quality(&representatives, &components, &channels);
+            evaluate_quality(&representatives, &components, &channels, self.vertical_only);
         let summary = AssembledComponentWindowSummary {
             schema_version: "eew.component-window.summary/2",
             assembler_identity: match self.release_policy {
+                _ if self.vertical_only => "eew-core/bounded-declared-vertical-window/1",
                 ComponentReleasePolicy::Deadline => COMPONENT_ASSEMBLER_IDENTITY,
                 ComponentReleasePolicy::DeclaredTriplet { .. } => {
                     "eew-core/bounded-declared-triplet-window/1"
@@ -3225,6 +3312,7 @@ impl ComponentAssembler {
             quality_reasons,
             component_count: channels.len(),
             components,
+            component_basis: self.vertical_only.then_some(ComponentBasis::VerticalOnly),
             original_records_retained: true,
             sample_values_displayed: false,
             experimental: true,
@@ -3404,7 +3492,10 @@ fn evaluate_quality(
     records: &[Arc<NormalizedWaveformRecord>],
     components: &[ComponentRecordSummary],
     channels: &[ComponentChannelWindow],
+    vertical_only: bool,
 ) -> (ComponentEligibility, Vec<ComponentQualityReason>) {
+    // A declared vertical-only group requires one vertical and no horizontal.
+    let (required_components, required_horizontals) = if vertical_only { (1, 0) } else { (3, 2) };
     let mut reasons = Vec::new();
     let mut ineligible = false;
     let mut degraded = false;
@@ -3455,10 +3546,10 @@ fn evaluate_quality(
             }
         }
     }
-    if records.len() != 3 {
+    if records.len() != required_components {
         reasons.push(ComponentQualityReason::IncompleteComponentCount {
             observed: records.len(),
-            required: 3,
+            required: required_components,
         });
         ineligible = true;
     }
@@ -3489,10 +3580,10 @@ fn evaluate_quality(
         });
         ineligible = true;
     }
-    if horizontal_count != 2 {
+    if horizontal_count != required_horizontals {
         reasons.push(ComponentQualityReason::UnexpectedHorizontalCount {
             observed: horizontal_count,
-            required: 2,
+            required: required_horizontals,
         });
         ineligible = true;
     }
