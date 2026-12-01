@@ -19,9 +19,19 @@ The personal view is a map and one card at the lower left. Read the source line 
 | **Site decision · Expired** or **Cancelled** | The regional policy producer published a terminal revision for the selected site. |
 | **Recorded decision** | The card shows the last recorded state and revision. Current alert status is unknown. The recorded expiry uses the producer's clock. Open Details to inspect the decision. |
 | **Alert status unavailable** | The console cannot present current decision state. Examples include disconnection, stalled regional publications, a stale replay clock, or an ambiguous or faulted decision owner. Read the reason beneath the headline. The map itself can still be explored. |
-| **Display test · local example** | You chose **Details → Preview alert card**. **End test** closes the example. The current card remains visible. |
+| **Sample alert** | You chose **Details → Preview alert card**. The card is labelled **Sample · not a real earthquake** and shows every part a full alert can carry. **End test** closes it. The current card remains visible. |
 
 **Details** shows the service connection, data source and alert output. For a current live-shadow assessment, **Inspect original motion field** opens the exact parent revision in the Map inspector. That inspection follows the original Watch assessment and lease. A below-threshold result shows the original site score and issue threshold in the decision's motion units. Map inspection shows published grid cells. Acknowledging an available local presentation records that choice on the device. To see more on the same map, expand **Workspaces and map layers** and turn on **Stations and traces** or **Published event and shaking layers**. Both start off for a personal user. Desktop notifications, sound, speech and automated protective actions are disabled.
+
+### Reading a full alert card
+
+Under the headline, a card can carry more when the service supplies it. Each line names its basis:
+
+- **Strong shaking possible in about 9–14 s** with a bar: the window when strong shaking (S waves) could reach your saved location. It is a range from the model's fast and slow speeds, labelled *not calibrated*, with its clock. It is never a single countdown and never shows zero or a negative time. Later it reads **may be arriving now**, **expected arrival passed … ago**, or **too close for advance warning**.
+- The shaking line says whether shaking was measured nearby or is expected, and whether the relation is calibrated.
+- **If you feel shaking or get an official alert: Drop, Cover, Hold On.** appears on an active alert. ShakeMon does not issue official warnings.
+- The distance from the estimated source, magnitude and revision are preliminary.
+- The footer points to official alerts, which come first.
 
 ### Set your location
 

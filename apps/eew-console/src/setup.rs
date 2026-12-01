@@ -665,12 +665,13 @@ pub(super) fn display_test(ui: &mut Ui, open: &mut bool) {
     if *open {
         ui.add_space(4.);
         let width = ui.available_width().min(347.);
-        if operator::alert_face(
+        if operator::alert_card(
             ui,
             width,
-            "Display test · local example",
-            "Example alert",
-            "Preview of an in-app decision",
+            "Sample · not a real earthquake",
+            "Sample alert",
+            "Strong shaking possible at your location",
+            &crate::alert_card::Facts::sample(),
             Some(crate::alerts::Level::Watch),
             Some("End test"),
         ) {

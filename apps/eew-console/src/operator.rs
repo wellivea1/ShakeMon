@@ -826,6 +826,34 @@ pub(super) fn alert_face(
     level: Option<crate::alerts::Level>,
     action: Option<&str>,
 ) -> bool {
+    alert_card(
+        ui,
+        width,
+        scope,
+        headline,
+        detail,
+        &crate::alert_card::Facts::default(),
+        level,
+        action,
+    )
+}
+
+/// The card with its optional tiers: timing range, shaking, the conditional
+/// action note, source and revision, then data age and the official pointer.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one call per card state keeps the face and its tiers together"
+)]
+pub(super) fn alert_card(
+    ui: &mut Ui,
+    width: f32,
+    scope: &str,
+    headline: &str,
+    detail: &str,
+    facts: &crate::alert_card::Facts,
+    level: Option<crate::alerts::Level>,
+    action: Option<&str>,
+) -> bool {
     let background = match level {
         Some(crate::alerts::Level::Warning) => Color32::from_rgb(86, 44, 41),
         Some(_) => Color32::from_rgb(79, 58, 37),
@@ -874,8 +902,80 @@ pub(super) fn alert_face(
                 .size(11.5)
                 .color(Color32::from_rgb(210, 222, 211)),
         );
+        card_tiers(ui, facts);
     });
     clicked
+}
+
+fn card_tiers(ui: &mut Ui, facts: &crate::alert_card::Facts) {
+    use crate::alert_card::{ACTION_NOTE, Timing};
+    if facts.is_empty() {
+        return;
+    }
+    let soft = Color32::from_rgb(210, 222, 211);
+    ui.add_space(4.);
+    if let Some(timing) = facts.timing {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(timing.headline())
+                    .size(14.)
+                    .strong()
+                    .color(Color32::from_rgb(255, 236, 200)),
+            );
+            if let Some(horizon) = timing.horizon() {
+                ui.label(RichText::new(horizon).size(11.).italics().color(soft));
+            }
+        });
+        if let Timing::Ahead {
+            earliest_s,
+            latest_s,
+        } = timing
+        {
+            // A 0-60 s track with the expected window shaded; no needle.
+            let (track, _) =
+                ui.allocate_exact_size(vec2(ui.available_width().min(260.), 8.), Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(track, 3, Color32::from_rgb(58, 72, 66));
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "a 0-60 s fraction maps to screen points"
+            )]
+            let x = |s: f64| track.left() + track.width() * (s.clamp(0.0, 60.0) / 60.0) as f32;
+            let window = Rect::from_min_max(
+                pos2(x(earliest_s), track.top()),
+                pos2(x(latest_s).max(x(earliest_s) + 3.), track.bottom()),
+            );
+            p.rect_filled(window, 3, Color32::from_rgb(235, 170, 80));
+        }
+        if let Some(basis) = &facts.timing_basis {
+            ui.label(RichText::new(basis).size(10.5).color(soft));
+        }
+    }
+    if let Some(shaking) = &facts.shaking {
+        ui.label(
+            RichText::new(shaking)
+                .size(12.)
+                .color(Color32::from_rgb(240, 236, 222)),
+        );
+    }
+    if facts.action {
+        ui.label(
+            RichText::new(ACTION_NOTE)
+                .size(12.)
+                .strong()
+                .color(Color32::from_rgb(248, 245, 231)),
+        );
+    }
+    if let Some(source) = &facts.source {
+        ui.label(RichText::new(source).size(11.).color(soft));
+    }
+    if let Some(footer) = &facts.footer {
+        ui.label(
+            RichText::new(footer)
+                .size(10.5)
+                .color(Color32::from_rgb(175, 192, 181)),
+        );
+    }
 }
 pub(super) fn alerts_workspace(c: &mut Console, ui: &mut Ui, now: Instant) {
     if std::mem::take(&mut c.operator.capture_alert_update) {
@@ -1360,6 +1460,66 @@ impl Console {
             .accept_map_pick(latitude, longitude, metres_per_point);
     }
 
+    /// Card tiers for the saved location: an active decision adds the
+    /// conditional action note; any current site-arrival reference adds the
+    /// strong-shaking range on its own clock. Nothing is invented when a
+    /// product is absent.
+    fn card_facts(
+        &self,
+        alert: &Summary,
+        wall: Option<ProtocolTimestamp>,
+    ) -> crate::alert_card::Facts {
+        use crate::alert_card::{Facts, MODEL_SPREAD, OFFICIAL_FIRST, timing_from_reference};
+        let mut facts = Facts::default();
+        if !alert.show_site_evidence {
+            return facts;
+        }
+        let Some(site) = self.my_location() else {
+            return facts;
+        };
+        if alert.level.is_some() {
+            facts.action = true;
+            facts.shaking = Some(
+                "Shaking measured near your location passed the experimental threshold".to_owned(),
+            );
+        }
+        let replay = self
+            .backend
+            .clock
+            .and_then(|clock| clock.replay_position_ns);
+        let reference = self
+            .projected
+            .site_arrivals_for(&site.site_id, site.revision, &self.backend)
+            .into_iter()
+            .flat_map(|product| {
+                product.payload.sources.iter().filter_map(move |source| {
+                    Some((&product.payload.clock, source.values.as_ref()?))
+                })
+            })
+            .find_map(|(clock, values)| {
+                let live = matches!(
+                    clock,
+                    eew_products::site_arrival::SiteReferenceClock::Live { .. }
+                );
+                let now = match wall {
+                    Some(wall) => wall.unix_nanos(),
+                    None if live => return None,
+                    None => 0,
+                };
+                timing_from_reference(clock, values, now, replay)
+                    .map(|(timing, basis)| (timing, basis, values.slant_distance_km))
+            });
+        if let Some((timing, basis, distance_km)) = reference {
+            facts.timing = Some(timing);
+            facts.timing_basis = Some(format!("{MODEL_SPREAD} · {basis}"));
+            facts.source = Some(format!(
+                "About {distance_km:.0} km from the estimated source · preliminary"
+            ));
+        }
+        facts.footer = Some(OFFICIAL_FIRST.to_owned());
+        facts
+    }
+
     /// "Your location" beside the map. Not modal, so "Choose on map" works.
     pub(super) fn show_location_sheet(&mut self, ctx: &egui::Context) {
         if !self.location.is_open() {
@@ -1480,6 +1640,11 @@ impl Console {
             .screenshot
             .as_ref()
             .is_some_and(crate::screenshot::Capture::omits_private_sites);
+        let facts = if shareable {
+            crate::alert_card::Facts::default()
+        } else {
+            self.card_facts(&alert, wall)
+        };
         let viewport = ctx.content_rect();
         let maxw = (viewport.width() - 28.).clamp(190., 330.);
         let area = egui::Area::new("watch status card".into())
@@ -1492,12 +1657,13 @@ impl Console {
                 } else {
                     "Details"
                 };
-                if alert_face(
+                if alert_card(
                     ui,
                     maxw,
                     &format!("Experimental · {}", self.watch_source()),
                     &alert.title,
                     &alert.detail,
+                    &facts,
                     alert.level,
                     (!shareable).then_some(action),
                 ) {
@@ -3428,7 +3594,7 @@ mod tests {
         assert!(!console.operator.monitor_test);
         assert!(has_text(&active, "Active site decision"));
         assert!(has_text(&active, "Personal test alerts"));
-        for sample in ["Example alert", "End test", "Preview alert card"] {
+        for sample in ["Sample alert", "End test", "Preview alert card"] {
             assert!(
                 !has_text(&active, sample),
                 "sample control remained active: {sample}"

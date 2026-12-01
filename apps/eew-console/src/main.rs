@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod a11y;
+mod alert_card;
 mod alerts;
 mod archive_inspector;
 mod atlas;
