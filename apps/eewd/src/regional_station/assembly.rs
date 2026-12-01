@@ -234,6 +234,7 @@ impl RegionalStationRuntime {
             "physical triplet requires fresh working station processing"
         );
         station.processor = selection.processor(producer)?;
+        station.declared_triplet = Some(selection.triplet.clone());
         Ok(())
     }
 }

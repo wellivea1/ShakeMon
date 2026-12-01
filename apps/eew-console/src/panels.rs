@@ -998,7 +998,7 @@ fn historical_response_status(ui: &mut Ui, status: &serde_json::Value) {
                     for reason in reasons {
                         if let Some((windows, label)) = reason["windows"]
                             .as_u64()
-                            .zip(historical_response_reason(&reason["native_reason"]))
+                            .zip(response_correction_reason(&reason["native_reason"]))
                         {
                             note(ui, &format!("{label} · {windows} windows"));
                         }
@@ -1028,7 +1028,7 @@ fn historical_response_status(ui: &mut Ui, status: &serde_json::Value) {
         });
 }
 
-fn historical_response_reason(reason: &serde_json::Value) -> Option<String> {
+pub(crate) fn response_correction_reason(reason: &serde_json::Value) -> Option<String> {
     let code = reason["reason"].as_str()?;
     let (code, details) = if code == "bounded_full_response_rejected" {
         let detail = &reason["detail"];

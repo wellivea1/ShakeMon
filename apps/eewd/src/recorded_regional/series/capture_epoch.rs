@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::recorded_regional::{Protocol, reset_order::VerifiedOrder};
 use anyhow::{Context, Result, ensure};
 use eew_capture::{CaptureStorage, verify_manifest_file};
 use eew_core::ClockReading;
@@ -34,6 +35,7 @@ pub(super) struct VerifiedEpochs {
     pub(super) rows: Vec<Value>,
     pub(super) changed: BTreeSet<String>,
     pub(super) session_boundaries: BTreeMap<usize, Vec<SessionBoundary>>,
+    pub(super) capture_order: BTreeMap<usize, VerifiedOrder>,
 }
 
 #[derive(Serialize)]
@@ -144,6 +146,10 @@ pub(super) fn verify(
             .as_str()
             .context("missing original capture endpoint")?;
         let storage = &storages[&connection.id];
+        let ingress = (journal.is_some() && matches!(connection.protocol, Protocol::V4))
+            .then(|| connection.ingress())
+            .transpose()?;
+        let mut last_capture_line = None;
         let mut objects = BTreeSet::new();
         let mut sessions = BTreeSet::new();
         let mut first = None;
@@ -168,6 +174,26 @@ pub(super) fn verify(
                     delivery.processing_clock.monotonic == arrival
                         && delivery.processing_clock.utc == raw.arrival_utc(),
                     "loss journal replay requires the original receipt reading for every delivery"
+                );
+            }
+            if let (Some(journal), Some(ingress)) = (journal, &ingress)
+                && let Some((line, event)) =
+                    journal.capture(&connection.id, &receipt.manifest_sha256)
+            {
+                ensure!(
+                    last_capture_line.is_none_or(|last| line > last),
+                    "recorded deliveries regress in original captured journal order"
+                );
+                last_capture_line = Some(line);
+                verified_epochs.capture_order.insert(
+                    index,
+                    VerifiedOrder::bind(
+                        journal.original_run().result_sha256,
+                        line,
+                        event,
+                        &verified,
+                        ingress.session(),
+                    )?,
                 );
             }
             if let Some((prior, previous_arrival)) = &last {

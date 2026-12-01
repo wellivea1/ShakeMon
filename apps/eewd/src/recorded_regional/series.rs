@@ -434,6 +434,7 @@ pub fn run_series_from_reader(
                     rows: epoch_rows,
                     changed: changed_sessions,
                     session_boundaries,
+                    capture_order,
                 } = if sealed {
                     capture_epoch::verify(
                         &cfg,
@@ -597,6 +598,7 @@ pub fn run_series_from_reader(
                         delivery,
                         &storages,
                         &snapshots[delivery.metadata_index],
+                        capture_order.get(&index),
                         &mut file,
                     )?;
                     while let Some(advance) =
@@ -760,6 +762,7 @@ fn record_connection_loss(
         }
     };
     if !matches!(cause, LossCause::Declared) {
+        host.reset_recovery.end_transport(connection);
         loss["cause"] = json!(reason);
         loss["evidence_class"] = json!("component_only");
     }

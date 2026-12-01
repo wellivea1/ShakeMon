@@ -113,6 +113,9 @@ pub struct Frame {
     pub diagnostics: QualifiedCountDetectorDiagnostics,
     pub candidates: Vec<ProductEnvelope>,
     pub detector_resets: Vec<eew_station::QualifiedCountStationResetReason>,
+    /// The research-only hold kept a Quiet detector across this spike-excluded frame.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub detector_held_quiet: bool,
     #[serde(skip)]
     pub count_window: Option<super::count_window::CompletedWindow>,
 }
@@ -131,6 +134,7 @@ pub struct Station {
     regional: bool,
     verified_handoffs: bool,
     pasc_correction_continuity: bool,
+    quiet_hold: bool,
     assembler: ComponentAssembler,
     health: WaveformHealthAnalyzer,
     input: QualifiedCountDetectorInputAnalyzer,
@@ -145,7 +149,7 @@ impl Station {
         vertical: &'static str,
         producer: ProducerIdentity,
     ) -> Result<Self, crate::BackendError> {
-        Self::build(vertical, producer, None, false, false, false)
+        Self::build(vertical, producer, None, false, false, false, false)
     }
 
     pub fn with_assembly(
@@ -154,7 +158,15 @@ impl Station {
         selection: CountAssembly,
     ) -> Result<Self, crate::BackendError> {
         selection.validate_recorded()?;
-        Self::build(vertical, producer, Some(selection), false, false, false)
+        Self::build(
+            vertical,
+            producer,
+            Some(selection),
+            false,
+            false,
+            false,
+            false,
+        )
     }
 
     pub fn with_verified_regional_assembly(
@@ -163,7 +175,15 @@ impl Station {
         selection: CountAssembly,
     ) -> Result<Self, crate::BackendError> {
         selection.validate_verified_regional()?;
-        Self::build(vertical, producer, Some(selection), true, false, false)
+        Self::build(
+            vertical,
+            producer,
+            Some(selection),
+            true,
+            false,
+            false,
+            false,
+        )
     }
 
     pub fn with_verified_regional_handoff_assembly(
@@ -172,7 +192,15 @@ impl Station {
         selection: CountAssembly,
     ) -> Result<Self, crate::BackendError> {
         selection.validate_verified_regional()?;
-        Self::build(vertical, producer, Some(selection), true, true, false)
+        Self::build(
+            vertical,
+            producer,
+            Some(selection),
+            true,
+            true,
+            false,
+            false,
+        )
     }
 
     /// Explicit proposed PASC representation for the capture-verified regional lane.
@@ -189,6 +217,25 @@ impl Station {
             true,
             verified_handoffs,
             true,
+            false,
+        )
+    }
+
+    /// Research-only: hold a Quiet detector across confirmed short-spike
+    /// exclusions on this verified regional lane. The unselected thresholds and
+    /// every other reset stay unchanged; the lane receives its own identities.
+    pub fn with_quiet_hold_across_spike_exclusion(self) -> Result<Self, crate::BackendError> {
+        if !self.regional {
+            return Err(fail("quiet hold requires the verified regional count lane"));
+        }
+        Self::build(
+            self.vertical,
+            self.producer,
+            self.selection,
+            self.regional,
+            self.verified_handoffs,
+            self.pasc_correction_continuity,
+            true,
         )
     }
 
@@ -199,6 +246,7 @@ impl Station {
         regional: bool,
         verified_handoffs: bool,
         pasc_correction_continuity: bool,
+        quiet_hold: bool,
     ) -> Result<Self, crate::BackendError> {
         let configured = selection.unwrap_or_default();
         if !SOURCES.contains(&vertical) {
@@ -229,6 +277,11 @@ impl Station {
         } else {
             (cfg, station)
         };
+        let station = if quiet_hold {
+            station.with_quiet_hold_across_spike_exclusion()
+        } else {
+            station
+        };
         let precision_aligned =
             configured.release == CountRelease::PrecisionAlignedChannelOrDeadline;
         let extended_wait = (precision_aligned
@@ -252,7 +305,18 @@ impl Station {
                 }
             }
         };
-        let (component, identity) = if pasc_correction_continuity && verified_handoffs {
+        let (component, identity) = if quiet_hold {
+            let identity = match (regional, pasc_correction_continuity, verified_handoffs) {
+                (true, true, true) => "eew-backend/verified-regional-qualified-vertical/10",
+                (true, true, false) => "eew-backend/verified-regional-qualified-vertical/9",
+                (true, false, true) => "eew-backend/verified-regional-qualified-vertical/8",
+                (true, false, false) => "eew-backend/verified-regional-qualified-vertical/7",
+                (false, ..) => {
+                    return Err(fail("quiet hold requires the verified regional count lane"));
+                }
+            };
+            ("eew-backend/verified-regional-qualified-vertical", identity)
+        } else if pasc_correction_continuity && verified_handoffs {
             (
                 "eew-backend/verified-regional-qualified-vertical",
                 "eew-backend/verified-regional-qualified-vertical/6",
@@ -328,6 +392,7 @@ impl Station {
             regional,
             verified_handoffs,
             pasc_correction_continuity,
+            quiet_hold,
             assembler,
             health,
             input: QualifiedCountDetectorInputAnalyzer::new(cfg),
@@ -360,6 +425,7 @@ impl Station {
             self.regional,
             self.verified_handoffs,
             self.pasc_correction_continuity,
+            self.quiet_hold,
         )?;
         if !replacement {
             std::mem::swap(&mut self.assembler, &mut fresh.assembler);
@@ -438,6 +504,7 @@ impl Station {
         frame: &QualifiedCountDetectorInputFrameSummary,
         offered: u64,
         diagnostics: &QualifiedCountDetectorDiagnostics,
+        detector_held: bool,
     ) -> Option<super::count_window::CompletedWindow> {
         let ownership = &frame.source_ownership;
         let record = window
@@ -475,6 +542,7 @@ impl Station {
         Some(super::count_window::CompletedWindow::for_frame(
             observation,
             frame,
+            detector_held,
         ))
     }
 
@@ -522,6 +590,7 @@ impl Station {
                         frame.summary(),
                         valid_samples_offered,
                         &diagnostics,
+                        outcome.held_quiet_detector(),
                     )
                 } else {
                     None
@@ -542,6 +611,7 @@ impl Station {
                     diagnostics,
                     candidates,
                     detector_resets: outcome.resets().to_vec(),
+                    detector_held_quiet: outcome.held_quiet_detector(),
                     count_window,
                 });
             }

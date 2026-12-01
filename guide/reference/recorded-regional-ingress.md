@@ -90,8 +90,15 @@ sequence, metadata epoch, sample rate and the existing normalization contract.
 Sequence/resume state belongs to a connection and station. Equal sequence values
 at different stations or endpoints have no deduplication meaning. Numerical
 sequence gaps remain discontinuities, not counted lost samples. Latest-sequence
-repetition with different payload bytes is refused. Repeated/reordered transport
-input is recorded and withheld from scientific processing.
+repetition with different payload bytes is refused. After exact subscription
+checks, the adapter binds the latest in-order wire payload for each station
+across its two most recently bound transport sessions. An untracked session
+replaces the oldest binding once both slots are filled. This preserves the
+payload binding during a reconnect and covers records whose metadata admission
+fails. Older sessions retain their original capture receipts.
+The resume cursor advances only after successful normalization. The original
+bytes remain eligible for retry against a covering metadata epoch. Repeated or
+reordered admitted input is recorded and withheld from scientific processing.
 
 Secondary deliveries remain visible with their original capture, metadata,
 sample, timing and provider identities. For the most recent matching channel
@@ -472,7 +479,22 @@ With `native_station_diagnostics`, physical frame rows report how many channels
 reached response correction and resampling, their validity counts, the
 orientation disposition and the SHA-256 of any available canonical vectors.
 The digest uses little-endian f64 bits in sample order, with axes Z, N, E.
-Supply explicit processing clock advances to service expiry during silence.
+A forward packet on a declared component of the selected route can fail
+StationXML epoch admission. The refusal preserves its original receipt and
+withdraws that station's current motion at the supplied processing cut. It
+resets that station's working state while preserving closed sample time. The
+direct-motion and source consumers receive that same cut. An auxiliary channel
+or a refused packet fully covered by earlier admitted samples leaves the
+current station motion alone. Supply explicit processing clock advances to
+service expiry during silence.
+
+A pinned stopped regional journal can also prove an explicit SeedLink v4
+sequence reset on that station. If sequence zero was refused for a required
+metadata epoch, the recorded reader keeps the admitted cursor until a later
+receipt in the original captured sequence order normalizes successfully.
+The reader binds that order to the exact raw receipts and connection, station,
+and original session. Replay without the pinned evidence retains the ordinary
+admitted sequence checks.
 
 ### Qualified vertical counts
 

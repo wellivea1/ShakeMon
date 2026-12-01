@@ -11,6 +11,7 @@ use eew_core::{
     QualifiedCountContinuity, QualifiedCountDetectorInputFrame, QualifiedCountFirstSampleAnchor,
     QualifiedCountInitialization, QualifiedCountInputBasis, QualifiedCountResetReason,
     QualifiedCountSourceOwnership, RepeatedRailAssessment, WaveformHealthLevel,
+    WaveformHealthReason,
 };
 use eew_detect::{
     CandidateDetector, Phase, ResetReason, Step, ThresholdBasis,
@@ -42,6 +43,15 @@ const QUALIFIED_COUNT_PASC_CORRECTION_STATION_PROCESSOR_IDENTITY: &str =
     "eew-station/qualified-count-frame-to-candidate/5";
 const QUALIFIED_COUNT_PASC_CORRECTION_HANDOFF_STATION_PROCESSOR_IDENTITY: &str =
     "eew-station/qualified-count-frame-to-candidate/6";
+// Research-only variants that hold a Quiet detector across spike exclusions.
+const QUALIFIED_COUNT_DEVELOPMENT_QUIET_HOLD_STATION_PROCESSOR_IDENTITY: &str =
+    "eew-station/qualified-count-frame-to-candidate/7";
+const QUALIFIED_COUNT_HANDOFF_QUIET_HOLD_STATION_PROCESSOR_IDENTITY: &str =
+    "eew-station/qualified-count-frame-to-candidate/8";
+const QUALIFIED_COUNT_PASC_CORRECTION_QUIET_HOLD_STATION_PROCESSOR_IDENTITY: &str =
+    "eew-station/qualified-count-frame-to-candidate/9";
+const QUALIFIED_COUNT_PASC_CORRECTION_HANDOFF_QUIET_HOLD_STATION_PROCESSOR_IDENTITY: &str =
+    "eew-station/qualified-count-frame-to-candidate/10";
 
 /// Caller-owned resource configuration. Scientific detector configuration is
 /// still supplied by the detector factory and carries its own identity and
@@ -57,6 +67,8 @@ pub struct QualifiedCountStationProcessorConfig {
     verified_regional_handoffs: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pasc_correction_continuity: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    quiet_hold_across_spike_exclusion: bool,
 }
 
 impl QualifiedCountStationProcessorConfig {
@@ -73,6 +85,7 @@ impl QualifiedCountStationProcessorConfig {
             development_profile97: false,
             verified_regional_handoffs: false,
             pasc_correction_continuity: false,
+            quiet_hold_across_spike_exclusion: false,
         })
     }
 
@@ -85,6 +98,7 @@ impl QualifiedCountStationProcessorConfig {
         if initialization.is_zero_state() {
             self.verified_regional_handoffs = false;
             self.pasc_correction_continuity = false;
+            self.quiet_hold_across_spike_exclusion = false;
         }
         self
     }
@@ -114,6 +128,26 @@ impl QualifiedCountStationProcessorConfig {
         self
     }
 
+    /// Research-only detector continuity across a short-spike exclusion.
+    ///
+    /// A Quiet detector keeps its state over an available, continuous frame
+    /// that health excluded only for confirmed causal spikes and the
+    /// accompanying unavailable noise baseline. That frame feeds no samples,
+    /// performs no tests and updates no noise, so the held state carries the
+    /// previous average across a gap in its time support. Every other
+    /// exclusion, discontinuity, basis change and non-Quiet state keeps the
+    /// original reset. Thresholds stay unselected; this is not a promoted
+    /// detector change.
+    #[must_use]
+    pub const fn with_quiet_hold_across_spike_exclusion(mut self) -> Self {
+        if self.initialization.is_zero_state() {
+            self.initialization = QualifiedCountInitialization::FirstSampleAnchor;
+        }
+        self.development_profile97 = true;
+        self.quiet_hold_across_spike_exclusion = true;
+        self
+    }
+
     const fn input_pipeline_identity(self) -> &'static str {
         if self.pasc_correction_continuity && self.verified_regional_handoffs {
             eew_core::QUALIFIED_COUNT_PASC_CORRECTION_HANDOFF_INPUT_IDENTITY
@@ -129,6 +163,17 @@ impl QualifiedCountStationProcessorConfig {
     }
 
     const fn processor_identity(self) -> &'static str {
+        if self.quiet_hold_across_spike_exclusion {
+            return if self.pasc_correction_continuity && self.verified_regional_handoffs {
+                QUALIFIED_COUNT_PASC_CORRECTION_HANDOFF_QUIET_HOLD_STATION_PROCESSOR_IDENTITY
+            } else if self.pasc_correction_continuity {
+                QUALIFIED_COUNT_PASC_CORRECTION_QUIET_HOLD_STATION_PROCESSOR_IDENTITY
+            } else if self.verified_regional_handoffs {
+                QUALIFIED_COUNT_HANDOFF_QUIET_HOLD_STATION_PROCESSOR_IDENTITY
+            } else {
+                QUALIFIED_COUNT_DEVELOPMENT_QUIET_HOLD_STATION_PROCESSOR_IDENTITY
+            };
+        }
         if self.pasc_correction_continuity && self.verified_regional_handoffs {
             QUALIFIED_COUNT_PASC_CORRECTION_HANDOFF_STATION_PROCESSOR_IDENTITY
         } else if self.pasc_correction_continuity {
@@ -194,12 +239,20 @@ pub struct QualifiedCountDetectorDiagnostics {
 pub struct QualifiedCountFrameOutcome {
     candidates: Vec<DetectionCandidate>,
     resets: Vec<QualifiedCountStationResetReason>,
+    held_quiet_detector: bool,
 }
 
 impl QualifiedCountFrameOutcome {
     #[must_use]
     pub fn candidates(&self) -> &[DetectionCandidate] {
         &self.candidates
+    }
+
+    /// True when the research-only hold kept a Quiet detector over this
+    /// spike-excluded frame instead of resetting it.
+    #[must_use]
+    pub const fn held_quiet_detector(&self) -> bool {
+        self.held_quiet_detector
     }
 
     #[must_use]
@@ -471,6 +524,30 @@ where
             canonical_source: basis.canonical_source.clone(),
         };
         if summary.health.detection_recommendation == HealthUseRecommendation::Exclude {
+            if self.config.quiet_hold_across_spike_exclusion
+                && let Some(station) = self.stations.get_mut(&key)
+            {
+                let station_basis = StationBasis::from_frame(
+                    basis,
+                    &summary.observed_profile_id,
+                    summary.sample_rate_hz,
+                );
+                if summary.continuity == QualifiedCountContinuity::Continuous
+                    && station.detector.phase() == Phase::Quiet
+                    && only_confirmed_spike_exclusion(&summary.health.reasons)
+                    && station_resets(frame, Some(&*station), &station_basis).is_empty()
+                {
+                    station.basis = station_basis;
+                    station.next_input_utc = summary.output_end_exclusive_utc;
+                    station.previous_ownership = self
+                        .config
+                        .pasc_correction_continuity
+                        .then(|| summary.source_ownership.clone());
+                    outcome.held_quiet_detector = true;
+                    bump(&mut self.counters.health_excluded_frames)?;
+                    return Ok(outcome);
+                }
+            }
             if self.stations.remove(&key).is_some() {
                 outcome
                     .resets
@@ -571,7 +648,11 @@ where
             let latest_index = station.detector.samples_seen();
             let previous_phase = station.detector.phase();
             let step = observe_sample(&mut station.detector, *value, eligibility);
-            if self.config.pasc_correction_continuity {
+            // Original sample positions stay exact across PASC corrections and
+            // across samples omitted while a held detector skipped a frame.
+            if self.config.pasc_correction_continuity
+                || self.config.quiet_hold_across_spike_exclusion
+            {
                 if step.phase == Phase::Triggered && previous_phase != Phase::Triggered {
                     let utc = super::sample_instant(
                         valid_start,
@@ -795,6 +876,21 @@ fn station_resets<D>(
         }
     }
     unique
+}
+
+/// Health excluded the frame only for confirmed causal spikes, with at most the
+/// noise baseline those spikes made unavailable.
+fn only_confirmed_spike_exclusion(reasons: &[WaveformHealthReason]) -> bool {
+    reasons
+        .iter()
+        .any(|reason| matches!(reason, WaveformHealthReason::CausalSpike { .. }))
+        && reasons.iter().all(|reason| {
+            matches!(
+                reason,
+                WaveformHealthReason::CausalSpike { .. }
+                    | WaveformHealthReason::NoiseUnavailable { .. }
+            )
+        })
 }
 
 fn detector_reset_reason(resets: &[QualifiedCountStationResetReason]) -> ResetReason {

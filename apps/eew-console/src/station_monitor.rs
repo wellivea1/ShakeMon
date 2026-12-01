@@ -159,7 +159,12 @@ pub(crate) fn count_window_explanation(
                 "Input refused · missing response identity".to_owned()
             }
         },
-        Some(Disposition::HealthWithheld) => "Input withheld by waveform health".to_owned(),
+        Some(Disposition::HealthWithheld {
+            detector_held: false,
+        }) => "Input withheld by waveform health".to_owned(),
+        Some(Disposition::HealthWithheld {
+            detector_held: true,
+        }) => "Input withheld by waveform health · research hold kept the detector".to_owned(),
         Some(Disposition::FilterWarmup {
             samples_after_frame,
             required_samples,
@@ -662,8 +667,16 @@ mod tests {
         };
         for (disposition, expected) in [
             (
-                Disposition::HealthWithheld,
+                Disposition::HealthWithheld {
+                    detector_held: false,
+                },
                 "Input withheld by waveform health",
+            ),
+            (
+                Disposition::HealthWithheld {
+                    detector_held: true,
+                },
+                "Input withheld by waveform health · research hold kept the detector",
             ),
             (
                 Disposition::FilterWarmup {
@@ -793,8 +806,20 @@ mod tests {
 
         let mut wrong_origin = observation.clone();
         wrong_origin.source_first_sample_index += 1;
-        let wrong = detail_cut(wrong_origin, Disposition::HealthWithheld, &[]);
-        let mut wrong_cut = detail_cut(observation, Disposition::HealthWithheld, &[]);
+        let wrong = detail_cut(
+            wrong_origin,
+            Disposition::HealthWithheld {
+                detector_held: false,
+            },
+            &[],
+        );
+        let mut wrong_cut = detail_cut(
+            observation,
+            Disposition::HealthWithheld {
+                detector_held: false,
+            },
+            &[],
+        );
         wrong_cut.revision = Revision::new(wrong_cut.revision.get() + 1).unwrap();
         for detail in [wrong, wrong_cut] {
             let projected =

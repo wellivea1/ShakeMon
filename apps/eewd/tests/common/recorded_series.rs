@@ -1,3 +1,7 @@
+#[path = "recorded_pinned_reset.rs"]
+mod pinned_reset;
+#[path = "recorded_pooled_refusal.rs"]
+mod pooled_refusal;
 #[path = "recorded_policy_receiver.rs"]
 mod recorded_policy_receiver;
 #[path = "recorded_counts.rs"]
@@ -1835,6 +1839,255 @@ fn declared_triplet_keeps_auxiliary_channels_out_of_the_motion_owner() -> Result
     }
     assert_eq!(motion[0], motion[1]);
     assert_eq!(frames[0], frames[1]);
+    Ok(())
+}
+
+#[test]
+fn declared_triplet_withdraws_current_motion_only_for_a_forward_selected_epoch_refusal()
+-> Result<(), Box<dyn Error>> {
+    check_selected_epoch_refusal(75)
+}
+
+#[test]
+fn declared_triplet_withdraws_current_motion_at_an_explicit_sequence_reset_refusal()
+-> Result<(), Box<dyn Error>> {
+    check_selected_epoch_refusal(0)
+}
+
+fn check_selected_epoch_refusal(selected_refusal_sequence: u64) -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    let mut descriptor = fixture(root, 24)?;
+    let station = STATIONS[0];
+    let storage = Arc::new(FilesystemCaptureStorage::new(root.join("raw"))?);
+    descriptor["connections"][0]["subscriptions"][0]["selectors"]
+        .as_array_mut()
+        .ok_or("selectors")?
+        .push(json!("00_H_N_Z.3D"));
+
+    let original = metadata("2000", "Missing selected response epoch");
+    let (before, north) = original
+        .split_once(r#"<Channel code="HHN""#)
+        .ok_or("north channel")?;
+    let (_, after) = north.split_once("</Channel>").ok_or("north end")?;
+    let missing = format!("{before}{after}");
+    let path = root.join("without-north.xml");
+    fs::write(&path, &missing)?;
+    let mut snapshot = descriptor["metadata"][0].clone();
+    snapshot["path"] = json!(path);
+    snapshot["sha256"] = json!(format!("{:x}", Sha256::digest(missing.as_bytes())));
+    descriptor["metadata"]
+        .as_array_mut()
+        .ok_or("metadata snapshots")?
+        .push(snapshot);
+
+    let deliveries = descriptor["deliveries"]
+        .as_array_mut()
+        .ok_or("deliveries")?;
+    for (index, delivery) in deliveries.iter_mut().enumerate() {
+        let record_end = u64::try_from(index / CHANNELS.len() + 1)? * 1_000_000_000;
+        delivery["processing_clock"] = json!(clock(record_end + 10)?);
+    }
+    let mut replayed = Vec::new();
+    if selected_refusal_sequence == 0 {
+        replayed.extend(deliveries.iter().rev().take(2).cloned());
+        for (index, delivery) in replayed.iter_mut().enumerate() {
+            delivery["processing_clock"] = json!(clock(24_000_000_076 + u64::try_from(index)?)?);
+        }
+    }
+    let mut refusals = Vec::new();
+    for (seconds, channel, sequence, metadata_index, cut_offset) in [
+        (24, "HNZ", 73, 0, 73),
+        (22, "HHN", 74, 1, 74),
+        (24, "HHN", selected_refusal_sequence, 1, 75),
+    ] {
+        let original = capture(
+            &storage,
+            "a",
+            station,
+            sequence,
+            frame_at(station, channel, seconds, sequence, 0)?,
+            "authored-recorded-series",
+        )?;
+        let cut = clock(24_000_000_000 + cut_offset)?;
+        refusals.push((original.receipt().record_id.clone(), cut));
+        deliveries.push(json!({
+            "connection": "a",
+            "manifest_file": original.receipt().manifest_file,
+            "manifest_sha256": original.receipt().manifest_sha256,
+            "metadata_index": metadata_index,
+            "processing_clock": cut,
+        }));
+    }
+    deliveries.extend(replayed.iter().cloned());
+    let mut continuation = station_deliveries(&storage, "a", station, 25..30, 0)?;
+    for (index, delivery) in continuation.iter_mut().enumerate() {
+        let record_end = 26 + u64::try_from(index / CHANNELS.len())?;
+        delivery["processing_clock"] = json!(clock(record_end * 1_000_000_000 + 10)?);
+    }
+    deliveries.extend(continuation);
+    descriptor["finish_clock"] = json!(clock(40_000_000_000)?);
+
+    let segment = pin(&root.join("selected-epoch.json"), &descriptor)?;
+    let index_path = root.join("selected-epoch.jsonl");
+    index(
+        &index_path,
+        &[
+            segment,
+            json!({"record_type":"finish", "processing_clock":descriptor["finish_clock"]}),
+        ],
+        1,
+        64 * 1024 * 1024,
+    )?;
+    let contents = fs::read_to_string(&index_path)?;
+    let (header, tail) = contents.split_once('\n').ok_or("series header")?;
+    let mut header: Value = serde_json::from_str(header)?;
+    header["native_station_motion"] = json!({"authority":"authored.selected.epoch"});
+    header["native_station_assembly"] = json!({
+        "release":"complete_triplet_or_deadline",
+        "maximum_wait_nanos":5_000_000_000_u64,
+        "triplets":[["FDSN:XF_REG01_00_H_H_Z","FDSN:XF_REG01_00_H_H_N","FDSN:XF_REG01_00_H_H_E"]],
+    });
+    let (direct, direct_sha256) = recorded_direct_configuration(root)?;
+    header["native_direct_motion"] = json!({
+        "path":direct, "sha256":direct_sha256, "authority":"authored.selected.direct",
+        "maximum_cell_comparisons":100_000,
+    });
+    header["native_observed_policy"] =
+        recorded_policy_selection(root, "selected-epoch-policy", 3_000_000_000)?;
+    fs::write(&index_path, format!("{header}\n{tail}"))?;
+
+    let output = root.join("result");
+    let result = run_series(&index_path, &output, producer()?)?;
+    assert_eq!(result["refused"], 3);
+    let retained: Vec<Value> = fs::read_to_string(output.join("segment-00000000.jsonl"))?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let refused: Vec<_> = retained
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row["record_type"] == "delivery_refused")
+        .collect();
+    assert_eq!(refused.len(), 3);
+    for ((_, row), (record_id, cut)) in refused.iter().zip(&refusals) {
+        assert_eq!(row["capture"]["record_id"], *record_id);
+        assert_eq!(row["processing_clock"], json!(cut));
+    }
+    for (_, row) in &refused[..2] {
+        assert!(row["terminal_motion_products"].is_null(), "{row:#}");
+    }
+    let (cut_index, cut) = refused[2];
+    assert_eq!(cut["scope"], "declared_station_epoch_refused");
+    let expected_refusal =
+        format!("no StationXML epoch covers waveform FDSN:XF_{station}_00_H_H_N");
+    assert!(
+        cut["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(&expected_refusal))
+    );
+    if selected_refusal_sequence == 0 {
+        let reoffers: Vec<_> = retained[cut_index + 1..]
+            .iter()
+            .filter(|row| row["record_type"] == "delivery")
+            .take(replayed.len())
+            .collect();
+        assert_eq!(reoffers.len(), 2);
+        assert_eq!(result["transport_overlaps_withheld"], 2);
+        assert_eq!(
+            reoffers[0]["sequence"],
+            json!({"kind":"duplicate","sequence":72})
+        );
+        assert_eq!(
+            reoffers[1]["sequence"],
+            json!({"kind":"reordered","highest_seen":72,"current":71})
+        );
+        for (row, original) in reoffers.into_iter().zip(&replayed) {
+            assert_eq!(
+                row["capture"]["manifest_sha256"],
+                original["manifest_sha256"]
+            );
+            assert_eq!(row["processing_clock"], original["processing_clock"]);
+            assert_eq!(row["transport_overlap_withheld"], true);
+            assert!(row["products"].is_null());
+        }
+    }
+    let prior = retained[..cut_index]
+        .iter()
+        .flat_map(|row| row["products"].as_array().into_iter().flatten())
+        .rfind(|p| p["product_kind"] == "station_ground_motion" && p["lifecycle"] == "active")
+        .ok_or_else(|| {
+            format!(
+                "current motion before the selected epoch refusal: {:#}",
+                result["stations"]
+            )
+        })?;
+    assert!(prior["payload"]["pgv"]["peaks"].is_object());
+    let terminal = cut["terminal_motion_products"]
+        .as_array()
+        .and_then(|products| {
+            products
+                .iter()
+                .find(|p| p["product_id"] == prior["product_id"])
+        })
+        .ok_or("selected epoch refusal did not withdraw the current station motion")?;
+    assert_eq!(terminal["lifecycle"], "expired");
+    assert_eq!(
+        terminal["revision"].as_u64(),
+        prior["revision"].as_u64().map(|value| value + 1)
+    );
+    assert_eq!(terminal["payload"], prior["payload"]);
+    let on_cut = |kind: &str| {
+        retained[cut_index + 1..]
+            .iter()
+            .take_while(|row| row["record_type"] != "delivery")
+            .find(|row| {
+                row["record_type"] == kind && row["processing_clock"] == cut["processing_clock"]
+            })
+    };
+    let direct = on_cut("native_direct_motion_update").ok_or("same-cut grid withdrawal")?;
+    assert!(
+        direct["products"]
+            .as_array()
+            .is_some_and(|products| products.iter().any(|p| {
+                p["product_kind"] == "ground_motion_grid" && p["lifecycle"] == "expired"
+            })),
+        "{direct:#}"
+    );
+    let policy = on_cut("native_observed_policy_update").ok_or("same-cut site withdrawal")?;
+    let policy_products = policy["products"].as_array().ok_or("site products")?;
+    assert!(
+        policy_products
+            .iter()
+            .any(|product| product["product_kind"] == "site_impact"
+                && product["payload"]["state"] == "no_current_inputs")
+    );
+    let preview = policy_products
+        .iter()
+        .find(|product| {
+            product["payload_schema_version"] == eew_backend::site::policy::PREVIEW_SCHEMA
+        })
+        .ok_or("recorded preview")?;
+    let preview: eew_backend::site::policy::PolicyPreview =
+        serde_json::from_value(preview["payload"].clone())?;
+    assert!(!preview.warning_capability && !preview.protective_action_capability);
+    assert!(preview.history.last().is_some_and(|revision| {
+        revision.action == eew_core::DecisionAction::Cancel
+            && Some(revision.generated_at_monotonic.nanos())
+                == cut["processing_clock"]["monotonic"].as_u64()
+    }));
+    let recovered = retained[cut_index + 1..]
+        .iter()
+        .flat_map(|row| row["products"].as_array().into_iter().flatten())
+        .find(|p| {
+            p["product_kind"] == "station_ground_motion"
+                && p["lifecycle"] == "active"
+                && p["payload"]["pgv"]["peaks"].is_object()
+        })
+        .ok_or_else(|| {
+            format!("a fresh selected triplet did not recover physical values: {result:#}")
+        })?;
+    assert_ne!(recovered["product_id"], terminal["product_id"]);
     Ok(())
 }
 

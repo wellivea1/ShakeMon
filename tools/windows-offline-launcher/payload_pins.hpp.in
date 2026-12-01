@@ -1,0 +1,13 @@
+#pragma once
+
+// Generated from the independently pinned installer-input manifest.
+namespace pins {
+inline constexpr auto manifest_sha = L"@manifest_hash@";
+inline constexpr auto manifest_size = @manifest_size@ull;
+inline constexpr auto daemon_sha = L"@daemon_hash@";
+inline constexpr auto daemon_size = @daemon_size@ull;
+inline constexpr auto console_sha = L"@console_hash@";
+inline constexpr auto console_size = @console_size@ull;
+inline constexpr auto catalog_sha = L"@catalog_hash@";
+inline constexpr auto catalog_size = @catalog_size@ull;
+}

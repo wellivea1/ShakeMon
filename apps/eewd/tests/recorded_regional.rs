@@ -967,6 +967,123 @@ fn subscription_identity_and_sequence_refusals_do_not_advance_other_stations()
 }
 
 #[test]
+fn a_refused_raw_receipt_fences_conflicting_reuse_without_advancing_admission()
+-> Result<(), Box<dyn Error>> {
+    use eew_core::{NormalizationError, SeedLinkIngressError};
+    use eew_ingest::SequenceDisposition;
+
+    let root = TempDir::new()?;
+    let storage = Arc::new(FilesystemCaptureStorage::new(root.path().join("original"))?);
+    let alternate = Arc::new(FilesystemCaptureStorage::new(
+        root.path().join("alternate"),
+    )?);
+    let mut ingress = connection("a", storage.root())?.ingress()?;
+    let metadata = snapshot(&metadata("2000", "authored verified transport custody"))?;
+    let station = SeedLinkStationKey::new("XF", "REG01")?;
+    let admit =
+        |sequence, second, change, storage: &Arc<FilesystemCaptureStorage>, session: &str| {
+            capture(
+                storage,
+                "a",
+                "REG01",
+                sequence,
+                frame("REG01", "HHZ", second, sequence, change)?,
+                session,
+            )
+        };
+
+    let first = admit(10, 0, 0, &storage, "predecessor")?;
+    ingress.admit_verified(&first, &[&metadata])?;
+    let refused = admit(12, 2, 0, &storage, "current")?;
+    assert!(matches!(
+        ingress.admit_verified(&refused, &[]),
+        Err(SeedLinkIngressError::Normalization(
+            NormalizationError::MissingEpoch { .. }
+        ))
+    ));
+    assert_eq!(ingress.resume().cursor(&station), Some(10));
+
+    // A late original can still fill the scientific cursor behind the verified
+    // wire receipt. It does not replace the newer wire payload on that route.
+    let late = admit(11, 1, 0, &storage, "predecessor")?;
+    assert!(matches!(
+        ingress.admit_verified(&late, &[&metadata])?.sequence,
+        SequenceDisposition::Contiguous {
+            previous: 10,
+            current: 11
+        }
+    ));
+    let other = capture(
+        &storage,
+        "a",
+        "REG02",
+        12,
+        frame("REG02", "HHZ", 2, 12, 0)?,
+        "same-transport-session",
+    )?;
+    assert!(matches!(
+        ingress.admit_verified(&other, &[&metadata])?.sequence,
+        SequenceDisposition::First { current: 12 }
+    ));
+    let conflict = admit(12, 2, 1, &alternate, "current")?;
+    assert_eq!(conflict.receipt().record_id, refused.receipt().record_id);
+    assert_ne!(
+        conflict.receipt().payload_sha256,
+        refused.receipt().payload_sha256
+    );
+    assert!(matches!(
+        ingress.admit_verified(&conflict, &[&metadata]),
+        Err(SeedLinkIngressError::SequenceConflict)
+    ));
+    assert_eq!(ingress.resume().cursor(&station), Some(11));
+
+    let retry = ingress.admit_verified(&refused, &[&metadata])?;
+    assert!(matches!(
+        retry.sequence,
+        SequenceDisposition::Contiguous {
+            previous: 11,
+            current: 12
+        }
+    ));
+    assert_eq!(retry.record.input_record_id(), refused.receipt().record_id);
+    assert_eq!(ingress.resume().cursor(&station), Some(12));
+
+    // A separate later session can supply an original below the unresolved
+    // raw frontier while still preceding the next scientific admission.
+    let ahead = admit(14, 4, 0, &storage, "current")?;
+    assert!(matches!(
+        ingress.admit_verified(&ahead, &[]),
+        Err(SeedLinkIngressError::Normalization(
+            NormalizationError::MissingEpoch { .. }
+        ))
+    ));
+    let successor = admit(13, 3, 0, &storage, "successor")?;
+    assert!(matches!(
+        ingress.admit_verified(&successor, &[]),
+        Err(SeedLinkIngressError::Normalization(
+            NormalizationError::MissingEpoch { .. }
+        ))
+    ));
+    let changed = admit(13, 3, 1, &alternate, "successor")?;
+    assert!(matches!(
+        ingress.admit_verified(&changed, &[&metadata]),
+        Err(SeedLinkIngressError::SequenceConflict)
+    ));
+    ingress.admit_verified(&successor, &[&metadata])?;
+    let confirmed_new_session = admit(14, 4, 1, &storage, "successor")?;
+    assert!(matches!(
+        ingress
+            .admit_verified(&confirmed_new_session, &[&metadata])?
+            .sequence,
+        SequenceDisposition::Contiguous {
+            previous: 13,
+            current: 14
+        }
+    ));
+    Ok(())
+}
+
+#[test]
 fn authority_clock_failure_remains_global_and_latched() -> Result<(), Box<dyn Error>> {
     let assignments = STATIONS
         .iter()

@@ -1160,7 +1160,7 @@ pub enum ResponseCorrectionContinuity {
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ResponseCorrectionValidity {
     pub required_warmup_samples: usize,
     pub samples_before_record: usize,

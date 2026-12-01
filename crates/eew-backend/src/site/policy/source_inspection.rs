@@ -92,6 +92,32 @@ fn source_cutoff(product: &ProductEnvelope) -> Option<MonotonicTimestamp> {
     Some(timing.expiry_monotonic)
 }
 
+/// A retained scoreless result may explain a refusal under current parents.
+pub fn scoreless_reason(assessment: &HostSourceAssessment) -> Option<ConditionUnavailable> {
+    let score = &assessment.score;
+    if score.value.is_some()
+        || assessment.valid_until_monotonic.is_some()
+        || assessment.valid_until_utc_nanos.is_some()
+    {
+        return None;
+    }
+    match score.unavailable? {
+        reason @ ConditionUnavailable::SourcePredictionUnavailable => Some(reason),
+        reason @ ConditionUnavailable::NominalLeadRequirementNotMet
+            if score
+                .source_model_median_si
+                .is_some_and(|v| v.is_finite() && v > 0.0)
+                && score
+                    .source_model_aleatory_sigma_ln
+                    .is_some_and(|v| v.is_finite() && v > 0.0)
+                && score.nominal_s_lead_s.is_some_and(f64::is_finite) =>
+        {
+            Some(reason)
+        }
+        _ => None,
+    }
+}
+
 fn assessment_cutoff(
     original: &ProductEnvelope,
     assessment: &HostSourceAssessment,
@@ -123,13 +149,10 @@ fn assessment_cutoff(
                     .is_some_and(|v| v.is_finite() && v > 0.0))
             .then_some(Some((monotonic, utc)))
         }
-        (None, Some(ConditionUnavailable::SourcePredictionUnavailable)) => (original.lifecycle
-            == Lifecycle::Expired
+        _ => (original.lifecycle == Lifecycle::Expired
             && original.expiry_utc == Some(ProtocolTimestamp::from_utc(evaluated.utc.utc()))
-            && assessment.valid_until_monotonic.is_none()
-            && assessment.valid_until_utc_nanos.is_none())
+            && scoreless_reason(assessment).is_some())
         .then_some(None),
-        _ => None,
     }
 }
 

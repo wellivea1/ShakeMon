@@ -6,7 +6,7 @@ use crate::{
     projection::Projected,
     theme,
 };
-use eew_backend::site::policy::source_inspection::BoundAssessment;
+use eew_backend::site::policy::{ConditionUnavailable, source_inspection::BoundAssessment};
 use eew_domain::ContentHash;
 use eew_protocol::{MonitoredSite, ProtocolTimestamp};
 use egui::Ui;
@@ -216,7 +216,13 @@ fn source_assessment_outcome(ui: &mut Ui, bound: &BoundAssessment) {
             "The score includes the model's aleatory uncertainty. Total uncertainty is unknown.",
         );
     } else {
-        exact_field(ui, "Result", "Source prediction unavailable");
+        let result = match score.unavailable {
+            Some(ConditionUnavailable::NominalLeadRequirementNotMet) => {
+                "Modeled S lead requirement not met"
+            }
+            _ => "Source prediction unavailable",
+        };
+        exact_field(ui, "Result", result);
         exact_field(ui, "Score / assessment lease", "Unavailable / none");
     }
 }
@@ -361,7 +367,7 @@ mod tests {
     fn conditional_source_inspection_spends_transit_and_original_cutoffs()
     -> Result<(), Box<dyn std::error::Error>> {
         use eew_backend::site::policy::{
-            ConditionUnavailable, HOST_SOURCE_ASSESSMENT_SCHEMA, HostSourceAssessment, PolicyScore,
+            HOST_SOURCE_ASSESSMENT_SCHEMA, HostSourceAssessment, PolicyScore,
         };
         use eew_core::{Clock, DecisionTargetRef, ManualClock};
         use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
@@ -429,6 +435,24 @@ mod tests {
                 .iter()
                 .any(|label| label == "Source prediction unavailable"),
             "{refusal:?}"
+        );
+        bound.assessment.score.unavailable =
+            Some(ConditionUnavailable::NominalLeadRequirementNotMet);
+        bound.assessment.score.source_model_median_si = Some(0.653_217_071);
+        bound.assessment.score.source_model_aleatory_sigma_ln = Some(0.564);
+        bound.assessment.score.nominal_s_lead_s = Some(-3.170_786_286);
+        let late = outcome_labels(&bound);
+        for expected in ["Modeled S lead requirement not met", "Unavailable / none"] {
+            assert!(late.iter().any(|label| label == expected), "{late:?}");
+        }
+        assert!(
+            late.iter().all(|label| !matches!(
+                label.as_str(),
+                "Source prediction unavailable"
+                    | "Exceedance score"
+                    | "Original assessment lease UTC"
+            )),
+            "{late:?}"
         );
         let start = Instant::now();
         let writer = BackendPublication::host_unqualified(reference, stamp(1_100_000_000));

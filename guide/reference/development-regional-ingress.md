@@ -183,6 +183,22 @@ owners and reported UTCs. Candidate crossings and confirmations retain their
 original sample UTC across that boundary. The source's `assembly` setting
 controls release timing independently.
 
+A source object can also opt into the research-only
+`"quiet_hold_across_spike_exclusion": true`. By default a health-excluded
+window discards the station's detector, which then needs its full startup
+again. With the option, a Quiet detector keeps its state across an available,
+continuous window that health excluded only for confirmed causal spikes and
+the accompanying unavailable noise baseline. That window feeds no samples,
+tests or noise updates, and its frame records `"detector_held_quiet": true`.
+The station monitor labels that window *research hold kept the detector*.
+Every other exclusion, discontinuity, basis change and non-Quiet state keeps
+the original reset. Candidates keep exact original sample UTC across the
+skipped window and carry their own processor and lane identities. The count
+filter still carries the excluded spike into the next window, and that
+residual can cross the unselected threshold. Treat candidates from this
+option as unadjudicated research output; thresholds remain unselected and the
+option is not a promoted detector change.
+
 ## Independent observed station motion
 
 Select `--regional-station-motion --regional-working-state` to journal

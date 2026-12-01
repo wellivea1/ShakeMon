@@ -40,6 +40,8 @@ mod host_policy;
 mod receiver_decisions;
 #[path = "common/regional.rs"]
 mod regional_fixture;
+#[path = "common/regional_response_refusal.rs"]
+mod response_refusal;
 #[path = "common/regional_station_view.rs"]
 mod station_view;
 use regional_fixture::{CHANNELS, STATIONS, frame, metadata};
@@ -3342,6 +3344,55 @@ async fn verified_physical_triplet_releases_complete_input_and_expires_during_so
     assert_eq!(idle["record_type"], "station_advanced");
     assert_eq!(missing["emission_reason"], "deadline");
     assert_eq!(missing["component_count"], 1);
+    let refused = idle["products"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|product| {
+            product["product_kind"] == "station_ground_motion" && product["lifecycle"] == "active"
+        })
+        .ok_or("missing ordinary unavailable station-motion revision")?;
+    let payload = &refused["payload"];
+    assert!(payload["pga"]["peaks"].is_null());
+    assert!(payload["pgv"]["peaks"].is_null());
+    assert_eq!(payload["inputs"], json!([]));
+    let evidence = &payload["response_eligibility"];
+    assert_eq!(evidence["incomplete_component_coverage"], true);
+    assert_eq!(evidence["window_start_utc"], missing["record_start_utc"]);
+    assert_eq!(
+        evidence["window_end_exclusive_utc"],
+        missing["record_end_exclusive_utc"]
+    );
+    assert_eq!(evidence["channels"].as_array().unwrap().len(), 1);
+    let channel = &evidence["channels"][0];
+    let normalization = &missing["components"][0]["normalization"];
+    assert_eq!(
+        channel["canonical_source"],
+        normalization["canonical_source"]
+    );
+    assert_eq!(
+        channel["capture_record_id"],
+        normalization["capture_record_id"]
+    );
+    assert_eq!(
+        channel["metadata_snapshot_sha256"],
+        normalization["metadata_snapshot_sha256"]
+    );
+    assert_eq!(
+        channel["metadata_epoch_sha256"],
+        normalization["metadata_epoch_sha256"]
+    );
+    assert_eq!(channel["response_sha256"], normalization["response_sha256"]);
+    assert_eq!(
+        channel["correction"],
+        idle["frame_observations"][0]["physical_stages"]["channels"][0]["correction"]
+    );
+    let motion: eew_products::ground_motion_v2::StationMotionObservation =
+        serde_json::from_value(payload.clone())?;
+    assert!(
+        eew_backend::live_station::motion::ResponseEligibility::from_payload(payload, &motion)
+            .is_some()
+    );
     assert!(
         idle["frame_observations_completed_at"]["monotonic"]
             .as_u64()

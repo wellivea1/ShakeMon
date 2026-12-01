@@ -57,6 +57,31 @@ fn original_config() -> Value {
     })
 }
 
+fn authored_policy(stamp: ProtocolTimestamp, selection: &Value) -> Result<(Value, Vec<u8>)> {
+    let site = json!({
+        "schema_version":MONITORED_SITE_STATE_SCHEMA,"site_id":"authored.local","revision":1,"label":"private test",
+        "latitude_degrees":34.45,"longitude_degrees":-118.0,"horizontal_uncertainty_metres":50.0,"location_source":"manual",
+        "acquired_utc":stamp,"created_utc":stamp,"updated_utc":stamp,"persistence":"local_file","privacy":"private_local_exact","active":true,
+    });
+    let policy = serde_json::to_vec(&json!({
+        "site":site,"evidence_class":"component_only","policy":{"profiles":[{
+            "policy_id":"authored-condition","policy_class":"human","measure":"pga",
+            "rule":{"kind":"conditional_source","exceedance_threshold_si":0.000001,"minimum_nominal_lead_s":0.25,
+                "velocity_model":selection["source"]["fitting"]["model"]},
+            "levels":[{"ordinal":1,"issue_score":0.5,"retain_score":0.3}],"maximum_lease_nanos":3_000_000_000_u64
+        }]}
+    }))?;
+    Ok((site, policy))
+}
+
+fn authored_forecast_request(selection: &Value) -> Value {
+    json!({
+        "model_id":eew_products::source_prediction::MODEL_ID,"grid":selection["source"]["fitting"]["grid"],
+        "region":"western_north_america_active_shallow_crust","fault_style":"unspecified","distance_basis":"point_surface_projection_scenario",
+        "reference_site":{"vs30_mps":760.0,"label":"authored uniform reference rock"},"selected_sa_periods_s":[]
+    })
+}
+
 fn authored_birth(label: &str) -> Result<EventLifecycleCommand> {
     Ok(EventLifecycleCommand::Birth(EventBirth {
         evidence_refs: vec![ContentHash::from_hex(&hash(label.as_bytes()))?],
@@ -109,6 +134,8 @@ fn native_parents(
     let expires = ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(
         started.utc.utc().unix_nanos() + i64::try_from(deadline)?,
     )?);
+    let published_s = Duration::from_nanos(published.monotonic.nanos()).as_secs_f64();
+    let expires_s = Duration::from_nanos(deadline).as_secs_f64();
     let envelope = |id: &str, kind, schema: &str, payload| -> Result<ProductEnvelope> {
         Ok(ProductEnvelope {
             schema_version: PRODUCT_ENVELOPE_SCHEMA.to_owned(),
@@ -130,9 +157,9 @@ fn native_parents(
     let body = json!({
         "schema_version":SourceRevisionV2::LIVE_SCHEMA,"product_id":source_id,"revision":1,
         "geometry":{"representation":"point_source","hypocenter":point},
-        "effective_time_s":10.0,"generated_time_s":10.0,"origin_time":{"nominal_s":1.25},
+        "effective_time_s":published_s,"generated_time_s":published_s,"origin_time":{"nominal_s":1.25},
         "magnitude":{"state":"provisional_uncalibrated","value":6.0,"scale":"Mw"},
-        "lifecycle":"growing","evidence_class":"component_only","expiry_time_s":20.0,
+        "lifecycle":"growing","evidence_class":"component_only","expiry_time_s":expires_s,
         "model_hashes":[["development-consumed-config/1",source.configuration_sha256]],
         "input_observation_ids":[format!("authored.{label}.pick")],
         "qualification":"authored source geometry and Mw for engineering conformance","live_timing":timing,
@@ -313,6 +340,205 @@ async fn wait_for(directory: &Path, needed: usize) -> Result<Vec<Value>> {
     .with_context(|| format!("conditional policy cut {needed} did not arrive"))?
 }
 
+#[tokio::test]
+async fn late_conditional_evaluation_retains_exact_site_refusal_without_a_decision() -> Result<()> {
+    use eew_backend::{
+        decision::DecisionView,
+        site::{
+            arrival,
+            policy::{ConditionUnavailable, source_inspection},
+        },
+        source::prediction::RegionalPredictionRequest,
+    };
+    use eew_products::source_prediction::Measure;
+
+    let root = tempfile::tempdir()?;
+    let manual = Arc::new(ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_795_000_000_000_000_000)?),
+        MonotonicTimestamp::from_nanos(0),
+    ));
+    let started = manual.now()?;
+    let clock = Arc::new(AuthorityClock {
+        inner: manual.clone(),
+        last: Mutex::new(None),
+        authority: Arc::new(Authority {
+            failure: Mutex::new(None),
+            stop: watch::channel(false).0,
+            leases: Mutex::new(Vec::new()),
+        }),
+    });
+    let selection = original_config();
+    let origin_config = serde_json::to_vec(&selection)?;
+    let publisher = Publisher::new_regional(
+        &producer()?,
+        &origin_config,
+        "authored.source.policy",
+        started.utc.utc(),
+    )?;
+    let (_, original) =
+        authored_policy(ProtocolTimestamp::from_utc(started.utc.utc()), &selection)?;
+    let policy = HostSourcePolicy::new(&original, started)?;
+    let site = policy.site().clone();
+    let (inspection, _) = source_inspection::channel(&policy);
+    let mut latest = inspection.subscribe();
+    let mut wrapper = source_inspection::Inspection {
+        schema_version: source_inspection::SCHEMA.to_owned(),
+        site_id: site.site_id.clone(),
+        site_revision: site.revision,
+        profile_id: policy.profile().policy_id.clone(),
+        policy_sha256: policy.policy_sha256(),
+        readback: None,
+        service_instance_id: OpaqueId::new("service_instance_id", "authored-conditional")?,
+        stream_epoch: OpaqueId::new("stream_epoch", "authored-epoch")?,
+    };
+    let (run, parents) = start(
+        root.path(),
+        0,
+        producer()?,
+        Configuration {
+            original,
+            policy,
+            authority: "authored-conditional-late".to_owned(),
+        },
+        started,
+        clock.clone(),
+        Some(inspection),
+    )?;
+
+    manual.advance(DurationNanos::from_nanos(19_000_000_000))?;
+    let now = clock.now()?;
+    let event = independent_event("late", clock.as_ref())?;
+    let originals = native_parents("late", 34.0, &publisher.summary, started, now, &event)?;
+    let source = &originals[0];
+    let pga = serde_json::to_value(Measure::Pga)?;
+    let forecast = RegionalPredictionRequest::from_bytes(&serde_json::to_vec(
+        &authored_forecast_request(&selection),
+    )?)?
+    .bind(&publisher.summary)
+    .products(source, clock.as_ref())?
+    .into_iter()
+    .find(|product| product.payload["measure"] == pga)
+    .context("original PGA forecast")?;
+    let arrivals = arrival::regional_products(
+        &originals,
+        &BTreeMap::new(),
+        &[&site],
+        &producer()?,
+        &publisher.summary,
+        clock.as_ref(),
+        65_536,
+    )?
+    .pop()
+    .context("original site arrival")?;
+    let original_events = BTreeMap::from([(
+        forecast.product_id.clone(),
+        (
+            forecast.revision,
+            Arc::new(source_event::Emission {
+                identity: event.identity,
+                source: source.clone(),
+                hypothesis: originals[1].clone(),
+            }),
+        ),
+    )]);
+    parents.forecasts(
+        &BTreeMap::from([(forecast.product_id.clone(), forecast.clone())]),
+        &original_events,
+    );
+    parents.arrivals(&BTreeMap::from([(
+        arrivals.product_id.clone(),
+        arrivals.clone(),
+    )]));
+
+    timeout(Duration::from_secs(5), latest.changed()).await??;
+    let readback = latest
+        .borrow_and_update()
+        .clone()
+        .context("late readback")?;
+    assert_eq!(readback.event, event.identity);
+    assert_eq!(readback.original.lifecycle, Lifecycle::Expired);
+    let cut_number = readback.cut.ordinal;
+    let directory = run.decisions.declaration["directory"]
+        .as_str()
+        .context("decision directory")?;
+    let cut = fs::read(
+        root.path()
+            .join(directory)
+            .join(format!("cut-{cut_number:08}.json")),
+    )?;
+    assert_eq!(hash(&cut), readback.cut.sha256.to_hex());
+    let cut: Value = serde_json::from_slice(&cut)?;
+    assert_eq!(cut["decision_revisions"], json!([]));
+    let view: DecisionView = serde_json::from_value(cut["decision_view"].clone())?;
+    assert_eq!(view.acknowledged_head, readback.cut.acknowledged_head);
+    assert_eq!(
+        cut["reference_payload_sha256"],
+        readback.cut.assessment_sha256.to_hex()
+    );
+    assert_eq!(
+        view.recorded_owner()?
+            .context("acknowledged owner")?
+            .records()
+            .count(),
+        0
+    );
+
+    let hypothesis = &originals[1];
+    wrapper.readback = Some(readback);
+    let product = |id: &OpaqueId| {
+        [&forecast, &arrivals, source, hypothesis]
+            .into_iter()
+            .find(|parent| parent.product_id == *id)
+    };
+    let bound = wrapper
+        .bind(&site, product)
+        .context("late refusal bound to its original parents")?;
+    let assessment = &bound.assessment;
+    assert_eq!(assessment.evaluated_at, now);
+    assert_eq!(
+        assessment.score.unavailable,
+        Some(ConditionUnavailable::NominalLeadRequirementNotMet)
+    );
+    assert!(
+        assessment
+            .score
+            .nominal_s_lead_s
+            .is_some_and(|lead| lead < 0.0)
+    );
+    assert!(
+        assessment
+            .score
+            .source_model_median_si
+            .is_some_and(|value| value > 0.0)
+    );
+    assert!(assessment.score.value.is_none() && bound.assessment_cutoff.is_none());
+    assert!(
+        assessment.valid_until_monotonic.is_none() && assessment.valid_until_utc_nanos.is_none()
+    );
+    let utc = ProtocolTimestamp::from_utc(now.utc.utc());
+    assert!(bound.current_at(now.monotonic, utc));
+    assert!(!bound.current_at(bound.parent_cutoff_monotonic, utc));
+    assert!(!bound.current_at(now.monotonic, bound.parent_cutoff_utc));
+    assert!(
+        wrapper
+            .bind(&site, |id| if id == &source.product_id {
+                None
+            } else {
+                product(id)
+            })
+            .is_none()
+    );
+
+    parents.closed();
+    drop(parents);
+    let summary = run.finish(true).await;
+    assert_eq!(
+        summary["signed_decisions"]["terminal"], "upstream_closed",
+        "{summary:#}"
+    );
+    Ok(())
+}
+
 async fn wait_child(child: &mut ChildGuard) -> Result<std::process::ExitStatus> {
     timeout(Duration::from_secs(10), async {
         loop {
@@ -399,19 +625,7 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
         started.utc.utc(),
     )?;
     let stamp = ProtocolTimestamp::from_utc(started.utc.utc());
-    let site = json!({
-        "schema_version":MONITORED_SITE_STATE_SCHEMA,"site_id":"authored.local","revision":1,"label":"private test",
-        "latitude_degrees":34.45,"longitude_degrees":-118.0,"horizontal_uncertainty_metres":50.0,"location_source":"manual",
-        "acquired_utc":stamp,"created_utc":stamp,"updated_utc":stamp,"persistence":"local_file","privacy":"private_local_exact","active":true,
-    });
-    let config = serde_json::to_vec(&json!({
-        "site":site,"evidence_class":"component_only","policy":{"profiles":[{
-            "policy_id":"authored-condition","policy_class":"human","measure":"pga",
-            "rule":{"kind":"conditional_source","exceedance_threshold_si":0.000001,"minimum_nominal_lead_s":0.25,
-                "velocity_model":selection["source"]["fitting"]["model"]},
-            "levels":[{"ordinal":1,"issue_score":0.5,"retain_score":0.3}],"maximum_lease_nanos":3_000_000_000_u64
-        }]}
-    }))?;
+    let (site, config) = authored_policy(stamp, &selection)?;
     let policy = HostSourcePolicy::new(&config, started)?;
     let site_snapshot = policy.site().clone();
     let (inspection_sender, _) = source_inspection::channel(&policy);
@@ -455,11 +669,7 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
     let request: source_prediction::Selection = file_selection(
         path,
         "prediction-input.json",
-        &json!({
-            "model_id":eew_products::source_prediction::MODEL_ID,"grid":selection["source"]["fitting"]["grid"],
-            "region":"western_north_america_active_shallow_crust","fault_style":"unspecified","distance_basis":"point_surface_projection_scenario",
-            "reference_site":{"vs30_mps":760.0,"label":"authored uniform reference rock"},"selected_sa_periods_s":[]
-        }),
+        &authored_forecast_request(&selection),
     )?;
     let (forecasts, _) = source_prediction::start(
         path,
