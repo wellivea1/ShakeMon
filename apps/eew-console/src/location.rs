@@ -572,8 +572,8 @@ mod tests {
     #[test]
     fn bundled_gazetteer_finds_both_regions_offline() -> Result<(), String> {
         let gazetteer = Gazetteer::bundled()?;
-        let socal = [-121.2, 31.55, -115.1, 36.4];
-        let found = gazetteer.search("pasad", Some(socal));
+        let southern_california = [-121.2, 31.55, -115.1, 36.4];
+        let found = gazetteer.search("pasad", Some(southern_california));
         assert_eq!(found.first().map(|p| p.name.as_str()), Some("Pasadena"));
         let found = gazetteer.search("lyon", Some([-5.8, 41.0, 9.9, 51.5]));
         assert_eq!(found.first().map(|p| p.name.as_str()), Some("Lyon"));
@@ -596,11 +596,11 @@ mod tests {
             .map(|p| p.name.as_str())
             .collect();
         assert_eq!(names, ["José Island", "San José"]);
-        let socal = Some([-121.2, 31.55, -115.1, 36.4]);
-        let inside = gazetteer.search("Pasadena", socal);
+        let southern_california = Some([-121.2, 31.55, -115.1, 36.4]);
+        let inside = gazetteer.search("Pasadena", southern_california);
         assert_eq!(inside.len(), 2, "one Pasadena per town");
         assert!((inside[0].latitude - 34.15).abs() < 1e-9, "region first");
-        assert!(inside[0].inside(socal) && !inside[1].inside(socal));
+        assert!(inside[0].inside(southern_california) && !inside[1].inside(southern_california));
         assert!(
             gazetteer.search("adena", None).is_empty(),
             "no mid-word match"
