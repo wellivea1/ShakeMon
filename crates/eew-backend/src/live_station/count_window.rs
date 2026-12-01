@@ -9,9 +9,13 @@ use eew_domain::{MonotonicTimestamp, UtcTimestamp};
 use eew_protocol::{LineageKind, LineageReference, OpaqueId, Sha256Hex};
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA: &str = "eew.product.regional-count-detector-windows/1";
+pub const SCHEMA: &str = "eew.product.regional-count-detector-windows/2";
+/// Released windows schema without detector startup progress. Readers keep it.
+pub const SCHEMA_V1: &str = "eew.product.regional-count-detector-windows/1";
 pub const PRODUCT_ID: &str = "development.regional.count-detector-windows";
-pub const DETAILS_SCHEMA: &str = "eew.product.regional-count-window-details/1";
+pub const DETAILS_SCHEMA: &str = "eew.product.regional-count-window-details/2";
+/// Released details schema without detector startup progress. Readers keep it.
+pub const DETAILS_SCHEMA_V1: &str = "eew.product.regional-count-window-details/1";
 pub const DETAILS_PRODUCT_ID: &str = "development.regional.count-window-details";
 pub const INTAKE_SCHEMA: &str = "eew.product.regional-count-intake/1";
 pub const INTAKE_PRODUCT_ID: &str = "development.regional.count-intake";
@@ -74,7 +78,7 @@ impl ClosedPrefix {
     }
 
     fn valid(&self) -> bool {
-        super::vertical_counts::SOURCES.contains(&self.canonical_source.as_str())
+        super::vertical_counts::is_registered_source(&self.canonical_source)
             && Sha256Hex::parse(self.capture_record_id.as_str()).is_ok()
             && !self.transport_session.is_empty()
             && self.transport_session.len() <= 1024
@@ -117,7 +121,7 @@ impl Intake {
     #[must_use]
     pub fn valid(&self) -> bool {
         self.schema_version == INTAKE_SCHEMA
-            && self.prefixes.len() <= super::vertical_counts::SOURCES.len()
+            && self.prefixes.len() <= super::vertical_counts::MAX_REGISTERED_SOURCES
             && self.prefixes.iter().all(ClosedPrefix::valid)
             && self
                 .prefixes
@@ -154,6 +158,18 @@ pub struct Observation {
     pub samples_offered: u32,
     pub warmup_samples: u32,
     pub opening_tests: u32,
+    /// Detector samples since its last reset after this window (schema /2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detector_samples_since_reset: Option<u64>,
+    /// Samples the detector needs after a reset before it tests for onsets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detector_startup_samples: Option<u64>,
+    /// Largest STA/LTA ratio among this window's opening tests, in thousandths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_tested_ratio_millis: Option<u64>,
+    /// The detector's opening threshold, in thousandths (schema /2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_threshold_millis: Option<u64>,
 }
 
 impl Observation {
@@ -189,6 +205,18 @@ impl Observation {
             && self.samples_offered <= self.source_sample_count
             && self.warmup_samples <= self.samples_offered
             && self.opening_tests <= self.samples_offered
+            && self.detector_samples_since_reset.is_some()
+                == self.detector_startup_samples.is_some()
+            && self.opening_threshold_millis.is_some() == self.detector_startup_samples.is_some()
+            && (self.peak_tested_ratio_millis.is_none() || self.opening_tests > 0)
+    }
+
+    /// Whether the observation carries any field introduced by schema /2.
+    const fn has_progress(&self) -> bool {
+        self.detector_samples_since_reset.is_some()
+            || self.detector_startup_samples.is_some()
+            || self.peak_tested_ratio_millis.is_some()
+            || self.opening_threshold_millis.is_some()
     }
 }
 
@@ -210,7 +238,14 @@ pub struct Windows {
 impl Windows {
     #[must_use]
     pub fn valid(&self) -> bool {
-        self.schema_version == SCHEMA && valid_lanes(&self.lanes, Observation::valid)
+        let without_progress = |observation: &Observation| {
+            Observation::valid(observation) && !observation.has_progress()
+        };
+        match self.schema_version.as_str() {
+            SCHEMA => valid_lanes(&self.lanes, Observation::valid),
+            SCHEMA_V1 => valid_lanes(&self.lanes, without_progress),
+            _ => false,
+        }
     }
 
     #[must_use]
@@ -408,12 +443,33 @@ pub struct Details {
 impl Details {
     #[must_use]
     pub fn valid(&self) -> bool {
-        self.schema_version == DETAILS_SCHEMA && valid_lanes(&self.lanes, CompletedBatch::valid)
+        let released_v1 = self.lanes.iter().all(|lane| {
+            lane.last_completed.as_ref().is_none_or(|batch| {
+                std::iter::once(&batch.latest)
+                    .chain(&batch.earlier_refusals)
+                    .all(|window| !window.observation.has_progress())
+            })
+        });
+        match self.schema_version.as_str() {
+            DETAILS_SCHEMA => valid_lanes(&self.lanes, CompletedBatch::valid),
+            DETAILS_SCHEMA_V1 => released_v1 && valid_lanes(&self.lanes, CompletedBatch::valid),
+            _ => false,
+        }
+    }
+
+    /// The windows schema that accompanies this details schema in one cut.
+    #[must_use]
+    pub fn windows_schema(&self) -> &'static str {
+        if self.schema_version == DETAILS_SCHEMA_V1 {
+            SCHEMA_V1
+        } else {
+            SCHEMA
+        }
     }
 
     pub(crate) fn observations(&self) -> Windows {
         Windows {
-            schema_version: SCHEMA.to_owned(),
+            schema_version: self.windows_schema().to_owned(),
             lanes: self
                 .lanes
                 .iter()
@@ -448,12 +504,98 @@ impl Details {
 }
 
 fn valid_lanes<T>(lanes: &[Lane<T>], valid: fn(&T) -> bool) -> bool {
-    (1..=super::vertical_counts::SOURCES.len()).contains(&lanes.len())
+    (1..=super::vertical_counts::MAX_REGISTERED_SOURCES).contains(&lanes.len())
         && lanes
             .windows(2)
             .all(|pair| pair[0].canonical_source < pair[1].canonical_source)
         && lanes.iter().all(|lane| {
-            super::vertical_counts::SOURCES.contains(&lane.canonical_source.as_str())
+            super::vertical_counts::is_registered_source(&lane.canonical_source)
                 && lane.last_completed.as_ref().is_none_or(valid)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CompletedBatch, CompletedWindow, DETAILS_SCHEMA, DETAILS_SCHEMA_V1, Details, Disposition,
+        Lane, Observation, SCHEMA, SCHEMA_V1, Windows,
+    };
+    use eew_domain::{MonotonicTimestamp, UtcTimestamp};
+    use eew_protocol::{OpaqueId, Sha256Hex};
+
+    fn observation(progress: (Option<u64>, Option<u64>)) -> Observation {
+        let hash = Sha256Hex::parse(&"a".repeat(64)).unwrap();
+        Observation {
+            capture_record_id: OpaqueId::new("capture_record_id", "a".repeat(64)).unwrap(),
+            capture_chunk_sha256: hash,
+            miniseed_sha256: hash,
+            transport_session: "session".to_owned(),
+            metadata_snapshot_sha256: hash,
+            metadata_epoch_sha256: hash,
+            configuration_sha256: hash,
+            receipt_monotonic: MonotonicTimestamp::from_nanos(1),
+            detector_input_completed_monotonic: MonotonicTimestamp::from_nanos(2),
+            start_utc: UtcTimestamp::from_unix_nanos(1_000).unwrap(),
+            end_exclusive_utc: UtcTimestamp::from_unix_nanos(2_000).unwrap(),
+            source_first_sample_index: 0,
+            window_first_sample_index: 0,
+            source_sample_count: 100,
+            samples_offered: 100,
+            warmup_samples: 0,
+            opening_tests: 100,
+            detector_samples_since_reset: progress.0,
+            detector_startup_samples: progress.1,
+            peak_tested_ratio_millis: None,
+            opening_threshold_millis: progress.1.map(|_| 4_000),
+        }
+    }
+
+    fn details(schema: &str, progress: (Option<u64>, Option<u64>)) -> Details {
+        Details {
+            schema_version: schema.to_owned(),
+            lanes: vec![Lane {
+                canonical_source: super::super::vertical_counts::SOURCES[0].to_owned(),
+                last_completed: Some(CompletedBatch {
+                    latest: CompletedWindow {
+                        observation: observation(progress),
+                        disposition: Some(Disposition::Offered),
+                    },
+                    earlier_refusals: Vec::new(),
+                    earlier_refusals_truncated: false,
+                }),
+            }],
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn released_v1_windows_still_read_and_v2_carries_detector_startup() {
+        let none = (None, None);
+        let both = (Some(482), Some(1_000));
+        // A released /1 payload round-trips byte-for-byte and stays valid.
+        let v1 = details(DETAILS_SCHEMA_V1, none);
+        assert!(v1.valid());
+        assert_eq!(v1.observations().schema_version, SCHEMA_V1);
+        assert!(v1.observations().valid());
+        let json = serde_json::to_string(&v1).unwrap();
+        assert!(!json.contains("detector_samples_since_reset"));
+        assert!(!json.contains("detector_startup_samples"));
+        assert_eq!(serde_json::from_str::<Details>(&json).unwrap(), v1);
+        // /1 cannot carry the /2 fields; /2 carries both or neither.
+        assert!(!details(DETAILS_SCHEMA_V1, both).valid());
+        assert!(details(DETAILS_SCHEMA, both).valid());
+        assert!(details(DETAILS_SCHEMA, none).valid());
+        assert!(!details(DETAILS_SCHEMA, (Some(482), None)).valid());
+        // A detector configured without warmup reports zero startup samples.
+        assert!(details(DETAILS_SCHEMA, (Some(0), Some(0))).valid());
+        let v2 = details(DETAILS_SCHEMA, both);
+        assert_eq!(v2.observations().schema_version, SCHEMA);
+        assert!(v2.observations().valid());
+        let windows = Windows {
+            schema_version: SCHEMA_V1.to_owned(),
+            lanes: v2.observations().lanes,
+        };
+        assert!(!windows.valid());
+        assert!(!details("eew.product.regional-count-window-details/3", none).valid());
+    }
 }

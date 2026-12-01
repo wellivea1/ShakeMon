@@ -1029,10 +1029,12 @@ impl Projected {
                 self.regional_station_monitor = Some(StationProduct::of(envelope, monitor));
             }
             EnvelopeKind::StationState
-                if envelope.payload_schema_version == count_window::SCHEMA =>
+                if envelope.payload_schema_version == count_window::SCHEMA
+                    || envelope.payload_schema_version == count_window::SCHEMA_V1 =>
             {
                 let windows = decode!(count_window::Windows);
                 if envelope.product_id.as_str() != count_window::PRODUCT_ID
+                    || windows.schema_version != envelope.payload_schema_version
                     || !windows.valid()
                     || windows.capture_parents() != envelope.lineage
                 {
@@ -1042,7 +1044,8 @@ impl Projected {
                 self.regional_count_windows = Some(StationProduct::of(envelope, windows));
             }
             EnvelopeKind::StationState
-                if envelope.payload_schema_version == count_window::DETAILS_SCHEMA =>
+                if envelope.payload_schema_version == count_window::DETAILS_SCHEMA
+                    || envelope.payload_schema_version == count_window::DETAILS_SCHEMA_V1 =>
             {
                 let details = decode!(count_window::Details);
                 let same_cut = [
@@ -1050,7 +1053,7 @@ impl Projected {
                         eew_backend::live_station::monitor::PRODUCT_ID,
                         eew_backend::live_station::monitor::SCHEMA,
                     ),
-                    (count_window::PRODUCT_ID, count_window::SCHEMA),
+                    (count_window::PRODUCT_ID, details.windows_schema()),
                 ]
                 .iter()
                 .all(|(id, schema)| {
@@ -1066,6 +1069,7 @@ impl Projected {
                     })
                 });
                 if envelope.product_id.as_str() != count_window::DETAILS_PRODUCT_ID
+                    || details.schema_version != envelope.payload_schema_version
                     || !details.valid()
                     || details.capture_parents() != envelope.lineage
                     || !same_cut
