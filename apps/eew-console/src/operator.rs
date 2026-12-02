@@ -42,6 +42,8 @@ use std::{
 };
 
 const ARCHIVE_PATH_BYTE_LIMIT: usize = 4_096;
+/// Where this pass drew the alert band's bottom edge, for the setup panel.
+const BAND_BOTTOM: &str = "watch alert band bottom";
 
 fn journal_status(projected: &Projected) -> Option<&'static str> {
     projected
@@ -1540,6 +1542,8 @@ impl Console {
             region: region.map(|(label, _)| label.to_owned()),
             location,
             policy_active: self.projected.current_site_decision().is_some(),
+            // The guide owns this setting and fills it in.
+            on_top: false,
         }
     }
 
@@ -1552,7 +1556,12 @@ impl Console {
         use crate::setup_guide::Action;
         let hidden = self.regions.is_open() || self.location.is_open() || self.setup.is_open();
         let inputs = self.setup_inputs();
-        let Some(action) = self.guide.show(ctx, &inputs, hidden) else {
+        // The panel sits below an alert band drawn in this pass, never over it.
+        let top = ctx
+            .data(|data| data.get_temp::<(u64, f32)>(egui::Id::new(BAND_BOTTOM)))
+            .filter(|(pass, _)| *pass == ctx.cumulative_pass_nr())
+            .map_or(ctx.content_rect().top(), |(_, bottom)| bottom);
+        let Some(action) = self.guide.show(ctx, &inputs, hidden, top) else {
             return;
         };
         match action {
@@ -1744,6 +1753,10 @@ impl Console {
                     self.operator.details = !self.operator.details;
                 }
             }
+            // Read the pass number first: the context is locked inside data_mut.
+            let pass = ctx.cumulative_pass_nr();
+            let bottom = shown.response.rect.bottom();
+            ctx.data_mut(|data| data.insert_temp(egui::Id::new(BAND_BOTTOM), (pass, bottom)));
             if !sample {
                 live_band = Some(shown.response.rect);
             }
@@ -1820,7 +1833,7 @@ impl Console {
                             .max_height(room.max(80.))
                             .show(ui, |ui| {
                                 if self.setup.current().profile == crate::setup::Profile::Personal {
-                                    if ui.button("Set up ShakeMon…").clicked() {
+                                    if ui.button("Setup and status…").clicked() {
                                         self.operator.details = false;
                                         self.guide.open_status();
                                     }
@@ -2909,6 +2922,43 @@ mod tests {
             }
         }
         text
+    }
+
+    #[test]
+    fn the_setup_panel_sits_below_a_sample_alert_band_in_the_same_frame()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let (ctx, mut console, now, wall) = watch_card_fixture(
+            root.path(),
+            BackendView::default(),
+            None,
+            Duration::ZERO,
+            false,
+        );
+        console.view = View::Watch;
+        console.operator.monitor_test = true;
+        console.guide.open_status();
+        // Two passes: areas know their size from the first.
+        for _ in 0..2 {
+            let _frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    console.watch_card_at(ctx, now, wall);
+                    console.show_setup_guide(ctx);
+                },
+            );
+        }
+        let band = ctx
+            .memory(|memory| memory.area_rect(egui::Id::new("watch alert band")))
+            .ok_or("sample band drawn")?;
+        let panel = ctx
+            .memory(|memory| memory.area_rect(egui::Id::new("set up shakemon")))
+            .ok_or("setup panel drawn")?;
+        assert!(panel.top() >= band.bottom(), "{panel:?} overlaps {band:?}");
+        Ok(())
     }
 
     fn watch_card_fixture(

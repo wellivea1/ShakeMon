@@ -47,7 +47,7 @@ impl Step {
 
     const fn short(self) -> &'static str {
         match self {
-            Self::Notice => "Start",
+            Self::Notice => "Notice",
             Self::Region => "Region",
             Self::Location => "Location",
             Self::Alerts => "Alerts",
@@ -91,12 +91,16 @@ pub(crate) struct Inputs {
     pub(crate) location: Option<(String, Option<bool>)>,
     /// An alert policy is evaluating the saved location.
     pub(crate) policy_active: bool,
+    /// The window is kept above others; the guide holds this setting.
+    pub(crate) on_top: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum State {
     Done,
     Missing,
+    /// Not set, and not needed in this build.
+    Optional,
     Unavailable,
 }
 
@@ -123,14 +127,22 @@ pub(crate) struct Status {
     /// One sentence naming the first reason alerts are not active, if any.
     pub(crate) line: String,
     pub(crate) alerts_active: bool,
+    /// Live data: a done item may show green only then.
+    pub(crate) live: bool,
     pub(crate) rows: Vec<Row>,
 }
 
 fn coverage(region: &str) -> Option<&'static str> {
     if region.starts_with("Southern California") {
-        Some("Public stations here are sparse. Keep ShakeAlert and MyShake turned on.")
+        Some(
+            "Public stations here are sparse. Keep Wireless Emergency Alerts on and MyShake \
+             installed.",
+        )
     } else if region.starts_with("Metropolitan France") {
-        Some("About 320 public stations (Résif/Epos-France, CC BY 4.0). Keep FR-Alert turned on.")
+        Some(
+            "About 320 public stations (Résif/Epos-France, CC BY 4.0). Keep emergency alerts \
+             (FR-Alert) on in your phone's settings.",
+        )
     } else {
         None
     }
@@ -148,50 +160,57 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
     let (overall, pill, line) = if !inputs.connected {
         (
             Overall::Stopped,
-            "Monitor stopped · No alerts".to_owned(),
-            "ShakeMon's background monitor isn't running. Restart ShakeMon to resume.".to_owned(),
+            "Service stopped · No alerts".to_owned(),
+            "ShakeMon's background service isn't running. Restart ShakeMon, and rely on \
+             official alerts meanwhile."
+                .to_owned(),
         )
     } else if !live {
-        let line = match place {
-            Some(place) => {
-                format!("This test build has no live data, so there are no alerts for {place}.")
-            }
-            None => "This test build has no live data. It plays recorded demos only.".to_owned(),
-        };
         (
             Overall::Inactive,
-            "Demo only · No live alerts".to_owned(),
-            line,
+            "Demo build · No live alerts".to_owned(),
+            "Plays recorded demos only. Real earthquakes will not raise alerts here; rely on \
+             official alerts."
+                .to_owned(),
+        )
+    } else if inputs.region.is_none() {
+        (
+            Overall::Inactive,
+            "No alerts · Choose a region".to_owned(),
+            "Choose a region to turn on experimental alerts.".to_owned(),
         )
     } else if place.is_none() {
         (
             Overall::Inactive,
-            "No alerts · Set location".to_owned(),
-            "Live data is on. Set your location to turn on alerts in this window.".to_owned(),
+            "No alerts · Set your location".to_owned(),
+            format!("Set a place inside {region} so ShakeMon can estimate shaking for you."),
         )
     } else if outside {
         (
             Overall::Inactive,
-            "No alerts · Outside coverage".to_owned(),
-            format!("Your location is outside {region}. Change the region or the location."),
+            format!("No alerts · Outside {region}"),
+            format!(
+                "{} is outside {region}. Change your location or the region.",
+                place.unwrap_or_default()
+            ),
         )
     } else if !inputs.policy_active {
         (
             Overall::Inactive,
-            "Live data · Alerts not active".to_owned(),
+            "Live data · Alerts not running".to_owned(),
             format!(
-                "Live data for {region}, but no alert policy is running for {} yet.",
+                "Live data for {region} is connected, but alerts for {} are not running in \
+                 this build yet.",
                 place.unwrap_or_default()
             ),
         )
     } else {
         (
             Overall::Active,
-            format!("Monitoring · {}", place.unwrap_or_default()),
-            format!(
-                "Experimental alerts are on for {}, in this window only. Keep it open.",
-                place.unwrap_or_default()
-            ),
+            format!("Alerts on · {}", place.unwrap_or_default()),
+            "Experimental, in this window only, with no sound or notifications. Keep it open \
+             and official alerts on."
+                .to_owned(),
         )
     };
     let alerts_active = overall == Overall::Active;
@@ -217,11 +236,11 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
             )),
         },
         Row {
-            label: "Live data",
+            label: "Seismic data",
             value: if live {
-                "Public seismic stations".to_owned()
+                "Live public stations".to_owned()
             } else {
-                "Not in this test build".to_owned()
+                "Recorded demos only".to_owned()
             },
             state: if live {
                 State::Done
@@ -235,12 +254,13 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
             value: match (place, outside) {
                 (Some(place), false) => place.to_owned(),
                 (Some(place), true) => format!("{place} · outside the region"),
-                (None, _) => "Not set".to_owned(),
+                (None, _) if live => "Not set · needed for alerts".to_owned(),
+                (None, _) => "Not set · optional here".to_owned(),
             },
-            state: if place.is_some() && !outside {
-                State::Done
-            } else {
-                State::Missing
+            state: match (place, outside) {
+                (Some(_), false) => State::Done,
+                (None, _) if !live => State::Optional,
+                _ => State::Missing,
             },
             action: Some((
                 if place.is_some() { "Change" } else { "Set" },
@@ -249,12 +269,11 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
         },
         Row {
             label: "Alerts",
-            value: if alerts_active {
-                "On, in this window".to_owned()
-            } else if live {
-                "Not active yet".to_owned()
-            } else {
-                "Needs live data".to_owned()
+            value: match (alerts_active, live) {
+                (true, _) if inputs.on_top => "In this window · kept on top".to_owned(),
+                (true, _) => "In this window".to_owned(),
+                (false, true) => "Not running yet".to_owned(),
+                (false, false) => "Preview only".to_owned(),
             },
             state: if alerts_active {
                 State::Done
@@ -271,6 +290,7 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
         pill,
         line,
         alerts_active,
+        live,
         rows,
     }
 }
@@ -287,11 +307,27 @@ pub(crate) enum Action {
     DeveloperReview,
 }
 
+impl Action {
+    /// A button name that still makes sense out of its row, for screen readers.
+    fn spoken(self, label: &str) -> String {
+        match self {
+            Self::ChangeRegion => format!("{label} region"),
+            Self::SetLocation => format!("{label} location"),
+            Self::PreviewAlert => "Preview a sample alert".to_owned(),
+            _ => label.to_owned(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Guide {
     open: bool,
     step: Option<Step>,
     first_run: bool,
+    /// The numbered steps are shown: first run, or setup run again.
+    wizard: bool,
+    /// The first-run notice has been read with Next, so steps can be skipped.
+    read_notice: bool,
     keep_on_top: bool,
 }
 
@@ -304,11 +340,15 @@ impl Guide {
     pub(crate) fn open_first_run_at(&mut self, step: Step) {
         self.open = true;
         self.first_run = true;
+        self.wizard = true;
+        self.read_notice = step != Step::Notice;
         self.step = Some(step);
     }
 
+    /// Opens the status page on its own, without the numbered steps.
     pub(crate) fn open_status(&mut self) {
         self.open = true;
+        self.wizard = false;
         self.step = Some(Step::Status);
     }
 
@@ -325,26 +365,35 @@ impl Guide {
         self.step.filter(|_| self.open)
     }
 
-    /// Draws the panel; `hidden` keeps it parked while a chooser or sheet is open.
+    /// Draws the panel below `top` (the alert band's edge, when one shows);
+    /// `hidden` keeps it parked while a chooser or sheet is open.
     pub(crate) fn show(
         &mut self,
         ctx: &egui::Context,
         inputs: &Inputs,
         hidden: bool,
+        top: f32,
     ) -> Option<Action> {
         if !self.open || hidden {
             return None;
         }
         let step = self.step.unwrap_or(Step::Status);
+        let wizard = self.wizard || step != Step::Status;
         let viewport = ctx.content_rect();
         let width = (viewport.width() - 40.).clamp(280., 420.);
-        let current = status(inputs);
+        let inputs = Inputs {
+            on_top: self.keep_on_top,
+            ..inputs.clone()
+        };
+        let current = status(&inputs);
         let mut action = None;
         let mut move_to = None;
+        let top = top.max(viewport.top());
+        let room = viewport.bottom() - top - 14.;
         egui::Area::new("set up shakemon".into())
             .order(egui::Order::Foreground)
             .movable(false)
-            .anchor(Align2::RIGHT_TOP, vec2(-14., 14.))
+            .anchor(Align2::RIGHT_TOP, vec2(-14., top - viewport.top() + 14.))
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
                     .fill(theme::paint(neutral::CANVAS))
@@ -356,44 +405,60 @@ impl Guide {
                         ui.horizontal(|ui| {
                             let (mark, _) = ui.allocate_exact_size(vec2(22., 22.), Sense::hover());
                             brand::paint(ui.painter(), mark, theme::paint(neutral::ACCENT));
-                            ui.label(RichText::new("Set up ShakeMon").size(17.).strong());
+                            let title = if wizard {
+                                "Set up ShakeMon"
+                            } else {
+                                "ShakeMon status"
+                            };
+                            ui.label(RichText::new(title).size(17.).strong());
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui.small_button("Close").clicked() {
                                     self.open = false;
                                 }
                             });
                         });
-                        let unfinished = [
-                            false,
-                            inputs.region.is_none(),
-                            current.rows[2].state != State::Done,
-                            false,
-                            false,
-                        ];
-                        if let Some(target) = stepper(ui, step, unfinished) {
-                            move_to = Some(target);
+                        let mut chrome = 150.;
+                        if wizard {
+                            let unfinished = [
+                                false,
+                                current.rows[0].state == State::Missing,
+                                current.rows[2].state == State::Missing,
+                                false,
+                                false,
+                            ];
+                            let locked = self.first_run && !self.read_notice;
+                            if let Some(target) = stepper(ui, step, unfinished, locked) {
+                                move_to = Some(target);
+                            }
+                            ui.label(RichText::new(step.title()).size(18.).strong());
+                            chrome += 90.;
                         }
-                        ui.label(RichText::new(step.title()).size(18.).strong());
-                        let roomy = viewport.height() >= 560.;
+                        let roomy = room >= 540.;
                         if roomy {
                             muted(ui, step.purpose());
+                            chrome += 26.;
                         }
                         ui.add_space(2.);
                         egui::ScrollArea::vertical()
-                            .max_height(
-                                (viewport.height() - if roomy { 276. } else { 250. }).max(120.),
-                            )
+                            .max_height((room - chrome).max(120.))
                             .show(ui, |ui| match step {
-                                Step::Notice => notice(ui, inputs),
-                                Step::Region => region(ui, inputs, &mut action),
-                                Step::Location => location(ui, inputs, &mut action),
+                                Step::Notice => notice(ui, &inputs),
+                                Step::Region => region(ui, &inputs, &mut action),
+                                Step::Location => location(ui, &inputs, &mut action),
                                 Step::Alerts => alerts(ui, &mut self.keep_on_top, &mut action),
-                                Step::Status => status_page(ui, &current, &mut action),
+                                Step::Status => {
+                                    if status_page(ui, &current, &mut action) {
+                                        self.wizard = true;
+                                        self.read_notice = true;
+                                        move_to = Some(Step::Notice);
+                                    }
+                                }
                             });
                         ui.add_space(4.);
                         theme::rule(ui);
                         ui.horizontal(|ui| {
-                            if let Some(previous) = step.previous()
+                            if wizard
+                                && let Some(previous) = step.previous()
                                 && ui
                                     .add(egui::Button::new("Back").min_size(vec2(72., 30.)))
                                     .clicked()
@@ -408,11 +473,13 @@ impl Guide {
                                 };
                                 if primary(ui, label).clicked() {
                                     if let Some(next) = step.next() {
+                                        self.read_notice = true;
                                         move_to = Some(next);
                                     } else {
                                         action = Some(Action::Finish);
                                         self.open = false;
                                         self.first_run = false;
+                                        self.wizard = false;
                                     }
                                 }
                             });
@@ -449,8 +516,9 @@ fn primary(ui: &mut Ui, label: &str) -> egui::Response {
 
 /// Five numbered nodes on a line; a node can be clicked to go to its step.
 /// A step already passed shows a tick, or an exclamation mark while its item
-/// is still missing.
-fn stepper(ui: &mut Ui, step: Step, unfinished: [bool; 5]) -> Option<Step> {
+/// is still missing. While `locked`, on first run before the notice is read
+/// with Next, the other steps cannot be jumped to.
+fn stepper(ui: &mut Ui, step: Step, unfinished: [bool; 5], locked: bool) -> Option<Step> {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, 44.), Sense::hover());
     #[expect(
@@ -485,13 +553,20 @@ fn stepper(ui: &mut Ui, step: Step, unfinished: [bool; 5]) -> Option<Step> {
         let passed = i < step.index();
         let missing = passed && unfinished[i];
         let hit = Rect::from_center_size(at + vec2(0., 9.), vec2(gap, 42.));
-        let response = ui
-            .interact(hit, ui.id().with(("setup step", i)), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let enabled = !locked || here;
+        let sense = if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let mut response = ui.interact(hit, ui.id().with(("setup step", i)), sense);
+        if enabled {
+            response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
         response.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,
-                true,
+                enabled,
                 format!(
                     "Step {} of 5: {}{}",
                     i + 1,
@@ -746,6 +821,16 @@ fn item(
 }
 
 fn notice(ui: &mut Ui, inputs: &Inputs) {
+    // The build's limit comes first, so a short window cannot scroll it away.
+    if inputs.mode != Some(BackendMode::LiveShadow) {
+        callout(
+            ui,
+            "This test build has no live data",
+            "Explore the map and recorded demos. You will not get live alerts, even after \
+             setting your location.",
+        );
+        ui.add_space(2.);
+    }
     fact(
         ui,
         Glyph::Flask,
@@ -765,15 +850,6 @@ fn notice(ui: &mut Ui, inputs: &Inputs) {
         "Alerts show only in this window",
         "No phone, text or Windows notifications, and no sound. Keep ShakeMon open.",
     );
-    if inputs.mode != Some(BackendMode::LiveShadow) {
-        ui.add_space(2.);
-        callout(
-            ui,
-            "This test build has no live data",
-            "Explore the map and recorded demos. You will not get live alerts, even after \
-             setting your location.",
-        );
-    }
 }
 
 fn region(ui: &mut Ui, inputs: &Inputs, action: &mut Option<Action>) {
@@ -817,12 +893,19 @@ fn location(ui: &mut Ui, inputs: &Inputs, action: &mut Option<Action>) {
     let note = match &inputs.location {
         Some((_, Some(false))) => (outside.as_str(), true),
         Some(_) => ("Saved on this computer only.", false),
-        None => ("Optional. You can set it later from Status.", false),
+        None if inputs.mode == Some(BackendMode::LiveShadow) => (
+            "Needed for alerts. You can also set it later from Status.",
+            false,
+        ),
+        None => (
+            "Optional in this build. You can set it later from Status.",
+            false,
+        ),
     };
     if item(
         ui,
         Glyph::Pin,
-        "Alerts are estimated for",
+        "Alerts are estimated for one place",
         inputs
             .location
             .as_ref()
@@ -851,7 +934,8 @@ fn alerts(ui: &mut Ui, keep_on_top: &mut bool, action: &mut Option<Action>) {
         "A band across the top",
         Some("Preview"),
         Some((
-            "When shaking may arrive, how strong it may be, and what to do.",
+            "A time range in seconds (never an exact countdown), how strong shaking may be, \
+             and what to do.",
             false,
         )),
     ) {
@@ -913,11 +997,20 @@ fn toggle(ui: &mut Ui, on: &mut bool) -> egui::Response {
     response
 }
 
-/// A filled circle carrying a tick, an exclamation mark or a dash.
+/// A circle carrying a tick, an exclamation mark or a dash; an optional item
+/// is an empty ring.
 fn mark(ui: &mut Ui, size: f32, colour: Rgb, state: State) {
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let painter = ui.painter_at(rect.expand(1.));
     let c = rect.center();
+    if state == State::Optional {
+        painter.circle_stroke(
+            c,
+            size / 2. - 1.,
+            Stroke::new(1.5_f32, theme::paint(colour)),
+        );
+        return;
+    }
     painter.circle_filled(c, size / 2., theme::paint(colour));
     let ink = theme::paint(neutral::CANVAS);
     let s = size * 0.24;
@@ -928,15 +1021,19 @@ fn mark(ui: &mut Ui, size: f32, colour: Rgb, state: State) {
             painter.line_segment([c + vec2(0., -s * 1.25), c + vec2(0., s * 0.35)], pen);
             painter.circle_filled(c + vec2(0., s * 1.2), pen.width * 0.6, ink);
         }
-        State::Unavailable => {
+        State::Unavailable | State::Optional => {
             painter.line_segment([c - vec2(s, 0.), c + vec2(s, 0.)], pen);
         }
     }
 }
 
-fn status_page(ui: &mut Ui, current: &Status, action: &mut Option<Action>) {
+/// The overall line, one row per item and the advanced actions. Returns
+/// whether the user asked to go through setup again.
+fn status_page(ui: &mut Ui, current: &Status, action: &mut Option<Action>) -> bool {
+    // Active alerts are experimental, so they take the information colour,
+    // never an all-clear green.
     let (colour, fill, state) = match current.overall {
-        Overall::Active => (tone::OK, tone::OK_DIM, State::Done),
+        Overall::Active => (tone::INFO, tone::INFO_DIM, State::Done),
         Overall::Inactive => (tone::WARN, tone::WARN_DIM, State::Missing),
         Overall::Stopped => (tone::FAIL, tone::FAIL_DIM, State::Unavailable),
     };
@@ -968,15 +1065,17 @@ fn status_page(ui: &mut Ui, current: &Status, action: &mut Option<Action>) {
                 if i > 0 {
                     theme::rule(ui);
                 }
-                status_row(ui, row, action);
+                status_row(ui, row, current.live, action);
             }
         });
+    let mut again = false;
     egui::CollapsingHeader::new(
         RichText::new("Advanced").color(theme::paint(neutral::TEXT_SECONDARY)),
     )
     .id_salt("setup advanced")
     .show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
+            again = ui.button("Go through setup again").clicked();
             if ui.button("Default view…").clicked() {
                 *action = Some(Action::DefaultView);
             }
@@ -985,20 +1084,24 @@ fn status_page(ui: &mut Ui, current: &Status, action: &mut Option<Action>) {
             }
         });
     });
+    again
 }
 
 /// One status line: mark, label, value and an optional action at the right.
-fn status_row(ui: &mut Ui, row: &Row, action: &mut Option<Action>) {
+/// A done item is green only with live data, so a demo build never looks
+/// mostly green.
+fn status_row(ui: &mut Ui, row: &Row, live: bool, action: &mut Option<Action>) {
     let colour = match row.state {
-        State::Done => tone::OK,
+        State::Done if live => tone::OK,
+        State::Done => neutral::TEXT_SECONDARY,
         State::Missing => tone::WARN,
-        State::Unavailable => neutral::TEXT_TERTIARY,
+        State::Optional | State::Unavailable => neutral::TEXT_TERTIARY,
     };
     ui.horizontal(|ui| {
         ui.set_min_height(34.);
         mark(ui, 18., colour, row.state);
         ui.add_space(2.);
-        let (label, _) = ui.allocate_exact_size(vec2(72., 18.), Sense::hover());
+        let (label, _) = ui.allocate_exact_size(vec2(88., 18.), Sense::hover());
         ui.painter().text(
             label.left_center(),
             Align2::LEFT_CENTER,
@@ -1018,10 +1121,11 @@ fn status_row(ui: &mut Ui, row: &Row, action: &mut Option<Action>) {
         );
         if let Some((label, chosen)) = row.action {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add(egui::Button::new(label).min_size(vec2(72., 26.)))
-                    .clicked()
-                {
+                let response = ui.add(egui::Button::new(label).min_size(vec2(72., 26.)));
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, chosen.spoken(label))
+                });
+                if response.clicked() {
                     *action = Some(chosen);
                 }
             });
@@ -1041,6 +1145,7 @@ mod tests {
             region: Some("Southern California".to_owned()),
             location: location.map(|(place, inside)| (place.to_owned(), inside)),
             policy_active: policy,
+            on_top: false,
         }
     }
 
@@ -1048,16 +1153,17 @@ mod tests {
     fn a_demo_build_never_claims_alerts_even_with_a_location() {
         for location in [None, Some(("Pasadena", Some(true)))] {
             let shown = status(&inputs(BackendMode::OfflineDemo, location, true));
-            assert_eq!(shown.pill, "Demo only · No live alerts");
+            assert_eq!(shown.pill, "Demo build · No live alerts");
             assert_eq!(shown.overall, Overall::Inactive);
             assert!(!shown.alerts_active);
-            assert!(shown.line.contains("no live data"));
+            assert!(!shown.live);
+            assert!(shown.line.contains("rely on official alerts"));
             assert_eq!(shown.rows[1].state, State::Unavailable);
             assert_eq!(shown.rows[3].state, State::Unavailable);
-            assert_eq!(shown.rows[3].value, "Needs live data");
+            assert_eq!(shown.rows[3].value, "Preview only");
         }
         let replay = status(&inputs(BackendMode::ArchiveReplay, None, false));
-        assert_eq!(replay.pill, "Demo only · No live alerts");
+        assert_eq!(replay.pill, "Demo build · No live alerts");
     }
 
     #[test]
@@ -1079,38 +1185,59 @@ mod tests {
     }
 
     #[test]
+    fn an_optional_location_is_not_flagged_and_a_live_build_names_a_missing_region() {
+        let demo = status(&inputs(BackendMode::OfflineDemo, None, false));
+        assert_eq!(demo.rows[2].state, State::Optional);
+        assert_eq!(demo.rows[2].value, "Not set · optional here");
+        let live = status(&inputs(BackendMode::LiveShadow, None, false));
+        assert!(live.live);
+        assert_eq!(live.rows[2].state, State::Missing);
+        assert_eq!(live.rows[2].value, "Not set · needed for alerts");
+        let mut no_region = inputs(BackendMode::LiveShadow, None, false);
+        no_region.region = None;
+        assert_eq!(status(&no_region).pill, "No alerts · Choose a region");
+        let mut on_top = inputs(
+            BackendMode::LiveShadow,
+            Some(("Pasadena", Some(true))),
+            true,
+        );
+        on_top.on_top = true;
+        assert_eq!(
+            status(&on_top).rows[3].value,
+            "In this window · kept on top"
+        );
+    }
+
+    #[test]
     fn live_status_names_the_first_missing_piece() {
         let cases = [
-            (None, false, "No alerts · Set location"),
+            (None, false, "No alerts · Set your location"),
             (
                 Some(("Paris", Some(false))),
                 false,
-                "No alerts · Outside coverage",
+                "No alerts · Outside Southern California",
             ),
             (
                 Some(("Pasadena", Some(true))),
                 false,
-                "Live data · Alerts not active",
+                "Live data · Alerts not running",
             ),
-            (
-                Some(("Pasadena", Some(true))),
-                true,
-                "Monitoring · Pasadena",
-            ),
+            (Some(("Pasadena", Some(true))), true, "Alerts on · Pasadena"),
         ];
         for (location, policy, pill) in cases {
             let shown = status(&inputs(BackendMode::LiveShadow, location, policy));
             assert_eq!(shown.pill, pill);
-            assert_eq!(shown.alerts_active, pill.starts_with("Monitoring"));
+            assert_eq!(shown.alerts_active, pill.starts_with("Alerts on"));
         }
         let stopped = status(&Inputs::default());
         assert_eq!(stopped.overall, Overall::Stopped);
-        assert_eq!(stopped.pill, "Monitor stopped · No alerts");
+        assert_eq!(stopped.pill, "Service stopped · No alerts");
         let active = status(&inputs(
             BackendMode::LiveShadow,
             Some(("Pasadena", Some(true))),
             true,
         ));
+        assert!(active.line.starts_with("Experimental"));
         assert!(active.line.contains("in this window only"));
         assert!(active.rows.iter().all(|row| row.state == State::Done));
         assert_eq!(
@@ -1129,11 +1256,13 @@ mod tests {
         assert_eq!(guide.step(), None);
         guide.open_first_run();
         assert_eq!(guide.step(), Some(Step::Notice));
+        assert!(guide.wizard && !guide.read_notice);
         assert_eq!(Step::Notice.next(), Some(Step::Region));
         assert_eq!(Step::Status.next(), None);
         assert_eq!(Step::Notice.previous(), None);
         guide.close();
         guide.open_status();
         assert_eq!(guide.step(), Some(Step::Status));
+        assert!(!guide.wizard);
     }
 }

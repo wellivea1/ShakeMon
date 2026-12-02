@@ -1621,6 +1621,10 @@ impl eframe::App for Console {
                     }
                     Some("guide") => self.guide.open_first_run(),
                     Some("guide-status") => self.guide.open_status(),
+                    Some("guide-preview") if self.view == View::Watch => {
+                        self.operator.monitor_test = true;
+                        self.guide.open_status();
+                    }
                     Some("guide-region") => self.guide.open_first_run_at(setup_guide::Step::Region),
                     Some("guide-location") => {
                         self.guide.open_first_run_at(setup_guide::Step::Location);
