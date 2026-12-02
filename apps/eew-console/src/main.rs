@@ -1621,6 +1621,11 @@ impl eframe::App for Console {
                     }
                     Some("guide") => self.guide.open_first_run(),
                     Some("guide-status") => self.guide.open_status(),
+                    Some("guide-region") => self.guide.open_first_run_at(setup_guide::Step::Region),
+                    Some("guide-location") => {
+                        self.guide.open_first_run_at(setup_guide::Step::Location);
+                    }
+                    Some("guide-alerts") => self.guide.open_first_run_at(setup_guide::Step::Alerts),
                     _ => {}
                 }
                 if screenshot::argument("--screenshot-focus").as_deref() == Some("navigation") {

@@ -14,6 +14,8 @@ pub(super) struct RegionUi {
     open: bool,
     focus: bool,
     selected: usize,
+    /// The region saved as the user's choice, which outlives its replay.
+    saved: Option<usize>,
     load_saved: bool,
     return_focus: Option<egui::Id>,
     error: Option<String>,
@@ -53,6 +55,7 @@ impl RegionUi {
                     catalog: Some(catalog),
                     preference_path,
                     selected: selected.unwrap_or(0),
+                    saved: selected,
                     open: begin_on_startup && selected.is_none(),
                     focus: true,
                     load_saved: begin_on_startup && selected.is_some(),
@@ -88,6 +91,18 @@ impl RegionUi {
     pub(super) fn current_label(&self, backend: &BackendView) -> Option<&str> {
         let index = self.current(backend)?;
         Some(&self.catalog.as_ref()?.regions[index].label)
+    }
+
+    /// The open region, else the saved choice: the user's region after its
+    /// replay has ended.
+    fn chosen(&self, backend: &BackendView) -> Option<usize> {
+        self.current(backend).or(self.saved)
+    }
+
+    /// The chosen region's label and west, south, east, north extent.
+    pub(super) fn chosen_region(&self, backend: &BackendView) -> Option<(&str, [f64; 4])> {
+        let region = &self.catalog.as_ref()?.regions[self.chosen(backend)?];
+        Some((&region.label, region.extent))
     }
 
     /// West, south, east, north of the admitted region, for ranking nearby places.
@@ -127,6 +142,13 @@ impl RegionUi {
     }
 
     pub(super) fn confirmed(&mut self, ctx: &Context, id: &str) {
+        if let Some(index) = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.regions.iter().position(|region| region.id == id))
+        {
+            self.saved = Some(index);
+        }
         if self
             .preference_path
             .as_deref()
@@ -345,5 +367,38 @@ mod tests {
         assert_eq!(open_disabled(&render(&backend)), Some(false));
         assert!(!preference.exists());
         Ok(())
+    }
+
+    #[test]
+    fn the_saved_region_stays_chosen_after_its_replay_ends() {
+        let region = |id: &str, label: &str| Region {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            session_id: format!("shakemon.authored.{id}"),
+            descriptor_path: PathBuf::from(format!("{id}/session.json")),
+            descriptor_sha256: Sha256Hex::parse(&"a".repeat(64)).expect("digest"),
+            extent: [-121., 31., -115., 36.],
+            stations: Vec::new(),
+            duration_s: 12,
+            sample_rate_hz: 100,
+        };
+        let mut picker = RegionUi {
+            catalog: Some(RegionCatalog {
+                regions: [
+                    region("southern-california", "Southern California"),
+                    region("metropolitan-france", "Metropolitan France"),
+                ],
+            }),
+            ..RegionUi::default()
+        };
+        let backend = BackendView::default();
+        assert_eq!(picker.current_label(&backend), None);
+        assert_eq!(picker.chosen_region(&backend), None);
+        picker.confirmed(&Context::default(), "metropolitan-france");
+        assert_eq!(picker.current_label(&backend), None);
+        assert_eq!(
+            picker.chosen_region(&backend).map(|(label, _)| label),
+            Some("Metropolitan France")
+        );
     }
 }

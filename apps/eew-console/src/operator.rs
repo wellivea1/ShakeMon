@@ -1526,9 +1526,9 @@ impl Console {
 
     /// What the setup guide and status line are computed from.
     fn setup_inputs(&self) -> crate::setup_guide::Inputs {
-        let extent = self.regions.current_extent(&self.backend);
+        let region = self.regions.chosen_region(&self.backend);
         let location = self.my_location().map(|site| {
-            let inside = extent.is_some_and(|[west, south, east, north]| {
+            let inside = region.map(|(_, [west, south, east, north])| {
                 (west..=east).contains(&site.longitude_degrees)
                     && (south..=north).contains(&site.latitude_degrees)
             });
@@ -1537,7 +1537,7 @@ impl Console {
         crate::setup_guide::Inputs {
             connected: self.backend.connection.is_current(),
             mode: self.backend.mode,
-            region: self.regions.current_label(&self.backend).map(str::to_owned),
+            region: region.map(|(label, _)| label.to_owned()),
             location,
             policy_active: self.projected.current_site_decision().is_some(),
         }
