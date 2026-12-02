@@ -93,6 +93,8 @@ pub(crate) struct Inputs {
     pub(crate) policy_active: bool,
     /// The window is kept above others; the guide holds this setting.
     pub(crate) on_top: bool,
+    /// A recorded replay is open and can be restarted from its beginning.
+    pub(crate) demo_available: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -129,6 +131,8 @@ pub(crate) struct Status {
     pub(crate) alerts_active: bool,
     /// Live data: a done item may show green only then.
     pub(crate) live: bool,
+    /// Offer "Play the recorded demo": a demo build with a replay open.
+    pub(crate) demo: Option<bool>,
     pub(crate) rows: Vec<Row>,
 }
 
@@ -291,6 +295,7 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
         line,
         alerts_active,
         live,
+        demo: (inputs.connected && !live).then_some(inputs.demo_available),
         rows,
     }
 }
@@ -305,6 +310,8 @@ pub(crate) enum Action {
     Finish,
     DefaultView,
     DeveloperReview,
+    /// Restart the open recorded replay from its beginning and play it.
+    PlayDemo,
 }
 
 impl Action {
@@ -454,6 +461,13 @@ impl Guide {
                                     }
                                 }
                             });
+                        // Playing the demo clears the map: the panel closes and
+                        // first-run setup counts as finished.
+                        if action == Some(Action::PlayDemo) {
+                            self.open = false;
+                            self.first_run = false;
+                            self.wizard = false;
+                        }
                         ui.add_space(4.);
                         theme::rule(ui);
                         ui.horizontal(|ui| {
@@ -1053,6 +1067,27 @@ fn status_page(ui: &mut Ui, current: &Status, action: &mut Option<Action>) -> bo
                 });
             });
         });
+    if let Some(available) = current.demo {
+        let play = ui.add_enabled(
+            available,
+            egui::Button::new(
+                RichText::new("Play the recorded demo")
+                    .strong()
+                    .color(theme::paint(neutral::ACCENT)),
+            )
+            .stroke(Stroke::new(1.5_f32, theme::paint(neutral::ACCENT)))
+            .min_size(vec2(0., 32.)),
+        );
+        if play.clicked() {
+            *action = Some(Action::PlayDemo);
+        }
+        if !available {
+            theme::note(
+                ui,
+                "Choose a region first; its recorded demo then plays here.",
+            );
+        }
+    }
     ui.add_space(2.);
     egui::Frame::new()
         .fill(theme::paint(neutral::SURFACE_1))
@@ -1146,6 +1181,7 @@ mod tests {
             location: location.map(|(place, inside)| (place.to_owned(), inside)),
             policy_active: policy,
             on_top: false,
+            demo_available: true,
         }
     }
 
@@ -1164,6 +1200,15 @@ mod tests {
         }
         let replay = status(&inputs(BackendMode::ArchiveReplay, None, false));
         assert_eq!(replay.pill, "Demo build · No live alerts");
+        assert_eq!(replay.demo, Some(true));
+        let mut closed = inputs(BackendMode::OfflineDemo, None, false);
+        closed.demo_available = false;
+        assert_eq!(status(&closed).demo, Some(false));
+        assert_eq!(
+            status(&inputs(BackendMode::LiveShadow, None, false)).demo,
+            None
+        );
+        assert_eq!(status(&Inputs::default()).demo, None);
     }
 
     #[test]

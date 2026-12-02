@@ -749,6 +749,8 @@ struct Console {
     location_retry: Option<location::Candidate>,
     location_session_only: bool,
     guide: setup_guide::Guide,
+    /// "Play the recorded demo": the restart awaiting acknowledgement before play.
+    demo_restart: Option<eew_protocol::OpaqueId>,
     archive_inspector: archive_inspector::Inspector,
 }
 
@@ -836,6 +838,7 @@ impl Console {
             location_retry: None,
             location_session_only: false,
             guide: setup_guide::Guide::default(),
+            demo_restart: None,
             archive_inspector: archive_inspector::Inspector::default(),
         }
     }

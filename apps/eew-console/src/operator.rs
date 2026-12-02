@@ -45,6 +45,19 @@ const ARCHIVE_PATH_BYTE_LIMIT: usize = 4_096;
 /// Where this pass drew the alert band's bottom edge, for the setup panel.
 const BAND_BOTTOM: &str = "watch alert band bottom";
 
+/// After "Play the recorded demo" sent a restart: `Some(true)` to play now
+/// that it completed, `Some(false)` to keep waiting, `None` to give up when
+/// it was refused, failed or superseded (the transport then shows the truth).
+fn demo_restart_next(phase: Option<&crate::client::delivery::Phase>) -> Option<bool> {
+    use crate::client::delivery::Phase;
+    use eew_protocol::CommandStatus;
+    match phase? {
+        Phase::Acknowledged(CommandStatus::Completed) => Some(true),
+        Phase::Queued | Phase::Sent | Phase::Acknowledged(CommandStatus::Accepted) => Some(false),
+        _ => None,
+    }
+}
+
 fn journal_status(projected: &Projected) -> Option<&'static str> {
     projected
         .live_station_healths()
@@ -1544,6 +1557,10 @@ impl Console {
             policy_active: self.projected.current_site_decision().is_some(),
             // The guide owns this setting and fills it in.
             on_top: false,
+            demo_available: self.backend.connection.is_current()
+                && self.backend.position_s().is_some()
+                && crate::published_replay_duration(&self.backend, self.projected.session())
+                    .is_some(),
         }
     }
 
@@ -1556,6 +1573,18 @@ impl Console {
         use crate::setup_guide::Action;
         let hidden = self.regions.is_open() || self.location.is_open() || self.setup.is_open();
         let inputs = self.setup_inputs();
+        // A demo restart plays once the backend has completed it.
+        if let Some(id) = self.demo_restart.clone() {
+            match demo_restart_next(self.backend.delivery(&id)) {
+                Some(true) => {
+                    self.demo_restart = None;
+                    self.client
+                        .request_from(&self.backend, crate::client::Request::Play);
+                }
+                Some(false) => ctx.request_repaint(),
+                None => self.demo_restart = None,
+            }
+        }
         // The panel sits below an alert band drawn in this pass, never over it.
         let top = ctx
             .data(|data| data.get_temp::<(u64, f32)>(egui::Id::new(BAND_BOTTOM)))
@@ -1589,6 +1618,16 @@ impl Console {
             }
             Action::DefaultView => self.setup.open(),
             Action::DeveloperReview => self.setup.open_personal_review(),
+            Action::PlayDemo => {
+                if let Some(layout) = self.setup.finish_guided() {
+                    self.operator.apply_startup_layout(layout);
+                }
+                self.view = View::Watch;
+                self.operator.monitor_test = false;
+                self.demo_restart = self
+                    .client
+                    .request_from(&self.backend, crate::client::Request::Reset);
+            }
         }
         ctx.request_repaint();
     }
@@ -2922,6 +2961,33 @@ mod tests {
             }
         }
         text
+    }
+
+    #[test]
+    fn a_demo_restart_plays_only_after_it_completed() {
+        use crate::client::delivery::Phase;
+        use eew_protocol::CommandStatus;
+        assert_eq!(super::demo_restart_next(None), None);
+        for waiting in [
+            Phase::Queued,
+            Phase::Sent,
+            Phase::Acknowledged(CommandStatus::Accepted),
+        ] {
+            assert_eq!(super::demo_restart_next(Some(&waiting)), Some(false));
+        }
+        assert_eq!(
+            super::demo_restart_next(Some(&Phase::Acknowledged(CommandStatus::Completed))),
+            Some(true)
+        );
+        for ended in [
+            Phase::Failed,
+            Phase::Superseded,
+            Phase::Acknowledged(CommandStatus::Rejected),
+            Phase::Acknowledged(CommandStatus::Failed),
+            Phase::Acknowledged(CommandStatus::Superseded),
+        ] {
+            assert_eq!(super::demo_restart_next(Some(&ended)), None);
+        }
     }
 
     #[test]
