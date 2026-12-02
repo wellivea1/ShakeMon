@@ -1188,6 +1188,7 @@ fn exercise_live_station_bridge(
         version: 0,
         products: Arc::from([]),
         count_lane: None,
+        vertical_motion: None,
         waveform_support: Vec::new(),
         active_transport_session: channels
             .iter()
@@ -3183,6 +3184,7 @@ fn live_source_saved_site_arrivals_use_actual_pipeline_and_deletion_preserves_na
         version: 0,
         products: Arc::from(prefix.clone()),
         count_lane: None,
+        vertical_motion: None,
         waveform_support: Vec::new(),
         active_transport_session: channels
             .iter()

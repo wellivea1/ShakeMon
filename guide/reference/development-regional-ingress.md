@@ -207,6 +207,42 @@ residual can cross the unselected threshold. Treat candidates from this
 option as unadjudicated research output; thresholds remain unselected and the
 option is not a promoted detector change.
 
+## Declared vertical-only motion
+
+A station with only a vertical channel can publish vertical PGA and PGV through
+`verified_vertical_motion` (ADR-0114 stage 1b). Name each station's vertical
+source, its response correction (`compensated_anchor_v5` or
+`nyquist_regularized_v6`) and its single-channel release. Subscribe to the exact
+source on the selected connection. A station is either a declared triplet or a
+declared vertical-only station, never both.
+
+```json
+{
+  "verified_vertical_motion": {
+    "stations": [
+      {
+        "source": "FDSN:CI_PASC_00_H_H_Z",
+        "response": "nyquist_regularized_v6",
+        "release": "complete_channel_or_deadline",
+        "maximum_wait_nanos": 5000000000
+      }
+    ]
+  }
+}
+```
+
+The lane runs the shared detector-input front end on the declared channel and
+reads its response-corrected, resampled samples directly. Admitted StationXML
+geometry must be vertical; the channel code is never trusted for direction.
+Each result is labelled `vertical_only`. Vertical motion understates horizontal
+shaking, so no intensity, site decision, source or warning uses it.
+
+`vertical_motion_update` journal rows carry each new window's grid, peaks,
+availability reasons and reference capture record before the station view shows
+them. A pipeline failure stops the lane, is journaled once and stays visible
+until the station resets. Station explorer shows the newest window and counters
+while the station is connected and withholds them when the link is lost.
+
 ## Independent observed station motion
 
 Select `--regional-station-motion --regional-working-state` to journal

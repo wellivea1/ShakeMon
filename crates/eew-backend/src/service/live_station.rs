@@ -574,7 +574,8 @@ fn validate_progress(latest: &Arc<View>, previous: &Arc<View>) -> Result<(), Bac
                 && (latest.health != previous.health
                     || latest.products != previous.products
                     || latest.active_transport_session != previous.active_transport_session
-                    || latest.count_lane != previous.count_lane))
+                    || latest.count_lane != previous.count_lane
+                    || latest.vertical_motion != previous.vertical_motion))
         {
             return Err(invalid("live view rewrote retained state"));
         }
@@ -585,6 +586,14 @@ fn validate_progress(latest: &Arc<View>, previous: &Arc<View>) -> Result<(), Bac
                 .map(|lane| &lane.canonical_source)
                 != previous
                     .count_lane
+                    .as_ref()
+                    .map(|lane| &lane.canonical_source)
+            || latest
+                .vertical_motion
+                .as_ref()
+                .map(|lane| &lane.canonical_source)
+                != previous
+                    .vertical_motion
                     .as_ref()
                     .map(|lane| &lane.canonical_source)
             || latest.health.configured_sources != previous.health.configured_sources
@@ -672,6 +681,15 @@ fn validate(view: &View, accepted: usize) -> Result<(), BackendError> {
                 .is_some_and(|window| !window.valid())
     }) {
         return Err(invalid("invalid live count-detector lane"));
+    }
+    if view.vertical_motion.as_ref().is_some_and(|lane| {
+        !lane.valid()
+            || !view
+                .health
+                .configured_sources
+                .contains(&lane.canonical_source)
+    }) {
+        return Err(invalid("invalid live vertical-only motion lane"));
     }
     if view.products.len() != view.health.retained_products {
         return Err(invalid("live native product count mismatch"));

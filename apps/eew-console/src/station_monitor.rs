@@ -125,6 +125,44 @@ fn input_state(
     }
 }
 
+/// Compact Station explorer lines for a declared vertical-only station.
+pub(crate) fn vertical_motion_lines(
+    lane: &eew_backend::live_station::vertical_motion::Lane,
+) -> Vec<String> {
+    let response = match lane.response_profile.as_str() {
+        Some("compensated_anchor_v5") => "anchor (/5) response",
+        Some("nyquist_regularized_v6") => "regularized (/6) response",
+        _ => "response unknown",
+    };
+    let mut lines = vec![format!("Vertical only · {response}")];
+    let peak =
+        |label: &str, unit: &str, peak: &eew_backend::live_station::vertical_motion::Peak| match (
+            peak.value,
+            peak.unavailable
+                .as_ref()
+                .and_then(serde_json::Value::as_str),
+        ) {
+            (Some(value), _) => format!("{label} {value:.2e} {unit}"),
+            (None, Some(reason)) => format!("{label} unavailable ({})", reason.replace('_', " ")),
+            (None, None) => format!("{label} unavailable"),
+        };
+    match lane.latest() {
+        Some(window) => lines.push(format!(
+            "{} · {}",
+            peak("PGA", "m/s²", &window.pga),
+            peak("PGV", "m/s", &window.pgv)
+        )),
+        None => lines.push("No vertical window yet".to_owned()),
+    }
+    let counters = &lane.counters;
+    lines.push(format!(
+        "{} windows · {} with PGA · {} with PGV · {} resets",
+        counters.windows, counters.pga_available, counters.pgv_available, counters.resets
+    ));
+    lines.push("Vertical motion understates horizontal shaking; no intensity".to_owned());
+    lines
+}
+
 /// Detector startup after the window, when the producer reported it.
 pub(crate) fn detector_startup_text(observation: &Observation) -> Option<String> {
     let since = observation.detector_samples_since_reset?;
@@ -232,6 +270,16 @@ pub(crate) fn show(
                 let identity = format!("{}.{}", station.network, station.station);
                 ui.vertical(|ui| {
                     ui.strong(&identity);
+                    for lane in station
+                        .health
+                        .configured_sources
+                        .iter()
+                        .filter_map(|source| projected.regional_vertical_motion(source))
+                    {
+                        for line in vertical_motion_lines(lane) {
+                            ui.small(line);
+                        }
+                    }
                     for lane in station
                         .health
                         .configured_sources
@@ -1044,5 +1092,58 @@ mod tests {
             check_row(fault, label);
         }
         check_row(stopped, "Stopped");
+    }
+
+    #[test]
+    fn vertical_only_lines_name_the_basis_response_and_latest_peaks() {
+        use eew_backend::live_station::vertical_motion::{
+            COMPONENT_BASIS, Counters, Lane, Peak, Window,
+        };
+        let peak = |value: Option<f64>, reason: Option<&str>| Peak {
+            unit: serde_json::json!("metres_per_second_squared"),
+            value,
+            unavailable: reason.map(|reason| serde_json::json!(reason)),
+            method: "native".to_owned(),
+            valid_sample_count: 50,
+        };
+        let start = eew_domain::UtcTimestamp::from_unix_nanos(0).unwrap();
+        let mut lane = Lane {
+            canonical_source: "FDSN:CI_PASC_00_H_H_Z".to_owned(),
+            component_basis: COMPONENT_BASIS.to_owned(),
+            response_profile: serde_json::json!("nyquist_regularized_v6"),
+            method: eew_core::VERTICAL_MOTION_IDENTITY.to_owned(),
+            counters: Counters {
+                windows: 12,
+                pga_available: 10,
+                pgv_available: 9,
+                resets: 1,
+                ..Counters::default()
+            },
+            windows: Vec::new(),
+            warning_capability: false,
+        };
+        assert_eq!(
+            super::vertical_motion_lines(&lane),
+            [
+                "Vertical only · regularized (/6) response",
+                "No vertical window yet",
+                "12 windows · 10 with PGA · 9 with PGV · 1 resets",
+                "Vertical motion understates horizontal shaking; no intensity",
+            ]
+        );
+        lane.windows.push(Window {
+            window_index: 11,
+            window_start_utc: start,
+            window_end_exclusive_utc: eew_domain::UtcTimestamp::from_unix_nanos(1_000_000_000)
+                .unwrap(),
+            reference_capture_record_id: "record".to_owned(),
+            pga: peak(Some(0.0123), None),
+            pgv: peak(None, Some("conversion_warmup")),
+            reset: false,
+        });
+        assert_eq!(
+            super::vertical_motion_lines(&lane)[1],
+            "PGA 1.23e-2 m/s² · PGV unavailable (conversion warmup)"
+        );
     }
 }

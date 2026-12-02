@@ -3028,3 +3028,114 @@ fn wood_anderson_uses_actual_frames_and_preserves_packetization_and_local_recove
     assert_eq!(outputs[0], outputs[1]);
     Ok(())
 }
+
+#[test]
+fn vertical_lane_reproduces_the_observer_and_counts_other_sources() -> Result<(), Box<dyn Error>> {
+    let profile = ResponseCorrectionProfile::CompensatedAnchorV5;
+    let metadata = complete_anchor_metadata("ODD01")?;
+    let waveform = source_waveform(4_000);
+    let records = records_for_plan(&metadata, "ODD01", &waveform, &[100; 40], "vertical", 1)?;
+    let mut direct = crate::VerticalMotionObserver::new(1)?;
+    let expected = run_declared_vertical(&records, "HHZ", profile)?
+        .iter()
+        .map(|frame| direct.observe(frame))
+        .collect::<Result<Vec<_>, _>>()?;
+    let is_vertical = |record: &Arc<NormalizedWaveformRecord>| {
+        record.admitted_miniseed().source().channel() == "HHZ"
+    };
+    let first = records
+        .iter()
+        .find(|r| is_vertical(r))
+        .ok_or("no vertical record")?;
+    let declared = crate::DeclaredVerticalChannel::new(
+        first
+            .admitted_miniseed()
+            .source()
+            .source()
+            .canonical()
+            .to_owned(),
+    )?;
+    let origin = records
+        .iter()
+        .filter(|r| is_vertical(r))
+        .map(|record| record.admitted_miniseed().start_time_utc())
+        .min()
+        .ok_or("empty vertical stream")?;
+    let mut lane = crate::VerticalMotionLane::new(
+        complete_anchor_config(profile)?,
+        declared,
+        crate::VerticalRelease::CompleteChannelOrDeadline,
+        crate::ComponentAssembler::MAX_SINGLE_CHANNEL_COVERAGE_WAIT_NANOS,
+    )?;
+    assert_eq!(lane.response(), profile);
+    // Interleave the horizontals without moving the clock, so the declared
+    // records see the same clock sequence as the direct pipeline.
+    let clock = manual_clock()?;
+    let mut observed = Vec::new();
+    for record in &records {
+        if !is_vertical(record) {
+            assert!(lane.ingest(record, &clock)?.is_empty());
+            continue;
+        }
+        let available = u64::try_from(
+            record
+                .admitted_miniseed()
+                .expected_next_sample_time_utc()
+                .unix_nanos()
+                .checked_sub(origin.unix_nanos())
+                .ok_or("availability overflow")?,
+        )?;
+        let now = clock.now()?.monotonic.nanos();
+        if available > now {
+            clock.advance(DurationNanos::from_nanos(available - now))?;
+        }
+        observed.extend(lane.ingest(record, &clock)?);
+        clock.advance(DurationNanos::from_nanos(1))?;
+    }
+    observed.extend(lane.finish(&clock)?);
+    let motions = observed
+        .iter()
+        .map(|w| w.motion.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(motions, expected);
+    assert!(
+        observed
+            .windows(2)
+            .all(|pair| pair[0].window_index < pair[1].window_index)
+    );
+
+    let counters = lane.counters();
+    let vertical_count = records.iter().filter(|r| is_vertical(r)).count();
+    assert_eq!(counters.records_admitted, u64::try_from(vertical_count)?);
+    assert_eq!(
+        counters.records_other_source,
+        u64::try_from(records.len() - vertical_count)?
+    );
+    assert_eq!(counters.windows, u64::try_from(expected.len())?);
+    assert!(counters.pga_available > 0 && counters.pgv_available > 0);
+    let recent = lane.recent().collect::<Vec<_>>();
+    assert_eq!(
+        recent.len(),
+        expected.len().min(crate::MAX_RECENT_VERTICAL_WINDOWS)
+    );
+    assert_eq!(recent.last().map(|w| &w.motion), expected.last());
+
+    let refused = crate::VerticalMotionLane::new(
+        complete_anchor_config(ResponseCorrectionProfile::LegacyV3)?,
+        crate::DeclaredVerticalChannel::new(
+            first
+                .admitted_miniseed()
+                .source()
+                .source()
+                .canonical()
+                .to_owned(),
+        )?,
+        crate::VerticalRelease::CompleteChannelOrDeadline,
+        crate::ComponentAssembler::MAX_SINGLE_CHANNEL_COVERAGE_WAIT_NANOS,
+    );
+    assert!(matches!(
+        refused,
+        Err(crate::VerticalLaneError::UnsupportedResponse)
+    ));
+    Ok(())
+}

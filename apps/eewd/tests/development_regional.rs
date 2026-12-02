@@ -9176,3 +9176,124 @@ async fn insufficient_raw_epoch_capacity_is_refused_before_reservation_and_conta
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn declared_vertical_only_station_journals_vertical_motion_and_counts_horizontals()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
+    let port = listener.local_addr()?.port();
+    let path = descriptor(root.path(), port, port)?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    config["connections"].as_array_mut().unwrap().truncate(1);
+    config["connections"][0]["profiles"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    config["stations"].as_array_mut().unwrap().truncate(1);
+    let source = "FDSN:XF_REG01_00_H_H_Z";
+    config["verified_vertical_motion"] = json!({"stations":[{"source":source,
+        "response":"compensated_anchor_v5","release":"complete_channel_or_deadline",
+        "maximum_wait_nanos":500_000_000u64}]});
+    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    let (stop, shutdown) = watch::channel(false);
+    let working = || eewd::development_regional::RegionalRunOptions {
+        working_retirement: true,
+        station_motion: true,
+        checkpoint: true,
+        ..Default::default()
+    };
+
+    // One station is either a declared triplet or declared vertical-only.
+    let mut both = config.clone();
+    let triplet = CHANNELS.map(|channel| format!("FDSN:XF_REG01_00_H_H_{}", &channel[2..]));
+    both["verified_station_assembly"] = json!({"maximum_wait_nanos":500_000_000u64,
+        "release":"complete_triplet_or_deadline", "triplets":[triplet]});
+    fs::write(&path, serde_json::to_vec(&both)?)?;
+    let refusal = eewd::development_regional::run_with_options(
+        &path,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown.clone(),
+        working(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refusal.to_string().contains("declared vertical-only"),
+        "{refusal}"
+    );
+    assert!(!root.path().join("runs/a").exists());
+
+    fs::write(&path, serde_json::to_vec(&config)?)?;
+    let journal = root.path().join("runs/a/regional.jsonl");
+    let observed = journal.clone();
+    let packets = frames(&STATIONS[..1], 2)?;
+    let delivered = packets.len();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        negotiate(&mut stream).await?;
+        for packet in &packets {
+            stream.write_all(packet).await?;
+        }
+        StationDeliveryProgress::default()
+            .wait(&observed, delivered)
+            .await?;
+        stop.send_replace(true);
+        Ok::<_, PeerError>(())
+    });
+    let result = eewd::development_regional::run_with_options(
+        &path,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown,
+        eewd::development_regional::RegionalRunOptions::default(),
+    )
+    .await?;
+    peer.await?.map_err(|e| e.to_string())?;
+    assert_eq!(result["status"], "stopped");
+    assert_eq!(
+        result["verified_vertical_motion"],
+        config["verified_vertical_motion"]
+    );
+    let lane = &result["stations"][0]["vertical_motion"];
+    assert_eq!(lane["canonical_source"], source);
+    assert_eq!(lane["component_basis"], "vertical_only");
+    assert_eq!(lane["warning_capability"], false);
+    assert!(lane["failure"].is_null(), "{lane}");
+    let per_channel = u64::try_from(delivered / CHANNELS.len())?;
+    assert_eq!(lane["counters"]["records_admitted"], per_channel);
+    assert_eq!(
+        lane["counters"]["records_other_source"],
+        per_channel * u64::try_from(CHANNELS.len() - 1)?
+    );
+
+    let rows: Vec<Value> = fs::read_to_string(journal)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let updates = rows
+        .iter()
+        .filter(|row| row["record_type"] == "vertical_motion_update")
+        .collect::<Vec<_>>();
+    assert!(!updates.is_empty(), "no vertical motion rows");
+    let mut windows = 0;
+    for row in &updates {
+        assert_eq!(row["canonical_source"], source);
+        assert_eq!(row["component_basis"], "vertical_only");
+        assert_eq!(row["warning_capability"], false);
+        for window in row["windows"].as_array().ok_or("windows")? {
+            windows += 1;
+            assert_eq!(window["motion"]["component_basis"], "vertical_only");
+            assert!(
+                window["reference_capture_record_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty())
+            );
+        }
+    }
+    assert_eq!(lane["counters"]["windows"], windows);
+    Ok(())
+}

@@ -562,10 +562,11 @@ pub use sample_grid::{
     WINDOW_DURATION_NANOS, WindowCoverage, WindowIndex,
 };
 pub use station_motion::{
-    MOTION_SAMPLE_RATE_HZ, MotionPeaks, MotionReset, MotionUnavailable, STATION_MOTION_IDENTITY,
-    StationMotionError, StationMotionFrame, StationMotionObserver, VERTICAL_MOTION_IDENTITY,
-    VerticalMotionFrame, VerticalMotionObserver, VerticalMotionUnavailable, VerticalWindowMotion,
-    WindowMotion,
+    MAX_RECENT_VERTICAL_WINDOWS, MOTION_SAMPLE_RATE_HZ, MotionPeaks, MotionReset,
+    MotionUnavailable, STATION_MOTION_IDENTITY, StationMotionError, StationMotionFrame,
+    StationMotionObserver, VERTICAL_MOTION_IDENTITY, VerticalLaneCounters, VerticalLaneError,
+    VerticalMotionFrame, VerticalMotionLane, VerticalMotionObserver, VerticalMotionUnavailable,
+    VerticalMotionWindow, VerticalWindowMotion, WindowMotion,
 };
 pub use stationxml_refresh::{
     LIVE_STATIONXML_ACCEPT_ENCODING, LIVE_STATIONXML_MEDIA_TYPE,

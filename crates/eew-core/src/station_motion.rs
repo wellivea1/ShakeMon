@@ -21,10 +21,15 @@ mod coefficients;
 #[cfg(test)]
 mod tests;
 mod vertical;
+mod vertical_lane;
 
 pub use vertical::{
     VERTICAL_MOTION_IDENTITY, VerticalMotionFrame, VerticalMotionObserver,
     VerticalMotionUnavailable, VerticalWindowMotion,
+};
+pub use vertical_lane::{
+    MAX_RECENT_VERTICAL_WINDOWS, VerticalLaneCounters, VerticalLaneError, VerticalMotionLane,
+    VerticalMotionWindow,
 };
 
 pub const STATION_MOTION_IDENTITY: &str = "eew-core/causal-band-limited-station-motion/1";
