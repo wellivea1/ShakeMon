@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod a11y;
+mod alert_band;
 mod alert_card;
 mod alerts;
 mod archive_inspector;
@@ -28,6 +29,7 @@ mod requests;
 mod scene;
 mod screenshot;
 mod setup;
+mod setup_guide;
 mod site_fields;
 mod site_ui;
 mod station_array;
@@ -746,6 +748,7 @@ struct Console {
     /// A local-file save awaiting its outcome, retried once for the session.
     location_retry: Option<location::Candidate>,
     location_session_only: bool,
+    guide: setup_guide::Guide,
     archive_inspector: archive_inspector::Inspector,
 }
 
@@ -832,6 +835,7 @@ impl Console {
             gazetteer: None,
             location_retry: None,
             location_session_only: false,
+            guide: setup_guide::Guide::default(),
             archive_inspector: archive_inspector::Inspector::default(),
         }
     }
@@ -1281,6 +1285,15 @@ impl Console {
         if self.regions.is_open() {
             return;
         }
+        if self.guide.is_open()
+            && !self.setup.is_open()
+            && !self.location.is_open()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.guide.close();
+            ctx.request_repaint();
+            return;
+        }
         if self.setup.is_open() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                 self.setup.close();
@@ -1603,6 +1616,11 @@ impl eframe::App for Console {
                         self.operator.dock_beside = true;
                     }
                     Some("night") => self.operator.dark = true,
+                    Some("sample-alert") if self.view == View::Watch => {
+                        self.operator.monitor_test = true;
+                    }
+                    Some("guide") => self.guide.open_first_run(),
+                    Some("guide-status") => self.guide.open_status(),
                     _ => {}
                 }
                 if screenshot::argument("--screenshot-focus").as_deref() == Some("navigation") {
@@ -1768,6 +1786,7 @@ impl eframe::App for Console {
             self.show_startup_setup(ctx, display_now, client::now_timestamp().ok());
         }
         self.show_location_sheet(ctx);
+        self.show_setup_guide(ctx);
         // Text fields and controls resolve focus and consume input before the
         // canvas/global bindings run. A click-and-type frame must not leak a
         // space into replay control or a letter into a layer toggle.

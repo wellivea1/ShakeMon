@@ -1,5 +1,5 @@
 //! Local startup layout and the optional setup sheet.
-use crate::{View, brand, operator, theme};
+use crate::{View, brand, theme};
 use eew_protocol::MonitoredSite;
 use eew_viz::tokens::neutral;
 use egui::{Align, Align2, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
@@ -398,6 +398,24 @@ impl Setup {
             self.close();
         }
     }
+    /// Hands the automatic first-run sheet to the guided setup instead.
+    /// The layout sheet stays available as Advanced > "Default view…".
+    pub(super) fn take_first_run(&mut self) -> bool {
+        let automatic = !self.completed && self.draft.as_ref().is_some_and(|draft| draft.automatic);
+        if automatic {
+            self.draft = None;
+        }
+        automatic
+    }
+
+    /// Saves the personal layout once the guided setup finishes on first run.
+    pub(super) fn finish_guided(&mut self) -> Option<StartupLayout> {
+        if self.completed {
+            return None;
+        }
+        self.apply(StartupLayout::for_profile(Profile::Personal), true)
+    }
+
     pub(super) fn configure_capture(&mut self, profile: Option<Profile>) {
         let mut draft = Draft::new(
             profile.map_or_else(StartupLayout::default, StartupLayout::for_profile),
@@ -664,20 +682,11 @@ pub(super) fn service_facts(ui: &mut Ui, source: &str, connection: &str) {
 pub(super) fn display_test(ui: &mut Ui, open: &mut bool) {
     if *open {
         ui.add_space(4.);
-        let width = ui.available_width().min(347.);
-        if operator::alert_card(
-            ui,
-            width,
-            "Sample · not a real earthquake",
-            "Sample alert",
-            "Strong shaking possible at your location",
-            &crate::alert_card::Facts::sample(),
-            Some(crate::alerts::Level::Watch),
-            Some("End test"),
-        ) {
+        ui.label("A sample alert is shown across the top of the map. It is not a real earthquake.");
+        if ui.button("End test").clicked() {
             *open = false;
         }
-    } else if ui.button("Preview alert card").clicked() {
+    } else if ui.button("Preview an alert").clicked() {
         *open = true;
     }
 }
@@ -798,7 +807,7 @@ mod tests {
 
     #[test]
     fn presets_open_distinct_workspaces_and_personal_clears_previous_map_tools() {
-        let mut workspace = operator::Workspace::default();
+        let mut workspace = crate::operator::Workspace::default();
         for (profile, view, dock, beside) in [
             (Profile::Professional, View::Map, true, true),
             (Profile::CitizenScientist, View::Array, false, false),
@@ -1136,14 +1145,11 @@ mod tests {
                 .iter()
                 .any(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
         };
+        // First run hands the automatic sheet to the guided setup; the
+        // developer review now opens from the guide's Advanced section.
         frame(&mut console, now, Some(wall), Vec::new());
-        let first = frame(&mut console, now, Some(wall), Vec::new());
-        let (review_button, false) =
-            widget(&first, "Personal testing setup…").ok_or("first-run review")?
-        else {
-            return Err("first-run Personal review disabled".into());
-        };
-        frame(&mut console, now, Some(wall), click(review_button));
+        assert!(console.guide.is_open() && !console.setup.is_open());
+        console.setup.open_personal_review();
         const OPEN: &str = "Remember this site and open Watch";
 
         let unavailable = frame(&mut console, now, Some(wall), Vec::new());

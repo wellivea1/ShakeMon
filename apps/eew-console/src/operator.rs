@@ -70,7 +70,7 @@ pub(super) struct Workspace {
     scope: (Option<String>, Option<String>, Option<String>),
     pub withdrawal: Option<String>,
     pub(super) card_rect: Option<Rect>,
-    monitor_test: bool,
+    pub(super) monitor_test: bool,
     pub linked_dock: bool,
     pub dock_beside: bool,
     pub diagnostics: bool,
@@ -1256,6 +1256,9 @@ impl Console {
         now: Instant,
         wall: Option<ProtocolTimestamp>,
     ) {
+        if self.screenshot.is_none() && self.setup.take_first_run() {
+            self.guide.open_first_run();
+        }
         if !self.setup.is_open() {
             return;
         }
@@ -1482,6 +1485,7 @@ impl Console {
             facts.shaking = Some(
                 "Shaking measured near your location passed the experimental threshold".to_owned(),
             );
+            facts.shaking_short = Some("Measured near you".to_owned());
         }
         let replay = self
             .backend
@@ -1518,6 +1522,66 @@ impl Console {
         }
         facts.footer = Some(OFFICIAL_FIRST.to_owned());
         facts
+    }
+
+    /// What the setup guide and status line are computed from.
+    fn setup_inputs(&self) -> crate::setup_guide::Inputs {
+        let extent = self.regions.current_extent(&self.backend);
+        let location = self.my_location().map(|site| {
+            let inside = extent.is_some_and(|[west, south, east, north]| {
+                (west..=east).contains(&site.longitude_degrees)
+                    && (south..=north).contains(&site.latitude_degrees)
+            });
+            (site.label.clone(), inside)
+        });
+        crate::setup_guide::Inputs {
+            connected: self.backend.connection.is_current(),
+            mode: self.backend.mode,
+            region: self.regions.current_label(&self.backend).map(str::to_owned),
+            location,
+            policy_active: self.projected.current_site_decision().is_some(),
+        }
+    }
+
+    pub(super) fn setup_status(&self) -> crate::setup_guide::Status {
+        crate::setup_guide::status(&self.setup_inputs())
+    }
+
+    /// The guided setup panel; it steps aside while a chooser or sheet is open.
+    pub(super) fn show_setup_guide(&mut self, ctx: &egui::Context) {
+        use crate::setup_guide::Action;
+        let hidden = self.regions.is_open() || self.location.is_open() || self.setup.is_open();
+        let inputs = self.setup_inputs();
+        let Some(action) = self.guide.show(ctx, &inputs, hidden) else {
+            return;
+        };
+        match action {
+            Action::ChangeRegion => {
+                self.regions
+                    .open(&self.backend, egui::Id::new("setup guide region"));
+            }
+            Action::SetLocation => self.location.open(),
+            Action::PreviewAlert => {
+                self.view = View::Watch;
+                self.operator.monitor_test = true;
+            }
+            Action::KeepOnTop(on) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if on {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::Normal
+                }))
+            }
+            Action::Finish => {
+                if let Some(layout) = self.setup.finish_guided() {
+                    self.view = layout.home;
+                    self.operator.apply_startup_layout(layout);
+                }
+            }
+            Action::DefaultView => self.setup.open(),
+            Action::DeveloperReview => self.setup.open_personal_review(),
+        }
+        ctx.request_repaint();
     }
 
     /// "Your location" beside the map. Not modal, so "Choose on map" works.
@@ -1647,32 +1711,74 @@ impl Console {
         };
         let viewport = ctx.content_rect();
         let maxw = (viewport.width() - 28.).clamp(190., 330.);
-        let area = egui::Area::new("watch status card".into())
-            .order(egui::Order::Foreground)
-            .movable(false)
-            .anchor(Align2::LEFT_BOTTOM, vec2(14., -14.))
-            .show(ctx, |ui| {
-                let action = if self.operator.details {
-                    "Close"
+        // An active alert, or the sample, takes the full-width band at the top.
+        let sample = self.operator.monitor_test && !alert.is_active_site_alert();
+        let band = if sample {
+            crate::alert_band::band(&crate::alert_card::Facts::sample(), true)
+        } else if shareable {
+            None
+        } else {
+            crate::alert_band::band(&facts, false)
+        };
+        let mut live_band = None;
+        if let Some(band) = &band {
+            let label = if sample {
+                "End test"
+            } else if self.operator.details {
+                "Close"
+            } else {
+                "Details"
+            };
+            let shown = egui::Area::new("watch alert band".into())
+                .order(egui::Order::Foreground)
+                .movable(false)
+                .fixed_pos(viewport.left_top())
+                .show(ctx, |ui| {
+                    crate::alert_band::paint(ui, band, viewport.width(), Some(label))
+                });
+            if shown.inner {
+                if sample {
+                    self.operator.monitor_test = false;
                 } else {
-                    "Details"
-                };
-                if alert_card(
-                    ui,
-                    maxw,
-                    &format!("Experimental · {}", self.watch_source()),
-                    &alert.title,
-                    &alert.detail,
-                    &facts,
-                    alert.level,
-                    (!shareable).then_some(action),
-                ) {
                     self.setup.close();
                     self.operator.details = !self.operator.details;
-                    self.operator.monitor_test = false;
                 }
-            });
-        self.operator.card_rect = Some(area.response.rect);
+            }
+            if !sample {
+                live_band = Some(shown.response.rect);
+            }
+        }
+        let card = live_band.is_none().then(|| {
+            egui::Area::new("watch status card".into())
+                .order(egui::Order::Foreground)
+                .movable(false)
+                .anchor(Align2::LEFT_BOTTOM, vec2(14., -14.))
+                .show(ctx, |ui| {
+                    let action = if self.operator.details {
+                        "Close"
+                    } else {
+                        "Details"
+                    };
+                    if alert_card(
+                        ui,
+                        maxw,
+                        &format!("{} · Experimental", self.setup_status().pill),
+                        &alert.title,
+                        &alert.detail,
+                        &facts,
+                        alert.level,
+                        (!shareable).then_some(action),
+                    ) {
+                        self.setup.close();
+                        self.operator.details = !self.operator.details;
+                        self.operator.monitor_test = false;
+                    }
+                })
+                .response
+                .rect
+        });
+        let anchor = live_band.or(card).unwrap_or(viewport);
+        self.operator.card_rect = Some(anchor);
         if self.operator.watch_science
             && !self.operator.details
             && self.has_scalar_data()
@@ -1694,19 +1800,30 @@ impl Console {
                 });
         }
         if self.operator.details && !shareable {
-            let pos = area.response.rect.left_top() - vec2(0., 6.);
+            // Under the band during an alert, otherwise above the card.
+            let (pos, pivot, room) = if live_band.is_some() {
+                let pos = anchor.left_bottom() + vec2(14., 8.);
+                (pos, Align2::LEFT_TOP, viewport.bottom() - pos.y - 14.)
+            } else {
+                let pos = anchor.left_top() - vec2(0., 6.);
+                (pos, Align2::LEFT_BOTTOM, pos.y - viewport.top() - 14.)
+            };
             let chooser = egui::Area::new("watch details".into())
                 .order(egui::Order::Foreground)
                 .movable(false)
-                .pivot(Align2::LEFT_BOTTOM)
+                .pivot(pivot)
                 .fixed_pos(pos)
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_width(maxw - 14.);
                         egui::ScrollArea::vertical()
-                            .max_height((pos.y - viewport.top() - 14.).max(80.))
+                            .max_height(room.max(80.))
                             .show(ui, |ui| {
                                 if self.setup.current().profile == crate::setup::Profile::Personal {
+                                    if ui.button("Set up ShakeMon…").clicked() {
+                                        self.operator.details = false;
+                                        self.guide.open_status();
+                                    }
                                     self.personal_monitor_details(ui, &alert);
                                     ui.separator();
                                     egui::CollapsingHeader::new("Workspaces and map layers")
@@ -1736,7 +1853,7 @@ impl Console {
                 && ctx.input(|i| {
                     i.pointer.primary_clicked()
                         && i.pointer.interact_pos().is_some_and(|p| {
-                            !area.response.rect.contains(p) && !chooser.response.rect.contains(p)
+                            !anchor.contains(p) && !chooser.response.rect.contains(p)
                         })
                 })
             {

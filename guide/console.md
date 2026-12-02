@@ -7,7 +7,11 @@ Choose a home in setup. All three layouts follow the same data source and backen
 
 ## Map + alert
 
-The personal view is a map and one card at the lower left. Read the source line first. **Authored demo**, **Historical replay** and **Live shadow · clock unqualified** describe different kinds of input. The offline map can remain visible after the service disconnects.
+The personal view is a map and one card at the lower left. The card's top line says whether alerts are on, for example **Demo only · No live alerts** in a test build, **No alerts · Set location**, or **Monitoring · Pasadena**. An active alert replaces the card with a band across the top of the window. The offline map can remain visible after the service disconnects.
+
+### Set up ShakeMon
+
+On first run, **Set up ShakeMon** opens beside the map. Its five steps are **Before you start** (what ShakeMon is and is not), **Region and data**, **Your location**, **Alerts in this window** and **Status**. **Next** and **Back** move between steps; **Finish** saves the personal layout. Reopen it at any time from **Details → Set up ShakeMon…**, where it opens at **Status**: a checklist of region, live data, your location and alerts, with one line naming the first reason alerts are not active. **Advanced** holds **Default view…** (the layout chooser) and **Developer review…** (the regional session review). **Keep ShakeMon on top of other windows** lasts for this session. A test build says plainly that it has no live data and gives no live alerts, even with a saved location.
 
 | What the card shows | How to read it |
 | --- | --- |
@@ -19,9 +23,13 @@ The personal view is a map and one card at the lower left. Read the source line 
 | **Site decision · Expired** or **Cancelled** | The regional policy producer published a terminal revision for the selected site. |
 | **Recorded decision** | The card shows the last recorded state and revision. Current alert status is unknown. The recorded expiry uses the producer's clock. Open Details to inspect the decision. |
 | **Alert status unavailable** | The console cannot present current decision state. Examples include disconnection, stalled regional publications, a stale replay clock, or an ambiguous or faulted decision owner. Read the reason beneath the headline. The map itself can still be explored. |
-| **Sample alert** | You chose **Details → Preview alert card**. The card is labelled **Sample · not a real earthquake** and shows every part a full alert can carry. **End test** closes it. The current card remains visible. |
+| **Sample alert** | You chose **Preview an alert** in setup or Details. A band across the top is labelled **Sample alert** and **Sample · not a real earthquake** and shows every part a full alert can carry. **End test** closes it. The current card remains visible. |
 
 **Details** shows the service connection, data source and alert output. For a current live-shadow assessment, **Inspect original motion field** opens the exact parent revision in the Map inspector. That inspection follows the original Watch assessment and lease. A below-threshold result shows the original site score and issue threshold in the decision's motion units. Map inspection shows published grid cells. Acknowledging an available local presentation records that choice on the device. To see more on the same map, expand **Workspaces and map layers** and turn on **Stations and traces** or **Published event and shaking layers**. Both start off for a personal user. Desktop notifications, sound, speech and automated protective actions are disabled.
+
+### Reading the alert band
+
+During an alert a band across the top carries, from left to right: a warning tile with **Shaking alert** and **Experimental · not official**; the time range such as **≈9–14 s** with *uncalibrated estimate*, which becomes **NOW** or **PASSED** and never counts to zero; rising bars and an intensity range such as **V–VI**, only when the producer supplies one; the **Drop · Cover · Hold On** pictogram under *If you feel shaking*; the revision, for example **Rev 3**; and **Details**. A dark mark along the bottom edge shows the expected window on a 0–30 s scale. A rose band means **too close for warning**. In a narrow window the band uses two rows.
 
 ### Reading a full alert card
 

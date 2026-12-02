@@ -84,6 +84,53 @@ impl Timing {
         }
     }
 
+    /// The band's large figure: a range rounded outward, or a word once the
+    /// window has arrived. Never zero, a single countdown or a negative time.
+    pub(crate) fn short(self) -> String {
+        match self {
+            Self::Ahead {
+                earliest_s,
+                latest_s,
+            } => {
+                let low = earliest_s.floor().max(1.0);
+                let high = latest_s.ceil().max(low + 1.0);
+                format!("≈{low:.0}–{high:.0} s")
+            }
+            Self::Arriving | Self::NoWarning => "NOW".to_owned(),
+            Self::Passed { .. } => "PASSED".to_owned(),
+        }
+    }
+
+    /// The small line under the band's figure.
+    pub(crate) const fn caption(self) -> &'static str {
+        match self {
+            Self::Ahead { .. } => "uncalibrated estimate",
+            Self::Arriving => "shaking may be arriving",
+            Self::Passed { .. } => "window passed; shaking may continue",
+            Self::NoWarning => "too close for warning",
+        }
+    }
+
+    /// The expected window as fractions of a 0–30 s fuse, while ahead.
+    pub(crate) fn fuse(self) -> Option<(f32, f32)> {
+        let Self::Ahead {
+            earliest_s,
+            latest_s,
+        } = self
+        else {
+            return None;
+        };
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "fractions of a 30 s scale map to screen points"
+        )]
+        let fraction = |s: f64| (s.clamp(0.0, 30.0) / 30.0) as f32;
+        Some((
+            fraction(earliest_s),
+            fraction(latest_s).max(fraction(earliest_s)),
+        ))
+    }
+
     /// A coarse horizon that does not depend on reading the numbers.
     pub(crate) fn horizon(self) -> Option<&'static str> {
         match self {
@@ -136,6 +183,11 @@ pub(crate) struct Facts {
     pub(crate) action: bool,
     pub(crate) source: Option<String>,
     pub(crate) footer: Option<String>,
+    /// Expected intensity range, only when a producer supplied one.
+    pub(crate) intensity: Option<(u8, u8)>,
+    /// A few words for the band: the shaking basis or expected strength.
+    pub(crate) shaking_short: Option<String>,
+    pub(crate) revision: Option<u32>,
 }
 
 impl Facts {
@@ -160,6 +212,9 @@ impl Facts {
                     .to_owned(),
             ),
             footer: Some(format!("Updated 2 s ago · {OFFICIAL_FIRST}")),
+            intensity: Some((5, 6)),
+            shaking_short: Some("Moderate to strong".to_owned()),
+            revision: Some(3),
         }
     }
 }
