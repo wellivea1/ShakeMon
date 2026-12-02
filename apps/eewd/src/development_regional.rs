@@ -30,10 +30,10 @@ mod station_view;
 mod vertical_counts;
 mod vertical_motion;
 pub use predecessor::PredecessorInput;
-pub use rolling::{RollingConfig, RollingRunOptions, run_rolling};
+pub use rolling::{RollingConfig, RollingRunOptions, run_rolling, run_rolling_with};
 pub use source::SourceSignature;
 pub use source_archive::inspect_regional_event_archive;
-pub use station_view::StationViewRequest;
+pub use station_view::{RegionalSourceViews, StationViewRequest};
 
 use std::{
     collections::{BTreeMap, BTreeSet},

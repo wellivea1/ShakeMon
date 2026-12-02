@@ -575,6 +575,71 @@ fn regional_monitor_publishes_vertical_lanes_only_while_connected() -> Result<()
 }
 
 #[test]
+fn a_rolling_successor_replaces_the_regional_monitor_at_a_fresh_epoch() -> Result<(), Box<dyn Error>>
+{
+    use crate::{
+        live_station::{monitor, nowcast::tests::regional_desktop_motion_fixture},
+        waveform::LiveWaveformHistory,
+    };
+    use eew_ingest::SeedLinkStationKey;
+
+    let mut senders = Vec::new();
+    let mut subscription = |view: &View| -> Result<_, Box<dyn Error>> {
+        let (sender, receiver) = tokio::sync::watch::channel(Arc::new(view.clone()));
+        senders.push(sender);
+        Ok(vec![monitor::Subscription {
+            station: SeedLinkStationKey::new("CI", "GSC")?,
+            receiver,
+            waveforms: LiveWaveformHistory::default(),
+        }])
+    };
+    let (mut service, clock, mut view) = fixture()?;
+    let source = "FDSN:CI_GSC__H_N_Z";
+    view.health.configured_sources = vec![source.to_owned()];
+    view.health.channels[0].canonical_source = source.to_owned();
+    assert!(
+        service
+            .replace_development_regional_station_monitor(subscription(&view)?)
+            .is_err(),
+        "nothing to replace yet"
+    );
+    service.attach_development_regional_station_monitor(subscription(&view)?)?;
+    let (motion, _) = regional_desktop_motion_fixture(&clock)?;
+    let (_first_run, nowcast) = motion.regional_publication_channel()?;
+    service.attach_development_regional_nowcast(nowcast)?;
+    let first_epoch = service.stream_epoch.clone();
+    let first_generation = service.stream_generation;
+
+    // A successor run starts its own views from version zero.
+    clock.advance(DurationNanos::from_nanos(1))?;
+    let mut successor = view.clone();
+    successor.health.observed = clock.now()?;
+    service.replace_development_regional_station_monitor(subscription(&successor)?)?;
+    assert_ne!(service.stream_epoch, first_epoch);
+    assert_eq!(service.stream_generation, first_generation + 1);
+    assert!(service.pending_resnapshot);
+    assert!(service.regional_station_monitor_attached());
+    // The finished run's direct-motion owner went with it, so the
+    // successor's own attaches without a conflict.
+    let (motion, _) = regional_desktop_motion_fixture(&clock)?;
+    let (_successor_run, nowcast) = motion.regional_publication_channel()?;
+    service.attach_development_regional_nowcast(nowcast)?;
+
+    // A refused successor leaves the current attachment in place.
+    let epoch = service.stream_epoch.clone();
+    let mut broken = successor.clone();
+    broken.health.configured_sources.clear();
+    assert!(
+        service
+            .replace_development_regional_station_monitor(subscription(&broken)?)
+            .is_err()
+    );
+    assert_eq!(service.stream_epoch, epoch);
+    assert!(service.regional_station_monitor_attached());
+    Ok(())
+}
+
+#[test]
 fn regional_monitor_publishes_full_capacity_and_commits_loss_and_rebuild_as_one_cut()
 -> Result<(), Box<dyn Error>> {
     use crate::{

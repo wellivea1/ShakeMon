@@ -9441,3 +9441,140 @@ async fn rolling_successors_pin_each_finished_run_and_keep_a_bounded_ring()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_served_console_follows_rolling_runs_to_a_fresh_epoch() -> Result<(), Box<dyn Error>> {
+    use eew_backend::{DEFAULT_MAX_FRAME_BYTES, read_frame};
+    use eew_protocol::LogicalMessage;
+
+    struct Daemon(std::process::Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _killed = self.0.kill();
+            let _waited = self.0.wait();
+        }
+    }
+
+    let root = TempDir::new()?;
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
+    let port = listener.local_addr()?.port();
+    let path = descriptor(root.path(), port, port)?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    config["connections"].as_array_mut().unwrap().truncate(1);
+    config["connections"][0]["profiles"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    config["stations"].as_array_mut().unwrap().truncate(1);
+    // Each run stops at its own record bound after one second of one station.
+    let packets = frames(&STATIONS[..1], 1)?;
+    let pin = &mut config["connections"][0]["profiles"][0];
+    let profile_path = std::path::PathBuf::from(pin["path"].as_str().ok_or("profile path")?);
+    let text = fs::read_to_string(&profile_path)?.replace(
+        "max_records = 18",
+        &format!("max_records = {}", packets.len()),
+    );
+    fs::write(&profile_path, &text)?;
+    pin["sha256"] = json!(format!("{:x}", Sha256::digest(text.as_bytes())));
+    fs::write(&path, serde_json::to_vec(&config)?)?;
+    let rolling_root = root.path().join("rolling");
+    let rolling = root.path().join("rolling.json");
+    fs::write(
+        &rolling,
+        serde_json::to_vec(&json!({"root": rolling_root,
+            "public_source_terms": ["example-only-not-provider-permission"],
+            "retained_runs": 2, "failure_backoff_millis": 10, "maximum_runs": 2}))?,
+    )?;
+    #[cfg(windows)]
+    let endpoint = format!(r"\\.\pipe\eewd-rolling-serve-{}", std::process::id());
+    #[cfg(not(windows))]
+    let endpoint = root
+        .path()
+        .join("ipc")
+        .join("r.sock")
+        .to_string_lossy()
+        .into_owned();
+
+    // The first run's data waits until the console holds its first snapshot.
+    let (go, released) = tokio::sync::oneshot::channel::<()>();
+    let peer = tokio::spawn(async move {
+        let mut released = Some(released);
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await?;
+            negotiate(&mut stream).await?;
+            if let Some(released) = released.take() {
+                released.await.map_err(|e| e.to_string())?;
+            }
+            for packet in &packets {
+                stream.write_all(packet).await?;
+            }
+            let mut buffer = [0_u8; 256];
+            while stream.read(&mut buffer).await? > 0 {}
+        }
+        Ok::<_, PeerError>(())
+    });
+    let _daemon = Daemon(
+        std::process::Command::new(env!("CARGO_BIN_EXE_eewd"))
+            .arg("--serve")
+            .arg("--development-regional")
+            .arg(&path)
+            .arg("--regional-rolling")
+            .arg(&rolling)
+            .args(["--regional-station-monitor", "--regional-working-state"])
+            .args(["--endpoint", &endpoint])
+            .stdout(fs::File::create(root.path().join("daemon.log"))?)
+            .stderr(std::process::Stdio::null())
+            .spawn()?,
+    );
+    let (mut stream, first, _) = station_view::connect_local_monitor(&endpoint)
+        .await
+        .map_err(|error| {
+            let log = fs::read_to_string(root.path().join("daemon.log")).unwrap_or_default();
+            format!(
+                "{error}; daemon log: {}",
+                log.chars()
+                    .rev()
+                    .take(1500)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>()
+            )
+        })?;
+    go.send(()).map_err(|()| "peer stopped early")?;
+    let next = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            if let LogicalMessage::Snapshot(snapshot) =
+                read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?
+                && snapshot.stream_epoch != first.stream_epoch
+            {
+                return Ok::<_, Box<dyn Error>>(snapshot);
+            }
+        }
+    })
+    .await??;
+    // The same service, a new stream epoch for the successor run.
+    assert_eq!(next.service_instance_id, first.service_instance_id);
+    assert_ne!(next.stream_epoch, first.stream_epoch);
+    peer.await?.map_err(|e| e.to_string())?;
+
+    let rows: Vec<Value> = fs::read_to_string(rolling_root.join("rolling-ledger.jsonl"))?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let finished = rows
+        .iter()
+        .filter(|row| row["event"] == "run_finished")
+        .collect::<Vec<_>>();
+    let started = rows
+        .iter()
+        .filter(|row| row["event"] == "run_started")
+        .collect::<Vec<_>>();
+    assert!(started.len() >= 2, "{rows:?}");
+    assert_eq!(finished[0]["status"], "stopped");
+    assert_eq!(
+        started[1]["predecessor"]["sha256"],
+        finished[0]["result_sha256"]
+    );
+    Ok(())
+}

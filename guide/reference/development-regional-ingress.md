@@ -1303,7 +1303,14 @@ restart the supervisor continues the sequence from the ledger and pins the last
 run only if it finished cleanly and its result is unchanged.
 
 Each run boundary is a cold start, so the gap between runs is recorded by the
-runs themselves; provider sequence resume across runs is not restored. Serving
-the console from a rolling session and starting it from the installed launcher
-are later ADR-0115 steps.
+runs themselves; provider sequence resume across runs is not restored.
+
+Add `--serve --regional-station-monitor` to serve the console across the
+runs. The first run's station monitor, regional source, direct-motion and site
+decision views attach before serving starts. Each successor's views replace
+them at a new stream epoch in the same service, so a connected console receives
+a fresh snapshot rather than the finished run's state. A successor whose views
+fail to start or attach leaves the finished run's last state in place and is
+logged. `--regional-station-view` cannot be combined with rolling. Starting a
+rolling session from the installed launcher is a later ADR-0115 step.
 

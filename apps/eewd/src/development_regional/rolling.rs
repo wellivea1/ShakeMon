@@ -376,10 +376,34 @@ pub async fn run_rolling(
     context: &ConfigValidationContext,
     producer: ProducerIdentity,
     clock: Arc<dyn Clock>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
     options: RollingRunOptions,
     rolling: &RollingConfig,
 ) -> Result<Value> {
+    let runs_shutdown = shutdown.clone();
+    run_rolling_with(base, shutdown, options, rolling, |path, run_options| {
+        let (producer, clock, shutdown) =
+            (producer.clone(), clock.clone(), runs_shutdown.clone());
+        async move {
+            run_with_options(&path, context, producer, clock, shutdown, run_options).await
+        }
+    })
+    .await
+}
+
+/// The rolling supervisor with the caller running each run, for example a
+/// serving daemon that attaches each run's views to its console.
+pub async fn run_rolling_with<F, Fut>(
+    base: &Path,
+    mut shutdown: watch::Receiver<bool>,
+    options: RollingRunOptions,
+    rolling: &RollingConfig,
+    mut run: F,
+) -> Result<Value>
+where
+    F: FnMut(PathBuf, RegionalRunOptions) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
     rolling.validate()?;
     let base_bytes = read_bounded(base, MAX_DESCRIPTOR_BYTES)?;
     let descriptor: Value = serde_json::from_slice(&base_bytes)?;
@@ -412,12 +436,8 @@ pub async fn run_rolling(
         ledger.append(json!({"event":"run_started","sequence":sequence,"descriptor":path,
             "descriptor_sha256":descriptor_sha256,
             "predecessor":predecessor.as_ref().map(|p| json!({"result":p.result,"sha256":p.sha256}))}))?;
-        let outcome = run_with_options(
-            &path,
-            context,
-            producer.clone(),
-            clock.clone(),
-            shutdown.clone(),
+        let outcome = run(
+            path.clone(),
             RegionalRunOptions {
                 working_retirement: options.working_retirement,
                 predecessor: predecessor.clone(),

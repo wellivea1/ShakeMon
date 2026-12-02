@@ -129,7 +129,7 @@ struct Cli {
 
     /// Rolling local successors for operator-declared public profiles (ADR-0116):
     /// a JSON file with the rolling root, public source terms and retained runs.
-    #[arg(long, requires = "development_regional", conflicts_with_all = ["serve", "regional_predecessor", "regional_policy_predecessor", "regional_source_signature", "recorded_regional", "recorded_regional_output", "dry_run", "development_capture", "development_station_processing"])]
+    #[arg(long, requires = "development_regional", conflicts_with_all = ["regional_predecessor", "regional_policy_predecessor", "regional_source_signature", "regional_station_view", "recorded_regional", "recorded_regional_output", "dry_run", "development_capture", "development_station_processing"])]
     regional_rolling: Option<PathBuf>,
 
     /// Retire the last independently published observed-policy cut in a new run.
@@ -391,6 +391,27 @@ async fn run(cli: Cli) -> Result<()> {
             source_signature,
             ..Default::default()
         };
+        if cli.serve
+            && let Some(rolling_path) = &cli.regional_rolling
+        {
+            anyhow::ensure!(
+                cli.regional_station_monitor,
+                "serving rolling regional runs requires --regional-station-monitor"
+            );
+            let endpoint = cli.endpoint.map_or_else(serve::default_endpoint, Ok)?;
+            return serve::run_rolling_regional_monitor(
+                path.clone(),
+                context,
+                producer,
+                rolling_options(&options),
+                read_rolling(rolling_path)?,
+                endpoint,
+                cli.service_instance_id,
+                cli.site_registry,
+                cli.development_signing_key,
+            )
+            .await;
+        }
         if cli.serve {
             let station = match cli.regional_station_view.as_slice() {
                 [network, station] => Some(eew_ingest::SeedLinkStationKey::new(network, station)?),
@@ -421,28 +442,14 @@ async fn run(cli: Cli) -> Result<()> {
             }
         });
         if let Some(rolling_path) = &cli.regional_rolling {
-            let bytes = std::fs::read(rolling_path).with_context(|| {
-                format!("read rolling configuration {}", rolling_path.display())
-            })?;
-            anyhow::ensure!(
-                bytes.len() <= 64 * 1024,
-                "rolling configuration is too large"
-            );
-            let rolling: eewd::development_regional::RollingConfig =
-                serde_json::from_slice(&bytes).context("rolling configuration")?;
+            let rolling = read_rolling(rolling_path)?;
             let summary = eewd::development_regional::run_rolling(
                 path,
                 &context,
                 producer,
                 Arc::new(eew_core::SystemClock::new()),
                 shutdown,
-                eewd::development_regional::RollingRunOptions {
-                    working_retirement: options.working_retirement,
-                    checkpoint: options.checkpoint,
-                    shadow_dsp: options.shadow_dsp,
-                    station_motion: options.station_motion,
-                    journal_segment_bytes: options.journal_segment_bytes,
-                },
+                rolling_options(&options),
                 &rolling,
             )
             .await;
@@ -787,6 +794,29 @@ fn prepare_schema_three_boundary(config: &ValidatedConfig, dry_run: bool) -> Res
         );
     }
     Ok(true)
+}
+
+/// A bounded read of the operator's rolling configuration (ADR-0116).
+fn read_rolling(path: &std::path::Path) -> Result<eewd::development_regional::RollingConfig> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("read rolling configuration {}", path.display()))?;
+    anyhow::ensure!(
+        bytes.len() <= 64 * 1024,
+        "rolling configuration is too large"
+    );
+    serde_json::from_slice(&bytes).context("rolling configuration")
+}
+
+const fn rolling_options(
+    options: &eewd::development_regional::RegionalRunOptions,
+) -> eewd::development_regional::RollingRunOptions {
+    eewd::development_regional::RollingRunOptions {
+        working_retirement: options.working_retirement,
+        checkpoint: options.checkpoint,
+        shadow_dsp: options.shadow_dsp,
+        station_motion: options.station_motion,
+        journal_segment_bytes: options.journal_segment_bytes,
+    }
 }
 
 #[cfg(test)]

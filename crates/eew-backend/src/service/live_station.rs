@@ -171,6 +171,25 @@ impl BackendService {
         self.attach_live_station(receiver, Some(waveforms), Some(monitor))
     }
 
+    /// Replaces a regional monitor whose run has ended with its rolling
+    /// successor at a fresh stream epoch. The finished run's views and their
+    /// source, nowcast and decision attachments go with it; connected clients
+    /// receive a new snapshot. On refusal the previous attachment stays.
+    pub fn replace_development_regional_station_monitor(
+        &mut self,
+        subscriptions: Vec<crate::live_station::monitor::Subscription>,
+    ) -> Result<(), BackendError> {
+        if !self.regional_station_monitor_attached() {
+            return Err(invalid("no regional monitor to replace"));
+        }
+        let previous = self.live_station.take();
+        let attached = self.attach_development_regional_station_monitor(subscriptions);
+        if attached.is_err() {
+            self.live_station = previous;
+        }
+        attached
+    }
+
     pub(super) fn live_waveform_history(
         &self,
         canonical_source: &str,
