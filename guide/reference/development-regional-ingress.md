@@ -1263,3 +1263,47 @@ For read-only inspection in the reference console, set `EEW_BACKEND_ENDPOINT`
 to the relay's local endpoint and run `eew-console --trusted-backend-key
 PUBLIC_KEY_HEX`. Local decision details retain the recorded actions and
 indicate whether the final cut confirmed upstream closure or loss.
+
+## Rolling local successors
+
+`eewd --development-regional DESCRIPTOR --regional-rolling ROLLING.json` runs one
+finite regional run after another (ADR-0116). When a run stops at its own bounds,
+the next run starts from it as a pinned, finalized predecessor. With
+`--regional-working-state` the station frontiers carry over; without it each run
+starts cold. Each successor gets freshly written profiles that differ from the
+base only in their run directory.
+
+```json
+{
+  "root": "D:/ShakeMon/rolling",
+  "public_source_terms": ["earthscope-public-seedlink"],
+  "retained_runs": 3,
+  "failure_backoff_millis": 30000
+}
+```
+
+Only profiles whose recorded `source_terms_id` appears in
+`public_source_terms` may roll. The list is the operator's declaration that
+those terms allow unattended public use; the daemon never infers it. Signed
+capture successors in the descriptor are refused. The base profiles need an
+absolute data directory.
+
+Everything lives under `root`. Each run has its own `runs/NNNNNN` folder with
+its descriptor, profiles, capture and journal. The run's result is written as
+`rolling-result.json` in the first connection's run directory, where predecessor
+recovery reads it. Finished runs are kept as a ring of `retained_runs` (at least
+two, so the current predecessor always survives); older run folders are deleted
+whole, oldest first. `rolling-ledger.jsonl` records every start, predecessor
+pin, finish, deletion with its result hash and size, and supervisor stop, and is
+synced before the next step.
+
+A run that fails is never pinned: after `failure_backoff_millis` the next run
+starts cold. An authority failure or a refused run stops the supervisor. On
+restart the supervisor continues the sequence from the ledger and pins the last
+run only if it finished cleanly and its result is unchanged.
+
+Each run boundary is a cold start, so the gap between runs is recorded by the
+runs themselves; provider sequence resume across runs is not restored. Serving
+the console from a rolling session and starting it from the installed launcher
+are later ADR-0115 steps.
+

@@ -9297,3 +9297,147 @@ async fn declared_vertical_only_station_journals_vertical_motion_and_counts_hori
     assert_eq!(lane["counters"]["windows"], windows);
     Ok(())
 }
+
+#[tokio::test]
+async fn rolling_successors_pin_each_finished_run_and_keep_a_bounded_ring()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
+    let port = listener.local_addr()?.port();
+    let path = descriptor(root.path(), port, port)?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    config["connections"].as_array_mut().unwrap().truncate(1);
+    config["connections"][0]["profiles"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    config["stations"].as_array_mut().unwrap().truncate(1);
+    // Each run stops at its own record bound after one second of one station.
+    let packets = frames(&STATIONS[..1], 1)?;
+    let pin = &mut config["connections"][0]["profiles"][0];
+    let profile_path = std::path::PathBuf::from(pin["path"].as_str().ok_or("profile path")?);
+    let text = fs::read_to_string(&profile_path)?.replace(
+        "max_records = 18",
+        &format!("max_records = {}", packets.len()),
+    );
+    fs::write(&profile_path, &text)?;
+    pin["sha256"] = json!(format!("{:x}", Sha256::digest(text.as_bytes())));
+    fs::write(&path, serde_json::to_vec(&config)?)?;
+    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    let rolling_root = root.path().join("rolling");
+    let rolling = |terms: &str| eewd::development_regional::RollingConfig {
+        root: rolling_root.clone(),
+        public_source_terms: vec![terms.to_owned()],
+        retained_runs: 2,
+        failure_backoff_millis: 10,
+        maximum_runs: Some(3),
+    };
+    let options = eewd::development_regional::RollingRunOptions {
+        working_retirement: true,
+        ..Default::default()
+    };
+
+    // A profile whose recorded terms are not declared public never rolls.
+    let (_hold, shutdown) = watch::channel(false);
+    let refusal = eewd::development_regional::run_rolling(
+        &path,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown,
+        options,
+        &rolling("another-provider-public-terms"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("operator-declared public source terms"),
+        "{refusal}"
+    );
+    assert!(!rolling_root.exists());
+
+    let peer = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().await?;
+            negotiate(&mut stream).await?;
+            for packet in &packets {
+                stream.write_all(packet).await?;
+            }
+            // Hold the session until the run closes it at its bound.
+            let mut buffer = [0_u8; 256];
+            while tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await? > 0 {}
+        }
+        Ok::<_, PeerError>(())
+    });
+    let (_hold, shutdown) = watch::channel(false);
+    let summary = eewd::development_regional::run_rolling(
+        &path,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown,
+        options,
+        &rolling("example-only-not-provider-permission"),
+    )
+    .await?;
+    peer.await?.map_err(|e| e.to_string())?;
+    assert_eq!(summary["runs"], 3);
+    assert_eq!(summary["reason"], "maximum_runs");
+    assert_eq!(summary["warning_capability"], false);
+
+    let rows: Vec<Value> = fs::read_to_string(rolling_root.join("rolling-ledger.jsonl"))?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let events = rows
+        .iter()
+        .map(|row| row["event"].as_str().unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        events,
+        [
+            "supervisor_started",
+            "run_started",
+            "run_finished",
+            "run_started",
+            "run_finished",
+            "run_started",
+            "run_finished",
+            "run_pruned",
+            "supervisor_stopped",
+        ]
+    );
+    let finished = rows
+        .iter()
+        .filter(|row| row["event"] == "run_finished")
+        .collect::<Vec<_>>();
+    let started = rows
+        .iter()
+        .filter(|row| row["event"] == "run_started")
+        .collect::<Vec<_>>();
+    assert!(started[0]["predecessor"].is_null());
+    for (earlier, next) in finished.iter().zip(&started[1..]) {
+        assert_eq!(earlier["status"], "stopped");
+        // Each successor pins exactly the finished run before it.
+        assert_eq!(next["predecessor"]["result"], earlier["result"]);
+        assert_eq!(next["predecessor"]["sha256"], earlier["result_sha256"]);
+    }
+    let second = fs::read_to_string(finished[1]["result"].as_str().ok_or("result")?)?;
+    assert!(second.contains("cold_finalized_predecessor"), "{second}");
+
+    // The ring keeps two finished runs; the oldest is deleted and recorded.
+    let pruned = rows
+        .iter()
+        .find(|row| row["event"] == "run_pruned")
+        .ok_or("prune")?;
+    assert_eq!(pruned["pruned_sequence"], 0);
+    assert_eq!(pruned["result_sha256"], finished[0]["result_sha256"]);
+    assert!(pruned["bytes"].as_u64().is_some_and(|bytes| bytes > 0));
+    assert!(!rolling_root.join("runs/000000").exists());
+    for kept in &finished[1..] {
+        assert!(std::path::Path::new(kept["result"].as_str().ok_or("result")?).exists());
+    }
+    Ok(())
+}

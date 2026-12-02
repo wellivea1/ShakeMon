@@ -21,6 +21,7 @@ pub(crate) mod raw_epochs;
 #[cfg(test)]
 #[path = "../tests/common/regional.rs"]
 mod regional_fixture;
+pub mod rolling;
 mod shadow;
 mod source;
 mod source_archive;
@@ -29,6 +30,7 @@ mod station_view;
 mod vertical_counts;
 mod vertical_motion;
 pub use predecessor::PredecessorInput;
+pub use rolling::{RollingConfig, RollingRunOptions, run_rolling};
 pub use source::SourceSignature;
 pub use source_archive::inspect_regional_event_archive;
 pub use station_view::StationViewRequest;

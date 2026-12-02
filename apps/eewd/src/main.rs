@@ -127,6 +127,11 @@ struct Cli {
     #[arg(long, requires = "regional_predecessor", conflicts_with_all = ["recorded_regional", "recorded_regional_output", "dry_run", "development_capture", "development_station_processing"])]
     regional_predecessor_sha256: Option<String>,
 
+    /// Rolling local successors for operator-declared public profiles (ADR-0116):
+    /// a JSON file with the rolling root, public source terms and retained runs.
+    #[arg(long, requires = "development_regional", conflicts_with_all = ["serve", "regional_predecessor", "regional_policy_predecessor", "regional_source_signature", "recorded_regional", "recorded_regional_output", "dry_run", "development_capture", "development_station_processing"])]
+    regional_rolling: Option<PathBuf>,
+
     /// Retire the last independently published observed-policy cut in a new run.
     #[arg(long, num_args=4, value_names=["DIRECTORY","DECLARATION_SHA256","CUT","CUT_SHA256"],
         requires_all=["development_regional","regional_working_state"])]
@@ -415,6 +420,40 @@ async fn run(cli: Cli) -> Result<()> {
                 stop.send_replace(true);
             }
         });
+        if let Some(rolling_path) = &cli.regional_rolling {
+            let bytes = std::fs::read(rolling_path).with_context(|| {
+                format!("read rolling configuration {}", rolling_path.display())
+            })?;
+            anyhow::ensure!(
+                bytes.len() <= 64 * 1024,
+                "rolling configuration is too large"
+            );
+            let rolling: eewd::development_regional::RollingConfig =
+                serde_json::from_slice(&bytes).context("rolling configuration")?;
+            let summary = eewd::development_regional::run_rolling(
+                path,
+                &context,
+                producer,
+                Arc::new(eew_core::SystemClock::new()),
+                shutdown,
+                eewd::development_regional::RollingRunOptions {
+                    working_retirement: options.working_retirement,
+                    checkpoint: options.checkpoint,
+                    shadow_dsp: options.shadow_dsp,
+                    station_motion: options.station_motion,
+                    journal_segment_bytes: options.journal_segment_bytes,
+                },
+                &rolling,
+            )
+            .await;
+            interrupt.abort();
+            writeln!(
+                io::stdout().lock(),
+                "{}",
+                serde_json::to_string_pretty(&summary?)?
+            )?;
+            return Ok(());
+        }
         let result = eewd::development_regional::run_with_admission(
             path,
             &context,
