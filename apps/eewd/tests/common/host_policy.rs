@@ -808,8 +808,14 @@ async fn run_monitor(
         r"\\.\pipe\eewd-current-site-test-{}-{check:?}",
         std::process::id()
     );
+    // A Unix endpoint needs a private 0700 parent; temporary directories are
+    // not, so name a fresh child for the daemon to create.
     #[cfg(not(windows))]
-    let endpoint = path.with_extension("sock").to_string_lossy().into_owned();
+    let endpoint = path
+        .with_file_name("ipc")
+        .join(format!("m-{}.sock", std::process::id()))
+        .to_string_lossy()
+        .into_owned();
     let mut daemon = InterruptedDaemon(
         std::process::Command::new(env!("CARGO_BIN_EXE_eewd"))
             .arg("--development-regional")
@@ -1254,7 +1260,7 @@ async fn relay_refuses_missing_acknowledgement(
             .to_string_lossy()
     );
     #[cfg(not(windows))]
-    let endpoint = copy.join("relay.sock");
+    let endpoint = copy.join("ipc").join("relay.sock");
     let log_path = copy.join("relay.log");
     let log = fs::File::create(&log_path)?;
     let mut process = InterruptedDaemon(

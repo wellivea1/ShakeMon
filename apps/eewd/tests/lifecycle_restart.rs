@@ -68,7 +68,8 @@ fn daemon_reopens_registered_lifecycle_without_reinitializing() -> Result<(), Bo
     let endpoint = temp
         .path()
         .join("ipc")
-        .join(format!("lifecycle-{nonce}.sock"))
+        // Short enough for the 104-byte macOS socket path.
+        .join(format!("l-{nonce:x}.sock"))
         .to_string_lossy()
         .into_owned();
     let mut first = start(&root, &endpoint)?;
