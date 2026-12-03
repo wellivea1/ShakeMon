@@ -15,6 +15,7 @@
 //! the development capture cap, and the last six are kept.
 
 mod installed;
+mod station_sources;
 pub use installed::{open_installed, prepare_installed};
 
 use std::{
@@ -290,33 +291,70 @@ pub fn write(
         region,
         root,
         &root.join("rolling"),
-        stationxml,
-        retrieved_unix_nanos,
-        session,
-        source_url,
+        &Metadata::primary(
+            region,
+            stationxml,
+            retrieved_unix_nanos,
+            session,
+            source_url,
+        ),
     )
 }
 
-fn write_with_rolling_root(
-    region: &Region,
-    root: &Path,
-    rolling_root: &Path,
-    stationxml: &[u8],
+struct Metadata<'a> {
+    bytes: &'a [u8],
     retrieved_unix_nanos: i64,
-    session: &str,
-    source_url: &str,
-) -> Result<Prepared> {
-    ensure!(root.is_absolute(), "the live root must be an absolute path");
+    session: &'a str,
+    source_url: &'a str,
+    provider: &'static str,
+    endpoint: &'static str,
+    admission: StationXmlAdmissionProfile,
+}
+
+impl<'a> Metadata<'a> {
+    fn primary(
+        region: &Region,
+        bytes: &'a [u8],
+        retrieved_unix_nanos: i64,
+        session: &'a str,
+        source_url: &'a str,
+    ) -> Self {
+        Self {
+            bytes,
+            retrieved_unix_nanos,
+            session,
+            source_url,
+            provider: "earthscope-station",
+            endpoint: "earthscope-fdsnws-station-1",
+            admission: region.admission,
+        }
+    }
+}
+
+struct Channels {
+    stations: Vec<&'static str>,
+    skipped: Vec<&'static str>,
+    parser_identity: String,
+}
+
+fn admit_region(region: &Region, metadata: &Metadata<'_>) -> Result<Channels> {
+    let Metadata {
+        bytes: stationxml,
+        retrieved_unix_nanos,
+        session,
+        source_url,
+        ..
+    } = *metadata;
     let retrieved =
         ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(retrieved_unix_nanos)?);
     let provenance = StationXmlSnapshotProvenance::new(
-        ProviderId::new("earthscope-station")?,
-        EndpointId::new("earthscope-fdsnws-station-1")?,
+        ProviderId::new(metadata.provider)?,
+        EndpointId::new(metadata.endpoint)?,
         TransportSessionId::new(session)?,
         retrieved,
         source_url.to_owned(),
     )?
-    .with_admission_profile(region.admission);
+    .with_admission_profile(metadata.admission);
     let parser_identity = provenance.parser_identity().to_owned();
     let admitted = admit_stationxml(stationxml, provenance, StationXmlLimits::default())
         .context("the region's station metadata was not admitted")?;
@@ -336,6 +374,33 @@ fn write_with_rolling_root(
         region.id,
         region.channels
     );
+
+    Ok(Channels {
+        stations,
+        skipped,
+        parser_identity,
+    })
+}
+
+fn write_with_rolling_root(
+    region: &Region,
+    root: &Path,
+    rolling_root: &Path,
+    metadata: &Metadata<'_>,
+) -> Result<Prepared> {
+    ensure!(root.is_absolute(), "the live root must be an absolute path");
+    let Channels {
+        stations,
+        skipped,
+        parser_identity,
+    } = admit_region(region, metadata).map_err(station_sources::Rejected)?;
+    let Metadata {
+        bytes: stationxml,
+        retrieved_unix_nanos,
+        session,
+        source_url,
+        ..
+    } = *metadata;
 
     let base = root.join("base");
     fs::create_dir_all(&base)?;
@@ -373,7 +438,7 @@ fn write_with_rolling_root(
         "stations": stations.iter().map(|station| json!({"network": region.network,
             "station": station, "selected_connection": "earthscope"})).collect::<Vec<_>>(),
         "metadata": [{"path": metadata_path, "sha256": sha256(stationxml),
-            "provider_id": "earthscope-station", "endpoint_id": "earthscope-fdsnws-station-1",
+            "provider_id": metadata.provider, "endpoint_id": metadata.endpoint,
             "session_id": session, "retrieved_at": retrieved_unix_nanos,
             "source_url": source_url, "parser_identity": parser_identity}],
         "metadata_rights_reference": region.rights_reference,
@@ -480,9 +545,12 @@ fn prepare_for_rolling(
         region,
         root,
         rolling_root,
-        &response.body,
-        now_unix_nanos,
-        &session,
-        &request.url,
+        &Metadata::primary(
+            region,
+            &response.body,
+            now_unix_nanos,
+            &session,
+            &request.url,
+        ),
     )
 }

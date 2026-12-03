@@ -308,6 +308,12 @@ pub(crate) enum FeedStartup {
     Unsupported,
     PreferencesFailed,
     MetadataFailed,
+    MetadataNetwork,
+    MetadataRejected,
+    MetadataTimeout,
+    SetupStorage,
+    SetupBusy,
+    PrepareServiceFailed,
     ServiceFailed,
     OfflineRecovered,
     Live,
@@ -330,6 +336,12 @@ impl FeedStartup {
             b"disabled" => Self::Disabled,
             b"unsupported" => Self::Unsupported,
             b"preferences-failed" => Self::PreferencesFailed,
+            b"metadata-network" => Self::MetadataNetwork,
+            b"metadata-rejected" => Self::MetadataRejected,
+            b"metadata-timeout" => Self::MetadataTimeout,
+            b"setup-storage" => Self::SetupStorage,
+            b"setup-busy" => Self::SetupBusy,
+            b"prepare-service-failed" => Self::PrepareServiceFailed,
             b"metadata-failed" => Self::MetadataFailed,
             b"service-failed" => Self::ServiceFailed,
             b"offline-recovered" => Self::OfflineRecovered,
@@ -364,6 +376,30 @@ impl FeedStartup {
                 "Live settings unreadable",
                 "Review the live-data choice or choose a region again.",
             ),
+            Self::MetadataNetwork => (
+                "Station services unreachable",
+                "ShakeMon will retry EarthScope and SCEDC automatically. Check your network or proxy settings.",
+            ),
+            Self::MetadataRejected => (
+                "Station responses unavailable",
+                "The station services did not provide usable instrument metadata. ShakeMon will retry automatically.",
+            ),
+            Self::MetadataTimeout => (
+                "Station request timed out",
+                "ShakeMon will retry automatically. You can also retry now in Live data.",
+            ),
+            Self::SetupStorage => (
+                "Live setup could not be saved",
+                "Check free space and write access to your ShakeMon settings folder, then retry.",
+            ),
+            Self::SetupBusy => (
+                "Live setup is in use",
+                "Another ShakeMon process owns the station setup. ShakeMon will retry automatically.",
+            ),
+            Self::PrepareServiceFailed => (
+                "Station setup could not start",
+                "Reopen ShakeMon or repair the installation, then retry Live data.",
+            ),
             Self::MetadataFailed => (
                 "Station metadata unavailable",
                 "The map is using a recording. Open Live data to retry.",
@@ -396,6 +432,12 @@ impl FeedStartup {
         matches!(
             self,
             Self::PreferencesFailed
+                | Self::MetadataNetwork
+                | Self::MetadataRejected
+                | Self::MetadataTimeout
+                | Self::SetupStorage
+                | Self::SetupBusy
+                | Self::PrepareServiceFailed
                 | Self::MetadataFailed
                 | Self::ServiceFailed
                 | Self::OfflineRecovered
@@ -485,7 +527,12 @@ impl Setup {
             .as_ref()
             .map(|path| path.with_file_name("watch-site.json"))
     }
-    /// The saved answer to "Connect to live data" (ADR-0115).
+    pub(super) fn sound_path(&self) -> Option<PathBuf> {
+        self.path
+            .as_ref()
+            .map(|path| path.with_file_name("alert-sound.json"))
+    }
+
     pub(super) fn live_data_path(&self) -> Option<PathBuf> {
         self.path
             .as_ref()

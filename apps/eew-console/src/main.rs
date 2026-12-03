@@ -5,6 +5,7 @@
 mod a11y;
 mod alert_band;
 mod alert_card;
+mod alert_sound;
 mod alerts;
 mod archive_inspector;
 mod atlas;
@@ -751,6 +752,7 @@ struct Console {
     location_retry: Option<location::Candidate>,
     location_session_only: bool,
     guide: setup_guide::Guide,
+    sound: alert_sound::Sound,
     /// "Play the recorded demo": the restart awaiting acknowledgement before play.
     demo_restart: Option<eew_protocol::OpaqueId>,
     archive_inspector: archive_inspector::Inspector,
@@ -816,6 +818,7 @@ impl Console {
             },
             array: station_array::Array::default(),
             view: requested_view.unwrap_or(home.home),
+            sound: alert_sound::Sound::load(setup.sound_path()),
             setup,
             tab: SideTab::Inspect,
             inspector_visible: false,
@@ -1786,11 +1789,13 @@ impl eframe::App for Console {
             ctx.request_repaint();
         }
 
-        if self.view != View::Watch {
+        if !matches!(self.view, View::Map | View::Watch) {
             self.command_strip(ctx, replay_clock_stale);
-            if self.backend.mode != Some(eew_protocol::BackendMode::LiveShadow) {
-                self.transport(ctx, replay_clock_stale);
-            }
+        }
+        if self.view != View::Watch
+            && self.backend.mode != Some(eew_protocol::BackendMode::LiveShadow)
+        {
+            self.transport(ctx, replay_clock_stale);
         }
         if matches!(self.view, View::Map | View::Stations) {
             self.side_column(ctx);
@@ -1804,6 +1809,8 @@ impl eframe::App for Console {
         if self.view == View::Watch {
             self.watch_card(ctx, display_now);
         }
+        self.map_program_menu(ctx, display_now);
+        self.update_alert_sound(ctx, display_now);
         self.system_window(ctx);
         if self.view == View::Events && !self.capture_omits_private_sites() {
             self.archive_inspector.window(ctx);

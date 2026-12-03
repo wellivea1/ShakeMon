@@ -4,6 +4,7 @@
 #include <sddl.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -382,7 +383,12 @@ std::string_view offline_status(DWORD code) {
     case 11: return "disabled";
     case 12: return "unsupported";
     case 13: return "preferences-failed";
-    default: return "metadata-failed";
+    case 14: return "metadata-failed";
+    case 15: return "metadata-network";
+    case 16: return "metadata-rejected";
+    case 17: return "setup-storage";
+    case 18: return "setup-busy";
+    default: return "prepare-service-failed";
     }
 }
 
@@ -438,10 +444,17 @@ int own(Signals& signals, const Payload& payload) {
     Child preparing;
     ULONGLONG prepare_deadline{};
     ULONGLONG live_deadline{};
+    ULONGLONG retry_at{};
+    DWORD retry_delay = 15'000;
+    const auto schedule_retry = [&] {
+        retry_at = GetTickCount64() + retry_delay;
+        retry_delay = (std::min)(retry_delay * 2, 300'000UL);
+    };
     bool live = false;
     bool restarted_offline = false;
     auto observed = preferences(files);
     const auto begin_preparation = [&] {
+        retry_at = 0;
         if (files.status.empty()) return;
         if (!files.publish("checking")) return;
         try {
@@ -449,7 +462,7 @@ int own(Signals& signals, const Payload& payload) {
                               {L"--prepare-installed-live", files.folder}, CREATE_NO_WINDOW);
             prepare_deadline = GetTickCount64() + prepare_ms;
         } catch (const std::wstring&) {
-            files.publish("metadata-failed");
+            files.publish("prepare-service-failed");
         }
     };
     const auto restore_offline = [&](std::string_view reason) {
@@ -495,6 +508,7 @@ int own(Signals& signals, const Payload& payload) {
         const auto current = preferences(files);
         if (current != observed) {
             observed = current;
+            retry_delay = 15'000;
             if (preparing.process) {
                 terminate_child(preparing);
                 preparing.process.reset();
@@ -506,6 +520,8 @@ int own(Signals& signals, const Payload& payload) {
                 live_deadline = 0;
                 restore_offline("checking");
             }
+            begin_preparation();
+        } else if (retry_at != 0 && GetTickCount64() >= retry_at && !preparing.process && !live) {
             begin_preparation();
         }
         if (preparing.process) {
@@ -526,11 +542,13 @@ int own(Signals& signals, const Payload& payload) {
                     }
                 } else {
                     files.publish(offline_status(code));
+                    if (code == 15 || code == 16 || code == 18) schedule_retry();
                 }
             } else if (waited == WAIT_FAILED || GetTickCount64() >= prepare_deadline) {
                 terminate_child(preparing);
                 preparing.process.reset();
-                files.publish("metadata-failed");
+                files.publish("metadata-timeout");
+                schedule_retry();
             }
         }
         if (live_deadline != 0) {

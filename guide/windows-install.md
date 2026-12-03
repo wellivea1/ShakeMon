@@ -28,7 +28,8 @@ Java or separate ShakeMon checkout. The package also opens offline.
    region**. In **Live data**, leave **Connect to live data** enabled. The map
    opens while ShakeMon checks station metadata and connects to EarthScope.
    **Setup and status → Seismic data** shows each step. Preparing station
-   responses can take a minute or more. ShakeMon connects automatically and
+   responses can take a minute or more. If EarthScope metadata is unavailable,
+   ShakeMon requests the same instrument responses from SCEDC. ShakeMon connects automatically and
    shows how many configured stations have current verified receipts.
    Turn that checkbox off to stop live acquisition and return to the recording.
    **Metropolitan France** has a bundled offline recording.
@@ -41,13 +42,16 @@ Java or separate ShakeMon checkout. The package also opens offline.
    stations are reporting. **Alerts** shows whether ShakeMon is monitoring
    your location, waiting for usable shaking data, or unable to alert.
    **No shaking alert** appears on the map while monitoring is ready and
-   there is no active alert. Use **Retry live data** after a preparation or
-   startup failure. The location, starting layout and live data choice survive
+   there is no active alert. A connection failure shows its stage and retries
+   automatically. **Retry live data** starts another attempt immediately. The location, starting layout and live data choice survive
    relaunch.
 
 ShakeMon shows experimental, uncalibrated alerts in its window. Use official
-earthquake alerts as your primary source. Sound, system notifications, public
-distribution and automated protective action are disabled.
+earthquake alerts as your primary source. Move the pointer to the top center
+of the map or press **F10**. Open **Tools → Alert display and sound** to choose
+and test an optional local sound. It plays once per new active decision for
+your location while the window is running. The map preview is silent.
+System notifications, public distribution and automated protective action are disabled.
 
 ## Restart, repair and removal
 

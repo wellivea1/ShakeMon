@@ -171,3 +171,7 @@ Source bounds and reproduction instructions: assets/map-context/operator/README.
 
 ShakeMon brand and control artwork is vector-authored. The outlined wordmark
 uses the bundled Inter font under apps/eew-console/assets/fonts/Inter-OFL.txt.
+
+The optional Chime and Two-note sounds adapt Kenney’s Interface Sounds and
+Digital Audio under CC0 1.0. Source files and edits are in
+assets/alert-sounds/README.md. https://creativecommons.org/publicdomain/zero/1.0/

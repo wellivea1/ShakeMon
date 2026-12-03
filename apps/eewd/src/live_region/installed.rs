@@ -6,10 +6,10 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::{Prepared, SOUTHERN_CALIFORNIA, prepare_for_rolling, sha256};
+use super::{Prepared, SOUTHERN_CALIFORNIA, sha256, station_sources};
 
 const METADATA_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_PREFERENCE_BYTES: u64 = 8192;
@@ -32,7 +32,10 @@ pub enum SetupOutcome {
     Disabled = 11,
     Unsupported = 12,
     Unreadable = 13,
-    PreparationFailed = 14,
+    MetadataUnreachable = 15,
+    MetadataRejected = 16,
+    LocalFailure = 17,
+    Busy = 18,
 }
 
 impl From<SetupOutcome> for ExitCode {
@@ -90,6 +93,10 @@ fn live_root(settings: &Path) -> PathBuf {
     settings.join("live").join(SOUTHERN_CALIFORNIA.id)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("another ShakeMon process owns the installed live setup")]
+struct Busy;
+
 fn lock(root: &Path) -> Result<File> {
     fs::create_dir_all(root)?;
     let file = OpenOptions::new()
@@ -98,8 +105,11 @@ fn lock(root: &Path) -> Result<File> {
         .create(true)
         .truncate(false)
         .open(root.join("installed-owner.lock"))?;
-    file.try_lock()
-        .context("another ShakeMon process owns the installed live setup")?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Err(Busy.into()),
+        Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
     Ok(file)
 }
 
@@ -152,12 +162,17 @@ fn prepare_cache(root: &Path, now_unix_nanos: i64) -> Result<()> {
         descriptor,
         rolling,
         ..
-    } = prepare_for_rolling(
+    } = station_sources::prepare(
         &SOUTHERN_CALIFORNIA,
         &destination,
         &root.join("rolling"),
         now_unix_nanos,
-    )?;
+    )
+    .inspect_err(|_| {
+        // A network outage can last days. Reclaim an empty failed generation
+        // while retaining any materialized artifacts after a local write fault.
+        let _empty_generation = fs::remove_dir(&destination);
+    })?;
     let cache = Cache {
         schema_version: 1,
         generation: now_unix_nanos,
@@ -186,7 +201,15 @@ pub fn prepare_installed(settings: &Path) -> SetupOutcome {
         Ok(()) => SetupOutcome::Ready,
         Err(error) => {
             tracing::warn!(%error, "station metadata preparation is unavailable");
-            SetupOutcome::PreparationFailed
+            if error.is::<station_sources::Rejected>() {
+                SetupOutcome::MetadataRejected
+            } else if error.is::<station_sources::Unreachable>() {
+                SetupOutcome::MetadataUnreachable
+            } else if error.is::<Busy>() {
+                SetupOutcome::Busy
+            } else {
+                SetupOutcome::LocalFailure
+            }
         }
     }
 }

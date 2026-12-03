@@ -42,6 +42,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod map_menu;
+
 const ARCHIVE_PATH_BYTE_LIMIT: usize = 4_096;
 /// Where this pass drew the alert band's bottom edge, for the setup panel.
 const BAND_BOTTOM: &str = "watch alert band bottom";
@@ -74,6 +76,7 @@ fn journal_status(projected: &Projected) -> Option<&'static str> {
 
 #[derive(Default)]
 pub(super) struct Workspace {
+    map_menu: map_menu::Reveal,
     pub details: bool,
     pub watch_stations: bool,
     pub private_sites: bool,
@@ -1210,6 +1213,57 @@ impl Console {
             self.live_waveform = Default::default();
         }
     }
+    fn program_tools(&mut self, ui: &mut Ui) -> egui::Response {
+        let mut open_regions = false;
+        let tools = ui.menu_button("Tools", |ui| {
+            ui.menu_button("Map sources", crate::atlas::credits);
+            if ui.button("Setup and status…").clicked() {
+                self.guide.open_status();
+                ui.close();
+            }
+            if self.regions.available() && ui.button("Change region…").clicked() {
+                open_regions = true;
+                ui.close();
+            }
+            if !self.capture_omits_private_sites() && ui.button("Review alert setup…").clicked() {
+                self.setup.open_personal_review();
+                ui.close();
+            }
+            if ui.button("Alert display and sound…").clicked() {
+                self.guide.open_alerts();
+                ui.close();
+            }
+            if ui.button("Startup layout…").clicked() {
+                self.setup.open();
+                ui.close();
+            }
+            if ui.button("Connection and alerts").clicked() {
+                self.system_visible = true;
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    self.backend.can_open_replay()
+                        && !self.requests.opening_session()
+                        && !self.requests.withholding_region_watch(),
+                    egui::Button::new("Open recording…"),
+                )
+                .clicked()
+            {
+                self.operator.open_recording = true;
+                ui.close();
+            }
+            if ui.button(crate::glyphs::KEYS).clicked() {
+                self.shortcuts_visible = true;
+                ui.close();
+            }
+            ui.checkbox(&mut self.operator.dark, "Night palette");
+        });
+        if open_regions {
+            self.regions.open(&self.backend, Some(&tools.response));
+        }
+        tools.response
+    }
     pub(super) fn command_strip(&mut self, ctx: &egui::Context, stale: bool) {
         egui::TopBottomPanel::top("workspace commands")
             .exact_height(36.)
@@ -1238,52 +1292,7 @@ impl Console {
                         self.inspector_visible = !self.inspector_visible;
                     }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        let mut open_regions = false;
-                        let tools = ui.menu_button("Tools", |ui| {
-                            ui.menu_button("Map sources", crate::atlas::credits);
-                            if ui.button("Setup and status…").clicked() {
-                                self.guide.open_status();
-                                ui.close();
-                            }
-                            if self.regions.available() && ui.button("Change region…").clicked() {
-                                open_regions = true;
-                                ui.close();
-                            }
-                            if !self.capture_omits_private_sites()
-                                && ui.button("Review alert setup…").clicked()
-                            {
-                                self.setup.open_personal_review();
-                                ui.close();
-                            }
-                            if ui.button("Startup layout…").clicked() {
-                                self.setup.open();
-                                ui.close();
-                            }
-                            if ui.button("Connection and alerts").clicked() {
-                                self.system_visible = true;
-                                ui.close();
-                            }
-                            if ui
-                                .add_enabled(
-                                    self.backend.can_open_replay()
-                                        && !self.requests.opening_session()
-                                        && !self.requests.withholding_region_watch(),
-                                    egui::Button::new("Open recording…"),
-                                )
-                                .clicked()
-                            {
-                                self.operator.open_recording = true;
-                                ui.close();
-                            }
-                            if ui.button(crate::glyphs::KEYS).clicked() {
-                                self.shortcuts_visible = true;
-                                ui.close();
-                            }
-                            ui.checkbox(&mut self.operator.dark, "Night palette");
-                        });
-                        if open_regions {
-                            self.regions.open(&self.backend, Some(&tools.response));
-                        }
+                        self.program_tools(ui);
                         let mut text = self.watch_source();
                         if stale || !self.backend.connection.is_current() {
                             text.push_str(" · ");
@@ -1477,6 +1486,39 @@ impl Console {
         }
         summary
     }
+    pub(super) fn update_alert_sound(&mut self, ctx: &egui::Context, now: Instant) {
+        let decision = if self.sound.cue == crate::alert_sound::Cue::Off {
+            None
+        } else {
+            self.live_sound_decision(ctx, now, crate::client::now_timestamp().ok())
+        };
+        self.sound.observe(decision, ctx);
+    }
+
+    fn live_sound_decision(
+        &mut self,
+        ctx: &egui::Context,
+        now: Instant,
+        wall: Option<ProtocolTimestamp>,
+    ) -> Option<(eew_core::LifecycleDecisionId, Instant)> {
+        if self.backend.mode != Some(BackendMode::LiveShadow) {
+            return None;
+        }
+        let alert = self.alert_state(ctx, now, wall);
+        if !alert.is_active_site_alert() {
+            return None;
+        }
+        let CurrentSiteDecisionStatus::Active { record, .. } =
+            &self.projected.current_site_decision()?.status
+        else {
+            return None;
+        };
+        Some((
+            record.identity.decision_id,
+            now.checked_add(alert.repaint_after?)?,
+        ))
+    }
+
     fn watch_source(&self) -> String {
         if !self.backend.connection.is_current() {
             return if self.setup.feed_startup().is_preparing()
@@ -1653,6 +1695,8 @@ impl Console {
             alert_detail: alert.detail,
             feed_activity,
             on_top: false,
+            cue: self.sound.cue,
+            sound_problem: self.sound.problem(),
             feed: self
                 .regions
                 .chosen_id(&self.backend)
@@ -1712,6 +1756,8 @@ impl Console {
                 self.view = View::Watch;
                 self.operator.monitor_test = true;
             }
+            Action::SetSound(cue) => self.sound.select(cue),
+            Action::TestSound => self.sound.preview(ctx),
             Action::KeepOnTop(on) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if on {
                     egui::WindowLevel::AlwaysOnTop
@@ -2217,16 +2263,8 @@ impl Console {
         }
         ui.strong("Watch map");
         egui::CollapsingHeader::new("Map sources").show(ui, crate::atlas::credits);
-        ui.checkbox(&mut self.operator.watch_stations, "Stations and traces");
-        ui.checkbox(
-            &mut self.operator.watch_science,
-            "Published event and shaking layers",
-        );
+        self.watch_layers(ui);
         ui.checkbox(&mut self.operator.dark, "Night palette");
-        if self.operator.watch_science && self.has_scalar_data() {
-            self.choose_measure(ui);
-            self.field_key(ui);
-        }
         if ui
             .add_enabled(
                 self.backend.can_open_replay() && !self.requests.opening_session(),
@@ -2240,6 +2278,18 @@ impl Console {
         if ui.button("Connection and alerts").clicked() {
             self.system_visible = true;
             self.operator.details = false;
+        }
+    }
+
+    fn watch_layers(&mut self, ui: &mut Ui) {
+        ui.checkbox(&mut self.operator.watch_stations, "Stations and traces");
+        ui.checkbox(
+            &mut self.operator.watch_science,
+            "Published event and shaking layers",
+        );
+        if self.operator.watch_science && self.has_scalar_data() {
+            self.choose_measure(ui);
+            self.field_key(ui);
         }
     }
 
@@ -3334,6 +3384,98 @@ mod tests {
     }
 
     #[test]
+    fn map_program_menu_reveals_at_the_top_center_and_reaches_the_full_tools_menu()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let (ctx, mut console, start, _) = watch_card_fixture(
+            root.path(),
+            BackendView::default(),
+            None,
+            Duration::ZERO,
+            false,
+        );
+        console.setup.close();
+        console.guide.close();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800., 560.));
+        for view in [View::Watch, View::Map] {
+            console.view = view;
+            let mut time = if view == View::Watch { 0_u32 } else { 100_u32 };
+            let mut draw = |console: &mut Console, events: Vec<egui::Event>| {
+                time += 1;
+                let elapsed = Duration::from_millis(u64::from(time) * 25);
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(elapsed.as_secs_f64()),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        console.map_program_menu(ctx, start + elapsed);
+                    },
+                )
+            };
+            let _frame = draw(&mut console, vec![egui::Event::PointerMoved(pos2(10., 4.))]);
+            let _frame = draw(
+                &mut console,
+                vec![egui::Event::PointerMoved(pos2(400., 4.))],
+            );
+            let mut frames = Vec::new();
+            for _ in 0..10 {
+                frames.push(draw(&mut console, Vec::new()));
+            }
+            let bar = console
+                .operator
+                .map_menu
+                .bar
+                .ok_or("missing top-center menu")?;
+            assert!(
+                (bar.center().x - screen.center().x).abs() <= 2.
+                    && bar.top() < 10.
+                    && bar.width() < 320.
+                    && bar.height() < 46.,
+                "{bar:?}"
+            );
+            let button = frames
+                .into_iter()
+                .filter_map(|frame| frame.platform_output.accesskit_update)
+                .flat_map(|tree| tree.nodes)
+                .find(|(_, node)| node.label() == Some("Tools"))
+                .map(|(id, _)| id)
+                .ok_or("Tools accessibility button")?;
+            let event = egui::Event::AccessKitActionRequest(accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target: button,
+                data: None,
+            });
+            let mut result = vec![draw(&mut console, vec![event])];
+            result.push(draw(&mut console, vec![]));
+            let labels: Vec<_> = result
+                .into_iter()
+                .filter_map(|frame| frame.platform_output.accesskit_update)
+                .flat_map(|tree| tree.nodes)
+                .filter_map(|(_, node)| node.label().map(str::to_owned))
+                .collect();
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label == "Alert display and sound…"),
+                "{labels:?}"
+            );
+            egui::Popup::close_all(&ctx);
+            let _frame = draw(
+                &mut console,
+                vec![egui::Event::PointerMoved(pos2(15., 400.))],
+            );
+            for _ in 0..21 {
+                let _frame = draw(&mut console, vec![]);
+            }
+            assert!(console.operator.map_menu.bar.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn pinned_raw_map_popup_opens_only_exact_archive_motion()
     -> Result<(), Box<dyn std::error::Error>> {
         const ACTION: &str = "Inspect original motion";
@@ -4027,6 +4169,66 @@ mod tests {
             .preserve(next_cut, Some(wall), Some(time(30, wall)))
             .ok_or("a genuinely new cut")?;
         assert!(next.utc_nanos < expiry);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires retained current and terminal local site decisions"]
+    fn sound_follows_the_same_selected_site_and_original_lease_in_every_workspace()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let fixture = std::path::PathBuf::from(std::env::var("EEW_WATCH_LIVE_SITE_INPUT")?);
+        let live = retained_live_site_cut(&fixture.join("monitor-issue.json"))?;
+        let projected = Projected::from_envelopes(&live.products);
+        let issue = projected.current_site_decision().ok_or("admitted issue")?;
+        let CurrentSiteDecisionStatus::Active { record, .. } = &issue.status else {
+            return Err("active issue required".into());
+        };
+        let (ctx, mut console, now, wall) = watch_card_fixture(
+            root.path(),
+            live.clone(),
+            Some(&issue.site_id),
+            Duration::ZERO,
+            false,
+        );
+        for view in View::all() {
+            console.view = view;
+            assert_eq!(
+                console.live_sound_decision(&ctx, now, wall).map(|v| v.0),
+                Some(record.identity.decision_id)
+            );
+        }
+        assert!(
+            console
+                .live_sound_decision(&ctx, now + Duration::from_secs(20), wall)
+                .is_none()
+        );
+        for mode in [BackendMode::ArchiveReplay, BackendMode::OfflineDemo] {
+            let (ctx, mut console, now, wall) = watch_card_fixture(
+                root.path(),
+                BackendView {
+                    mode: Some(mode),
+                    ..live.clone()
+                },
+                Some(&issue.site_id),
+                Duration::ZERO,
+                false,
+            );
+            console.operator.monitor_test = true;
+            assert!(console.live_sound_decision(&ctx, now, wall).is_none());
+        }
+        let disconnected = BackendView {
+            connection: Connection::CatchingUp,
+            ..live
+        };
+        let (ctx, mut console, now, wall) = watch_card_fixture(
+            root.path(),
+            disconnected,
+            Some(&issue.site_id),
+            Duration::ZERO,
+            false,
+        );
+        assert!(console.live_sound_decision(&ctx, now, wall).is_none());
         Ok(())
     }
 

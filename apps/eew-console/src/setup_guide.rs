@@ -11,7 +11,7 @@ use eframe::egui::{
     self, Align, Color32, Layout, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2,
 };
 
-use crate::{brand, setup::FeedStartup, station_monitor::FeedActivity, theme};
+use crate::{alert_sound::Cue, brand, setup::FeedStartup, station_monitor::FeedActivity, theme};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Step {
@@ -83,6 +83,8 @@ pub(crate) struct Inputs {
     pub(crate) feed_activity: FeedActivity,
     /// The window is kept above others; the guide holds this setting.
     pub(crate) on_top: bool,
+    pub(crate) cue: Cue,
+    pub(crate) sound_problem: Option<&'static str>,
     /// A recorded replay is open and can be restarted from its beginning.
     pub(crate) demo_available: bool,
     /// The chosen region's public live feed.
@@ -385,6 +387,8 @@ pub(crate) enum Action {
     SetLocation,
     PreviewAlert,
     KeepOnTop(bool),
+    SetSound(Cue),
+    TestSound,
     Finish,
     DefaultView,
     DeveloperReview,
@@ -461,6 +465,11 @@ impl Guide {
         self.step = Some(Step::Status);
     }
 
+    pub(crate) fn open_alerts(&mut self) {
+        self.open_status();
+        self.step = Some(Step::Alerts);
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         self.open
     }
@@ -487,7 +496,7 @@ impl Guide {
             return None;
         }
         let step = self.step.unwrap_or(Step::Status);
-        let wizard = self.wizard || step != Step::Status;
+        let wizard = self.wizard;
         let width = (bounds.width() - 26.).max(130.);
         let inputs = Inputs {
             on_top: self.keep_on_top,
@@ -514,6 +523,8 @@ impl Guide {
                             brand::paint(ui.painter(), mark, theme::paint(neutral::ACCENT));
                             let title = if wizard {
                                 "Monitoring setup"
+                            } else if step == Step::Alerts {
+                                "Alert display"
                             } else {
                                 "ShakeMon status"
                             };
@@ -546,7 +557,9 @@ impl Guide {
                                     }
                                 }
                                 Step::Location => location(ui, &inputs, &mut action),
-                                Step::Alerts => alerts(ui, &mut self.keep_on_top, &mut action),
+                                Step::Alerts => {
+                                    alerts(ui, &inputs, &mut self.keep_on_top, &mut action)
+                                }
                                 Step::Status => {
                                     if status_page(ui, &current, &mut action) {
                                         self.wizard = true;
@@ -579,17 +592,20 @@ impl Guide {
                                 move_to = Some(previous);
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let label = match step.next() {
+                                let next = wizard.then(|| step.next()).flatten();
+                                let label = match next {
                                     Some(_) => "Next",
                                     None if self.first_run => "Finish",
                                     None => "Done",
                                 };
                                 if theme::primary_button(ui, label).clicked() {
-                                    if let Some(next) = step.next() {
+                                    if let Some(next) = next {
                                         self.read_notice = true;
                                         move_to = Some(next);
                                     } else {
-                                        action = Some(Action::Finish);
+                                        if wizard || step == Step::Status {
+                                            action = Some(Action::Finish);
+                                        }
                                         self.open = false;
                                         self.first_run = false;
                                         self.wizard = false;
@@ -667,7 +683,7 @@ fn notice(ui: &mut Ui, inputs: &Inputs) {
     );
     muted(
         ui,
-        "ShakeMon shows alerts in this window, without sound or system notifications.",
+        "Alerts appear in this window. You can choose a sound in Alert display.",
     );
 }
 
@@ -719,6 +735,13 @@ fn live(ui: &mut Ui, inputs: &Inputs, wanted: &mut bool, action: &mut Option<Act
     muted(ui, feed.protocol);
     ui.horizontal_wrapped(|ui| {
         link(ui, "Station metadata", feed.metadata);
+        if feed.region_id == "southern-california" {
+            link(
+                ui,
+                "SCEDC metadata",
+                "https://service.scedc.caltech.edu/fdsnws/station/1/",
+            );
+        }
         link(ui, feed.terms.0, feed.terms.1);
         if let Some((credit, licence)) = feed.credit {
             link(ui, credit, licence);
@@ -780,8 +803,9 @@ fn location(ui: &mut Ui, inputs: &Inputs, action: &mut Option<Action>) {
     );
 }
 
-fn alerts(ui: &mut Ui, keep_on_top: &mut bool, action: &mut Option<Action>) {
-    ui.label("The preview shows how an alert will look across the top of the map.");
+fn alerts(ui: &mut Ui, inputs: &Inputs, keep_on_top: &mut bool, action: &mut Option<Action>) {
+    ui.strong("Window alert");
+    ui.label("Active shaking at your saved location appears across the top of the map.");
     if ui.button("Preview alert").clicked() {
         *action = Some(Action::PreviewAlert);
     }
@@ -792,10 +816,29 @@ fn alerts(ui: &mut Ui, keep_on_top: &mut bool, action: &mut Option<Action>) {
     {
         *action = Some(Action::KeepOnTop(*keep_on_top));
     }
+    theme::rule(ui);
+    ui.strong("Alert sound");
+    let mut choice = inputs.cue;
+    ui.horizontal_wrapped(|ui| {
+        for cue in [Cue::Off, Cue::Chime, Cue::TwoNote] {
+            if ui.radio_value(&mut choice, cue, cue.label()).changed() {
+                *action = Some(Action::SetSound(cue));
+            }
+        }
+        if ui
+            .add_enabled(choice != Cue::Off, egui::Button::new("Test sound"))
+            .clicked()
+        {
+            *action = Some(Action::TestSound);
+        }
+    });
     muted(
         ui,
-        "Alerts appear here without sound or system notifications.",
+        "Plays once for a new live alert while ShakeMon is open.",
     );
+    if let Some(problem) = inputs.sound_problem {
+        ui.label(problem);
+    }
 }
 
 /// A circle carrying a tick, an exclamation mark or a dash; an optional item
@@ -931,7 +974,7 @@ fn status_row(ui: &mut Ui, row: &Row, live: bool, action: &mut Option<Action>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AlertReadiness, FeedActivity, Guide, Inputs, Overall, State, Step, status};
+    use super::{AlertReadiness, Cue, FeedActivity, Guide, Inputs, Overall, State, Step, status};
     use eew_protocol::BackendMode;
     use std::time::Duration;
 
@@ -961,6 +1004,8 @@ mod tests {
                 FeedActivity::default()
             },
             on_top: false,
+            cue: Cue::Off,
+            sound_problem: None,
             demo_available: true,
             feed: crate::feeds::for_region("southern-california"),
             live_wanted: true,

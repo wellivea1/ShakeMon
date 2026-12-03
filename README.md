@@ -47,6 +47,8 @@ In the Windows tester, open **Monitoring setup**, choose **Southern California**
 
 Open **Your location** and search for a place, pick a point on the map, or enter coordinates. Select **Save location** to store it privately on this computer. [Set your location](guide/console.md#set-your-location)
 
+Move the pointer to the top center of either map, or press **F10**, to open the program menu. **Workspaces** opens the station and network views. Under **Tools → Alert display and sound**, choose **Chime** or **Two-note** and select **Test sound** to hear it. New installations start with sound off.
+
 ### Preview a sample alert
 
 In **Map + alert**, open **Details → Preview an alert**. Select **End test** to close the sample.
@@ -86,7 +88,7 @@ Choose what opens first. From **Map + alert**, use **Details → Workspaces and 
 
 ## Trust and project status
 
-ShakeMon has received live Southern California station data. Controlled and retained sessions exercise in-app alert updates and expiry. Alert accuracy, warning lead time, and long-term service availability are still being evaluated. Desktop notifications, sound, public delivery, and automated protective action are disabled. [GlobalQuake workflow comparison and remaining work](guide/operator-parity.md)
+ShakeMon has received live Southern California station data. Controlled and retained sessions exercise in-app alert updates and expiry. Alert accuracy, warning lead time, and long-term service availability are still being evaluated. Optional sound accompanies a current in-window alert at the saved location. Desktop notifications, public delivery, and automated protective action are disabled. [GlobalQuake workflow comparison and remaining work](guide/operator-parity.md)
 
 ShakeMon distinguishes station readings, shaking measured nearby, and estimates based on an earthquake source. When the data cannot support an estimate for an area, the map leaves it blank. [Reading the data](guide/reading-the-data.md) · [Historical replay](guide/historical-replay.md)
 
