@@ -1314,6 +1314,31 @@ fail to start or attach leaves the finished run's last state in place and is
 logged. `--regional-station-view` cannot be combined with rolling. Starting a
 rolling session from the installed launcher is a later ADR-0115 step.
 
+### Default live region setup
+
+`eewd --prepare-live-region southern-california --live-root DIR` writes the
+default live setup for a region (ADR-0115). It sends one bounded HTTPS request
+to EarthScope's FDSN station service for the 45 CI stations that streamed in
+real time inside the region on 2026-12-01 (HN channels, blank location,
+response level). It admits the document with the EarthScope StationXML profile
+and keeps only stations with all three HN components; the first run kept 44
+and left out PASC. Under `DIR/base` it writes the pinned `stations.xml`, one
+profile per station (SeedLink 4 over TLS to `rtserve.earthscope.org:18500`,
+5-minute runs, three reconnect attempts, the development caps), a 25 × 31 cell
+shaking grid at 0.2° and an experimental PGA site policy (issue 0.39 m/s²,
+retain 0.30 m/s², 10 s lease, unselected), and `regional.json`. `DIR/rolling.json`
+keeps 12 runs and follows the saved site. Start the daemon with `--serve
+--development-regional DIR/base/regional.json --regional-rolling DIR/rolling.json
+--regional-station-monitor --regional-working-state --regional-station-motion
+--regional-journal-segment-bytes 8388608 --site-registry SITES`.
+
+This setup cannot yet run continuously. A live check on 2026-12-03 ingested
+all 44 stations and served the console, but the station journal grew about
+3 MB/s and reached its capacity in 22 s, which stops the run and the rolling
+supervisor. Gzip segments raise the bound to 256 MiB of decoded events per
+run; the rotating compact journal needs a checkpoint that serving refuses.
+The launcher does not start this setup yet.
+
 ### Following the saved site
 
 With `"follow_saved_site": true` in the rolling configuration and a serving

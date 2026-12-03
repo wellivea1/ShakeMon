@@ -9444,6 +9444,141 @@ async fn rolling_successors_pin_each_finished_run_and_keep_a_bounded_ring()
     Ok(())
 }
 
+/// The default live setup (ADR-0115) is accepted end to end: `write` turns
+/// admitted StationXML into profiles, a descriptor with grid and policy, and a
+/// rolling configuration that a serving daemon runs with the saved site.
+#[tokio::test]
+async fn the_default_live_setup_runs_in_a_served_rolling_daemon() -> Result<(), Box<dyn Error>> {
+    struct Daemon(std::process::Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _killed = self.0.kill();
+            let _waited = self.0.wait();
+        }
+    }
+    let root = TempDir::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let region = eewd::live_region::Region {
+        id: "authored-live",
+        network: "XF",
+        stations: &["REG01", "REG02", "MISSING"],
+        extent: [-118.1, 33.95, -117.9, 34.1],
+        location: "00",
+        channels: "HH",
+        seedlink_host: "127.0.0.1",
+        seedlink_port: port,
+        security: "plaintext",
+        metadata_host: "metadata.invalid",
+        admission: eew_ingest::StationXmlAdmissionProfile::LegacyV2,
+        source_terms_id: "example-only-not-provider-permission",
+        rights_reference: "authored test metadata; no external retrieval",
+    };
+    let xml = metadata("2000", "Authored live region");
+    let live = root.path().join("live");
+    let prepared = eewd::live_region::write(
+        &region,
+        &live,
+        xml.as_bytes(),
+        1_800_000_000_000_000_000,
+        "authored-live-session",
+        "https://metadata.invalid/authored.xml",
+    )?;
+    // A station without all three components is left out, not refused.
+    assert_eq!(prepared.stations, ["REG01", "REG02"]);
+    assert_eq!(prepared.skipped, ["MISSING"]);
+    let descriptor: Value = serde_json::from_slice(&fs::read(&prepared.descriptor)?)?;
+    assert_eq!(descriptor["verified_station_diagnostics"], false);
+    assert_eq!(descriptor["verified_journal_encoding"], "gzip");
+    assert_eq!(
+        descriptor["verified_station_assembly"]["triplets"][0][2],
+        "FDSN:XF_REG01_00_H_H_Z"
+    );
+    let profile = fs::read_to_string(
+        descriptor["connections"][0]["profiles"][0]["path"]
+            .as_str()
+            .ok_or("profile path")?,
+    )?;
+    assert!(profile.contains(r#"selectors = ["00_HHE.D", "00_HHN.D", "00_HHZ.D"]"#));
+    let mut rolling: Value = serde_json::from_slice(&fs::read(&prepared.rolling)?)?;
+    assert_eq!(rolling["follow_saved_site"], true);
+    rolling["maximum_runs"] = json!(1);
+    fs::write(&prepared.rolling, serde_json::to_vec(&rolling)?)?;
+
+    let time = "2017-01-01T00:00:00Z";
+    let registry = root.path().join("sites.json");
+    fs::write(
+        &registry,
+        serde_json::to_vec(
+            &json!({"schema_version": eew_backend::site::SITE_REGISTRY_SCHEMA,
+            "next_site_number": 2, "sites": [{
+                "schema_version": eew_protocol::MONITORED_SITE_STATE_SCHEMA,
+                "site_id": "site.local.00000000000000000001", "revision": 1,
+                "label": "Saved test place", "latitude_degrees": 34.0, "longitude_degrees": -118.0,
+                "horizontal_uncertainty_metres": 0.0, "location_source": "manual",
+                "acquired_utc": time, "persistence": "local_file",
+                "privacy": "private_local_exact", "active": true, "created_utc": time,
+                "updated_utc": time}]}),
+        )?,
+    )?;
+    #[cfg(windows)]
+    let endpoint = format!(r"\\.\pipe\eewd-live-default-{}", std::process::id());
+    #[cfg(not(windows))]
+    let endpoint = root
+        .path()
+        .join("ipc")
+        .join("l.sock")
+        .to_string_lossy()
+        .into_owned();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        negotiate(&mut stream).await?;
+        let mut buffer = [0_u8; 256];
+        while stream.read(&mut buffer).await? > 0 {}
+        Ok::<_, PeerError>(())
+    });
+    let daemon = Daemon(
+        std::process::Command::new(env!("CARGO_BIN_EXE_eewd"))
+            .arg("--serve")
+            .arg("--development-regional")
+            .arg(&prepared.descriptor)
+            .arg("--regional-rolling")
+            .arg(&prepared.rolling)
+            .args([
+                "--regional-station-monitor",
+                "--regional-working-state",
+                "--regional-station-motion",
+                "--regional-journal-segment-bytes",
+                &eewd::live_region::JOURNAL_SEGMENT_BYTES.to_string(),
+            ])
+            .args(["--endpoint", &endpoint])
+            .arg("--site-registry")
+            .arg(&registry)
+            .stdout(fs::File::create(root.path().join("daemon.log"))?)
+            .stderr(fs::File::create(root.path().join("daemon.err"))?)
+            .spawn()?,
+    );
+    let connected = station_view::connect_local_monitor(&endpoint).await;
+    let (_stream, initial, _) = connected.map_err(|error| {
+        let log = fs::read_to_string(root.path().join("daemon.err")).unwrap_or_default();
+        let ledger = fs::read_to_string(live.join("rolling").join("rolling-ledger.jsonl"))
+            .unwrap_or_default();
+        format!("{error}; daemon stderr: {log}; ledger: {ledger}")
+    })?;
+    assert!(
+        initial
+            .capabilities
+            .product_schema_versions
+            .iter()
+            .any(|schema| schema == eew_backend::site::policy::current::SCHEMA)
+    );
+    let ledger = fs::read_to_string(live.join("rolling").join("rolling-ledger.jsonl"))?;
+    assert!(ledger.contains(r#""site":"saved""#), "{ledger}");
+    drop(daemon);
+    peer.abort();
+    Ok(())
+}
+
 /// ADR-0117 end to end: a serving, rolling daemon pins the registry's saved
 /// site into its run's site policy, and the run admits that policy, so the
 /// console is offered the site-decision view.

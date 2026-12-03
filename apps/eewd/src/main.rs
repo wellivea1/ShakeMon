@@ -58,6 +58,16 @@ struct Cli {
     #[arg(long, requires = "inspect_regional_event_archive")]
     regional_event_archive_ordinal: Option<u64>,
 
+    /// Write a region's default live setup (ADR-0115): fetch and pin its station
+    /// metadata once, then write profiles, descriptor and rolling configuration
+    /// under --live-root. One bounded HTTPS request; no waveform contact.
+    #[arg(long, value_name = "REGION", requires = "live_root", conflicts_with_all = ["serve", "dry_run", "development_regional"])]
+    prepare_live_region: Option<String>,
+
+    /// The folder that holds a region's default live setup.
+    #[arg(long, value_name = "DIR", requires = "prepare_live_region")]
+    live_root: Option<PathBuf>,
+
     /// Process existing verified regional SeedLink captures without provider contact.
     /// Processing clocks/order are authored; this is not continuous or latency evidence.
     #[arg(long, requires = "recorded_regional_output", conflicts_with_all = ["serve", "dry_run", "development_capture", "development_station_processing", "development_regional"])]
@@ -319,6 +329,22 @@ async fn run(cli: Cli) -> Result<()> {
         cli.config_signature.is_none() || !cli.serve || cli.development_live_shadow,
         "--config-signature requires an application TOML consumer; ordinary --serve uses its own defaults"
     );
+    if let (Some(region), Some(root)) = (&cli.prepare_live_region, &cli.live_root) {
+        let region = eewd::live_region::region(region)
+            .with_context(|| format!("no default live setup for region {region}"))?;
+        let now = eew_core::Clock::now(&eew_core::SystemClock::new())?
+            .utc
+            .utc()
+            .unix_nanos();
+        let prepared = eewd::live_region::prepare(region, root, now)?;
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            serde_json::json!({"descriptor": prepared.descriptor, "rolling": prepared.rolling,
+                "stations": prepared.stations, "skipped": prepared.skipped})
+        )?;
+        return Ok(());
+    }
     if let [result, result_pin, terminal_pin, processing_ns] =
         cli.inspect_regional_event_archive.as_slice()
     {
