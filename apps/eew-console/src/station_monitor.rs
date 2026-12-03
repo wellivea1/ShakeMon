@@ -1,6 +1,9 @@
 //! The regional Stations roster uses transport receipt time on the backend's monotonic clock.
 
-use std::time::{Duration, Instant};
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
+};
 
 use eew_backend::{
     LinkState,
@@ -15,6 +18,173 @@ use eew_backend::{
 };
 
 use crate::{client::BackendView, projection::Projected};
+
+/// Distinguishes transport progress from verified waveform receipts.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum FeedActivity {
+    #[default]
+    AwaitingStatus,
+    Connecting,
+    AwaitingData,
+    Receiving {
+        stations: usize,
+        configured: usize,
+        refresh_after: Duration,
+    },
+    Delayed,
+    Disconnected,
+    Unavailable(&'static str),
+}
+
+impl FeedActivity {
+    pub(crate) const fn in_progress(self) -> bool {
+        matches!(
+            self,
+            Self::AwaitingStatus | Self::Connecting | Self::AwaitingData
+        )
+    }
+
+    pub(crate) const fn refresh_after(self) -> Option<Duration> {
+        match self {
+            Self::Receiving { refresh_after, .. } => Some(refresh_after),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn readout(self) -> (&'static str, Cow<'static, str>) {
+        match self {
+            Self::AwaitingStatus => (
+                "Waiting for station status",
+                "Waiting for the local service to publish station status.".into(),
+            ),
+            Self::Connecting => (
+                "Connecting to station feed",
+                "ShakeMon is opening the station stream automatically.".into(),
+            ),
+            Self::AwaitingData => (
+                "Waiting for station data",
+                "The feed is connected. ShakeMon is waiting for current waveform data.".into(),
+            ),
+            Self::Receiving {
+                stations,
+                configured,
+                ..
+            } => (
+                "Receiving station data",
+                format!("Current data from {stations} of {configured} configured stations.").into(),
+            ),
+            Self::Delayed => (
+                "Station data delayed",
+                "The feed is connected. The last station data has gone stale.".into(),
+            ),
+            Self::Disconnected => (
+                "Station feed disconnected",
+                "There is no active connection to the station feed.".into(),
+            ),
+            Self::Unavailable(reason) => ("Station status unavailable", reason.into()),
+        }
+    }
+}
+
+pub(crate) fn feed_activity(
+    backend: &BackendView,
+    projected: &Projected,
+    now: Instant,
+) -> FeedActivity {
+    if let Some(reason) = projected.live_station_healths().find_map(|health| {
+        if health.processing.failure.is_some() || health.failure_category.is_some() {
+            Some("A monitored input reported a processing fault")
+        } else if health.finished {
+            Some("A monitored input stopped processing")
+        } else {
+            None
+        }
+    }) {
+        return FeedActivity::Unavailable(reason);
+    }
+    if let Some(monitor) = projected.regional_station_monitor() {
+        return regional_feed_activity(backend, monitor, now);
+    }
+    if backend
+        .products
+        .iter()
+        .any(|p| p.payload_schema_version == eew_backend::live_station::monitor::SCHEMA)
+    {
+        return FeedActivity::Unavailable("Current regional station status could not be verified.");
+    }
+    let Some(feed) = projected.feed().filter(|feed| {
+        feed.feed_id == "development.station"
+            && feed.schema_version == eew_backend::FEED_HEALTH_SCHEMA
+    }) else {
+        return FeedActivity::AwaitingStatus;
+    };
+    match feed.link_state {
+        LinkState::Connected
+            if feed.stations.named > 0
+                && feed.stations.delivering == 0
+                && feed.stations.silent == feed.stations.named =>
+        {
+            FeedActivity::AwaitingData
+        }
+        LinkState::Connected => {
+            FeedActivity::Unavailable("Current station receipts could not be verified.")
+        }
+        LinkState::Reconnecting => FeedActivity::Connecting,
+        LinkState::Lost => FeedActivity::Disconnected,
+        LinkState::NotConfigured => FeedActivity::AwaitingStatus,
+    }
+}
+
+fn regional_feed_activity(backend: &BackendView, monitor: &Monitor, now: Instant) -> FeedActivity {
+    let mut stations = 0;
+    let mut refresh_after = None;
+    let mut connected = false;
+    let mut connecting = false;
+    let mut earlier_receipt = false;
+    let mut missing_clock = false;
+    for station in &monitor.stations {
+        if station.health.transport_link != LinkState::Connected {
+            connecting |= station.health.transport_link == LinkState::Reconnecting;
+            continue;
+        }
+        connected = true;
+        let lease = Duration::from_nanos(station.health.receipt_stale_after_nanos);
+        let mut station_expiry = None;
+        for channel in station.health.channels.iter().filter(|channel| {
+            station.active_transport_session.as_deref() == Some(channel.transport_session.as_str())
+        }) {
+            earlier_receipt = true;
+            if let Some(age) = receipt_age(backend, station, channel, now) {
+                station_expiry =
+                    station_expiry.max(lease.checked_sub(age).filter(|delay| !delay.is_zero()));
+            } else {
+                missing_clock = true;
+            }
+        }
+        if let Some(expiry) = station_expiry {
+            stations += 1;
+            refresh_after =
+                Some(refresh_after.map_or(expiry, |previous: Duration| previous.min(expiry)));
+        }
+    }
+    if let Some(refresh_after) = refresh_after {
+        FeedActivity::Receiving {
+            stations,
+            configured: monitor.stations.len(),
+            refresh_after,
+        }
+    } else if missing_clock {
+        FeedActivity::Unavailable("Current station receipt timing is unavailable.")
+    } else if earlier_receipt {
+        FeedActivity::Delayed
+    } else if connected {
+        FeedActivity::AwaitingData
+    } else if connecting {
+        FeedActivity::Connecting
+    } else {
+        FeedActivity::Disconnected
+    }
+}
 
 pub(crate) fn receipt_age(
     backend: &BackendView,

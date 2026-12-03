@@ -24,13 +24,16 @@ Java or separate ShakeMon checkout. The package also opens offline.
 3. In **Monitoring setup**, choose **Southern California** and **Use this
    region**. In **Live data**, leave **Connect to live data** enabled. The map
    opens while ShakeMon checks station metadata and connects to EarthScope.
-   **Setup and status** shows whether the app has current station receipts.
+   **Setup and status → Seismic data** shows each step. Preparing station
+   responses can take a minute or more. ShakeMon connects automatically and
+   shows how many configured stations have current verified receipts.
    Turn that checkbox off to stop live acquisition and return to the recording.
    **Metropolitan France** has a bundled offline recording.
 4. Open **Your location**. Search for a place, choose a point on the map or enter
    coordinates. Scroll within the panel if needed to reach **Save location**.
-   Start with **Map + alert**. A location edit can take up to the next eligible
-   rolling boundary before evaluation begins at the revised site.
+   Start with **Map + alert**, which shows stations, events and shaking by
+   default. A location edit can take up to the next eligible rolling boundary
+   before evaluation begins at the revised site.
 5. Open **Details → Setup and status** to check the feed, saved location and
    assessment. A recorded session, unavailable source or stale station data has
    its own status. Use **Retry live data** after a preparation or startup
@@ -45,7 +48,7 @@ distribution and automated protective action are disabled.
 Closing the map keeps the measurement service running. Opening the same
 version from Start reopens the map. For a full restart or before maintenance,
 ask that version's launcher to stop the background service. From PowerShell
-use the installed folder for your version.
+replace the example version with your installed version.
 
 ~~~powershell
 $launcher = Join-Path $env:LOCALAPPDATA 'Programs\ShakeMon\Versions\0.1.11\ShakeMon.exe'

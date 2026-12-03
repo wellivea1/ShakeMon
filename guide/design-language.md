@@ -4,8 +4,7 @@
 
 The personal layout must work as a complete monitoring view. A person can remain on the map through a decision update, a loss of connection and recovery. Station explorer and Network monitor make the contributing station data and event history inspectable. [Parity acceptance criteria](operator-parity.md#how-to-test-the-milestone)
 
-On first launch, geography fills the client area. One card at the lower left identifies the source, the connection or alert state, and the **Details** command. A disconnected service reads **Alert status unavailable**. The card shows **Insufficient input** when the monitored routes have no current verified receipts.
-It shows **Policy unavailable** when a current applicable site policy result is missing.
+On first launch, geography fills the client area. One card at the lower left identifies the source, the connection or alert state, and the **Details** command. A disconnected service reads **Alert status unavailable**. In live mode the card shows preparation and connection progress, then the count of stations with current verified receipts. It states when the feed is delayed or when the current site assessment is unavailable.
 A recorded policy preview can show **Site evaluated below threshold** for the exact selected site,
 profile and replay cut. A current site alert or an explicit preview replaces the quiet card with a single full-width top band. Ending the alert or its preview restores the card. The band gives the admitted timing range, shaking evidence and decision revision when available. A sample carries its own label. Keep urgency colors on the band and use the window palette for the quiet state.
 
@@ -19,7 +18,7 @@ The setup sheet opens over the real map, at the upper right. A personal user can
 
 | Starting layout | What opens | How to find more |
 | --- | --- | --- |
-| **Map + alert** · Personal | A full-window map with one alert card at the lower left. The command strip, station marks, trace dock and inspectors start closed. | **Details** shows the local service, data source, in-app output and any local presentations. The user can preview the card here. **Workspaces and map layers** reveals station traces, science layers, recordings and the full directory. |
+| **Map + alert** · Personal | A full-window map with station markers, available events and shaking, and one alert card at the lower left. The command strip, trace dock and inspectors start closed. | **Details** shows the local service, data source, in-app output and any local presentations. The user can preview the card here. **Workspaces and map layers** provides layer toggles, recordings and the full workspace directory. |
 | **Station explorer** · Citizen scientist | **Station array** gives synchronized traces most of the width. The station list sits to the left on wide windows. Narrow windows give the available space to traces. | Change the time window or component in the array, choose a station, or follow a channel into **Waveforms**. A session without waveform channels offers **Open recording…** when the service accepts recordings. |
 | **Network monitor** · Professional | The analysis **Map** opens with linked station traces. With at least 900 logical points of map-pane width the trace dock sits beside the map. It moves below on narrower maps and yields to the map when the pane is too short. | Inspect a station, open an original field from **Events**, or use the workspace chooser. When a source publishes observations alone, the dock lists those readings. Open the property inspector when its detail is needed. |
 

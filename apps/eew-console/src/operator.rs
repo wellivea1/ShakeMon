@@ -9,10 +9,10 @@ use crate::{
     scene,
     setup::{Applied, PersonalWatchReview},
     station_array::{self, Coverage, Station},
+    station_monitor::{FeedActivity, feed_activity},
     theme, views, waveform_view,
 };
 use eew_backend::{
-    LinkState,
     decision::{DECISION_VIEW_SCHEMA, DecisionViewScope},
     live_station::view::{
         REGIONAL_JOURNAL_BYTE_LIMIT, REGIONAL_JOURNAL_FINALIZATION_UNCONFIRMED,
@@ -101,8 +101,8 @@ impl Workspace {
     pub(super) fn apply_startup_layout(&mut self, layout: crate::setup::StartupLayout) {
         use crate::setup::TraceDock;
         self.dismiss();
-        self.watch_stations = false;
-        self.watch_science = false;
+        self.watch_stations = true;
+        self.watch_science = true;
         self.private_sites = false;
         self.linked_dock = layout.home == View::Map && layout.dock != TraceDock::Closed;
         self.dock_beside = layout.dock == TraceDock::Beside;
@@ -399,7 +399,9 @@ fn summary(
         Some(BackendMode::ArchiveReplay) => {
             recorded_site_summary(backend, projected, selected_site)
         }
-        Some(BackendMode::LiveShadow) => live_summary(backend, projected, now),
+        Some(BackendMode::LiveShadow) => {
+            live_summary(backend, projected, now, "No current site assessment")
+        }
         Some(BackendMode::OfflineDemo) => {
             Summary::inactive("No live alerts", "Showing demonstration data")
         }
@@ -490,10 +492,22 @@ fn current_site_summary(
         },
         CurrentSiteDecisionStatus::Unavailable { reason } => Summary::unavailable(match reason {
             UnavailableReason::AwaitingDecision => {
-                return Some(live_summary(backend, projected, time.now));
+                return Some(live_summary(
+                    backend,
+                    projected,
+                    time.now,
+                    "No current site assessment",
+                ));
             }
             UnavailableReason::RegistryMismatch => "Monitored site or policy changed",
-            UnavailableReason::ParentUnavailable => "Current motion evidence unavailable",
+            UnavailableReason::ParentUnavailable => {
+                return Some(live_summary(
+                    backend,
+                    projected,
+                    time.now,
+                    "Current motion evidence unavailable",
+                ));
+            }
             UnavailableReason::LeaseElapsed => "Site decision lease elapsed",
             UnavailableReason::WorkerUnavailable => "Site policy processing unavailable",
             UnavailableReason::ClockUnavailable => "Site decision clock unavailable",
@@ -527,86 +541,25 @@ fn site_decision_remaining(
         })
 }
 
-fn monitored_input_fault(projected: &Projected) -> Option<&'static str> {
-    projected.live_station_healths().find_map(|health| {
-        if health.processing.failure.is_some() || health.failure_category.is_some() {
-            Some("A monitored input reported a processing fault")
-        } else if health.finished {
-            Some("A monitored input stopped processing")
-        } else {
-            None
-        }
-    })
-}
-
-fn live_summary(backend: &BackendView, projected: &Projected, now: Instant) -> Summary {
-    if let Some(reason) = monitored_input_fault(projected) {
-        // The feed census suppresses deliveries on worker or journal faults.
-        // Its zero in that state does not establish where input stopped.
-        return Summary::inactive("Policy unavailable", reason);
-    }
-    match live_receipts(backend, projected, now) {
-        LiveReceipts::NoneCurrent => Summary::inactive(
-            "Insufficient input",
-            "No current receipts on monitored inputs",
-        ),
-        status => {
-            let mut summary = Summary::inactive("Policy unavailable", "No live site policy result");
-            if let LiveReceipts::CurrentFor(delay) = status {
-                summary.repaint_after = Some(delay);
-            }
-            summary
-        }
-    }
-}
-
-enum LiveReceipts {
-    NoneCurrent,
-    CurrentFor(Duration),
-    Unavailable,
-}
-
-fn live_receipts(backend: &BackendView, projected: &Projected, now: Instant) -> LiveReceipts {
-    // The regional feed census describes the selected transport. A roster can
-    // still have a verified current receipt from another station.
-    if let Some(monitor) = projected.regional_station_monitor() {
-        let mut last_expiry = None;
-        for station in &monitor.stations {
-            if station.health.transport_link != LinkState::Connected {
-                continue;
-            }
-            let lease = Duration::from_nanos(station.health.receipt_stale_after_nanos);
-            for channel in station.health.channels.iter().filter(|channel| {
-                station.active_transport_session.as_deref()
-                    == Some(channel.transport_session.as_str())
-            }) {
-                let Some(age) = crate::station_monitor::receipt_age(backend, station, channel, now)
-                else {
-                    return LiveReceipts::Unavailable;
-                };
-                last_expiry =
-                    last_expiry.max(lease.checked_sub(age).filter(|delay| !delay.is_zero()));
-            }
-        }
-        return last_expiry.map_or(LiveReceipts::NoneCurrent, LiveReceipts::CurrentFor);
-    }
-    if !backend
-        .products
-        .iter()
-        .any(|p| p.payload_schema_version == eew_backend::live_station::monitor::SCHEMA)
-        && projected.feed().is_some_and(|feed| {
-            feed.feed_id == "development.station"
-                && feed.schema_version == eew_backend::FEED_HEALTH_SCHEMA
-                && feed.link_state == LinkState::Connected
-                && feed.stations.named > 0
-                && feed.stations.delivering == 0
-                && feed.stations.silent == feed.stations.named
-        })
-    {
-        LiveReceipts::NoneCurrent
-    } else {
-        LiveReceipts::Unavailable
-    }
+fn live_summary(
+    backend: &BackendView,
+    projected: &Projected,
+    now: Instant,
+    assessment: &'static str,
+) -> Summary {
+    let activity = feed_activity(backend, projected, now);
+    let (title, detail) = activity.readout();
+    let detail = match activity {
+        FeedActivity::Receiving {
+            stations,
+            configured,
+            ..
+        } => format!("{stations}/{configured} stations · {assessment}").into(),
+        _ => detail,
+    };
+    let mut summary = Summary::inactive(title, detail);
+    summary.repaint_after = activity.refresh_after();
+    summary
 }
 
 fn personal_watch_review<'a>(
@@ -633,27 +586,15 @@ fn personal_watch_review<'a>(
         review.feed = "A configured regional live feed is required";
         return review;
     }
-    let Some(monitor) = projected.regional_station_monitor() else {
+    if projected.regional_station_monitor().is_none() {
         return review;
+    }
+    let activity = feed_activity(backend, projected, time.now);
+    let receipt_remaining = activity.refresh_after();
+    review.feed = match activity {
+        FeedActivity::Unavailable(reason) => journal_status(projected).unwrap_or(reason),
+        _ => activity.readout().0,
     };
-    let (feed, receipt_remaining) = if let Some(fault) = monitored_input_fault(projected) {
-        (journal_status(projected).unwrap_or(fault), None)
-    } else if !monitor
-        .stations
-        .iter()
-        .any(|station| station.health.transport_link == LinkState::Connected)
-    {
-        ("Regional station connection unavailable", None)
-    } else {
-        match live_receipts(backend, projected, time.now) {
-            LiveReceipts::CurrentFor(remaining) => {
-                ("Current regional station receipts", Some(remaining))
-            }
-            LiveReceipts::NoneCurrent => ("No current regional station receipts", None),
-            LiveReceipts::Unavailable => ("Regional receipt timing unavailable", None),
-        }
-    };
-    review.feed = feed;
     let publication = backend.site_publication_time_at(time.now, wall);
     let writer_remaining = publication.and_then(|clock| {
         current::PUBLICATION_TIMEOUT
@@ -1395,19 +1336,21 @@ impl Console {
         now: Instant,
         wall: Option<ProtocolTimestamp>,
     ) -> Summary {
-        if self.requests.withholding_region_watch() {
+        let startup = self.setup.feed_startup();
+        let verifying_recording = self.requests.withholding_region_watch();
+        if self.backend.mode != Some(BackendMode::LiveShadow)
+            && (startup.is_preparing()
+                || (self.backend.connection.is_current() && !verifying_recording))
+            && let Some((title, reason)) = startup.status()
+        {
+            return Summary::inactive(title, reason);
+        }
+        if verifying_recording {
             return Summary::unavailable(if self.requests.region_open_taking_longer() {
                 "Still verifying the recording"
             } else {
                 "Checking the local replay session"
             });
-        }
-        let startup = self.setup.feed_startup();
-        if self.backend.mode != Some(BackendMode::LiveShadow)
-            && (self.backend.connection.is_current() || startup.is_preparing())
-            && let Some((title, reason)) = startup.status()
-        {
-            return Summary::inactive(title, reason);
         }
         let shareable = self.capture_omits_private_sites();
         let site = self.watch_publication_time(now, wall);
@@ -1576,19 +1519,16 @@ impl Console {
         now: Instant,
         wall: Option<ProtocolTimestamp>,
     ) -> crate::setup_guide::Inputs {
-        let live = self.backend.connection.is_current()
-            && self.backend.mode == Some(BackendMode::LiveShadow);
-        let receipt = if live && monitored_input_fault(&self.projected).is_none() {
-            live_receipts(&self.backend, &self.projected, now)
+        let connected = self.backend.connection.is_current();
+        let live = connected && self.backend.mode == Some(BackendMode::LiveShadow);
+        let feed_activity = if live {
+            feed_activity(&self.backend, &self.projected, now)
         } else {
-            LiveReceipts::Unavailable
+            FeedActivity::default()
         };
-        let receiving = if let LiveReceipts::CurrentFor(delay) = receipt {
+        if let Some(delay) = feed_activity.refresh_after() {
             ctx.request_repaint_after(delay);
-            true
-        } else {
-            false
-        };
+        }
         let private = !self.capture_omits_private_sites();
         let alert = self.alert_state(ctx, now, wall);
         let region = self.regions.chosen_region(&self.backend);
@@ -1600,13 +1540,13 @@ impl Console {
             (site.label.clone(), inside)
         });
         crate::setup_guide::Inputs {
-            connected: self.backend.connection.is_current(),
+            connected,
             mode: self.backend.mode,
             region: region.map(|(label, _)| label.to_owned()),
             location,
             // Only an active or below-threshold assessment has a running lease.
             policy_active: alert.show_site_evidence && alert.repaint_after.is_some(),
-            receiving,
+            feed_activity,
             on_top: false,
             feed: self
                 .regions
@@ -1614,7 +1554,7 @@ impl Console {
                 .and_then(crate::feeds::for_region),
             live_wanted: false,
             feed_startup: self.setup.feed_startup(),
-            demo_available: self.backend.connection.is_current()
+            demo_available: connected
                 && self.regions.replay_matches_choice(&self.backend)
                 && self.backend.position_s().is_some()
                 && crate::published_replay_duration(&self.backend, self.projected.session())
@@ -2862,7 +2802,15 @@ impl Console {
 mod tests {
     use super::*;
     use crate::{client::Connection, projection};
+    use eew_backend::LinkState;
     use eew_protocol::{ClockRunState, ClockState, ProtocolTimestamp, Rate, Revision};
+
+    #[test]
+    fn watch_map_starts_with_stations_and_published_science_visible() {
+        let mut workspace = Workspace::default();
+        workspace.apply_startup_layout(crate::setup::StartupLayout::default());
+        assert!(workspace.watch_stations && workspace.watch_science);
+    }
 
     #[test]
     fn watch_status_preserves_the_admitted_decision_and_withholds_an_incoherent_cut() {
@@ -3324,7 +3272,7 @@ mod tests {
     }
 
     #[test]
-    fn watch_card_exposes_insufficient_input_and_unavailable_policy_instead_of_quiet()
+    fn watch_card_distinguishes_waiting_from_unverified_receipts()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         let fixture = projection::development_station_health_for_tests();
@@ -3357,18 +3305,21 @@ mod tests {
                 })
             };
         let awaiting = watch_card_text(root.path(), live(&input)?, None, Duration::ZERO);
-        assert!(awaiting.contains("Insufficient input"), "{awaiting}");
+        assert!(awaiting.contains("Waiting for station data"), "{awaiting}");
         assert!(
-            awaiting.contains("No current receipts on monitored inputs"),
+            awaiting.contains("waiting for current waveform data"),
             "{awaiting}"
         );
         input.stations.delivering = 1;
         input.stations.silent = 1;
-        let receiving = watch_card_text(root.path(), live(&input)?, None, Duration::ZERO);
-        assert!(receiving.contains("Policy unavailable"), "{receiving}");
+        let unverified = watch_card_text(root.path(), live(&input)?, None, Duration::ZERO);
         assert!(
-            receiving.contains("No live site policy result"),
-            "{receiving}"
+            unverified.contains("Station status unavailable"),
+            "{unverified}"
+        );
+        assert!(
+            !unverified.contains("Receiving station data"),
+            "{unverified}"
         );
         let archived = watch_card_text(
             root.path(),
@@ -3386,7 +3337,7 @@ mod tests {
             archived.contains("No recorded site policy preview"),
             "{archived}"
         );
-        for text in [&awaiting, &receiving, &archived] {
+        for text in [&awaiting, &unverified, &archived] {
             assert!(!text.contains("No active alert"), "{text}");
             assert!(!text.contains("Site evaluated below threshold"), "{text}");
         }
@@ -3477,27 +3428,32 @@ mod tests {
         let before = backend.publication_received_at + (lease - one_nano);
         let deadline = backend.publication_received_at + lease;
         assert_eq!(
-            live_summary(&backend, &projection, before).repaint_after,
+            feed_activity(&backend, &projection, before).refresh_after(),
             Some(one_nano)
         );
         assert_eq!(
-            live_summary(&backend, &projection, deadline).repaint_after,
-            None
+            feed_activity(&backend, &projection, deadline),
+            FeedActivity::Delayed
         );
         let receiving = watch_card_text(root.path(), backend.clone(), None, lease - one_nano);
         assert!(
-            receiving.contains("No live site policy result"),
+            receiving.contains("Receiving station data") && receiving.contains("1/2 stations"),
             "{receiving}"
         );
-        assert!(!receiving.contains("Insufficient input"), "{receiving}");
         let stale = watch_card_text(root.path(), backend.clone(), None, lease);
-        assert!(stale.contains("Insufficient input"), "{stale}");
-        assert!(!stale.contains("No live site policy result"), "{stale}");
+        assert!(stale.contains("Station data delayed"), "{stale}");
+        assert!(!stale.contains("Receiving station data"), "{stale}");
         let mut clock_unavailable = backend.clone();
         clock_unavailable.latest_publication_monotonic = None;
         let unavailable = watch_card_text(root.path(), clock_unavailable, None, lease);
-        assert!(unavailable.contains("Policy unavailable"), "{unavailable}");
-        assert!(!unavailable.contains("Insufficient input"), "{unavailable}");
+        assert!(
+            unavailable.contains("Station status unavailable"),
+            "{unavailable}"
+        );
+        assert!(
+            !unavailable.contains("Receiving station data"),
+            "{unavailable}"
+        );
 
         let health = &mut monitor.stations[1].health;
         let receipt = MonotonicTimestamp::from_nanos(
@@ -3511,8 +3467,7 @@ mod tests {
         roster.payload = serde_json::to_value(&monitor)?;
         backend.products = vec![feed.clone(), roster.clone()].into();
         let renewed = watch_card_text(root.path(), backend.clone(), None, Duration::ZERO);
-        assert!(renewed.contains("No live site policy result"), "{renewed}");
-        assert!(!renewed.contains("Insufficient input"), "{renewed}");
+        assert!(renewed.contains("Receiving station data"), "{renewed}");
 
         for (category, processing_failure, detail) in [
             (
@@ -3531,9 +3486,8 @@ mod tests {
             roster.payload = serde_json::to_value(&monitor)?;
             backend.products = vec![feed.clone(), roster.clone()].into();
             let faulted = watch_card_text(root.path(), backend.clone(), None, Duration::ZERO);
-            assert!(faulted.contains("Policy unavailable"), "{faulted}");
+            assert!(!faulted.contains("Receiving station data"), "{faulted}");
             assert!(faulted.contains(detail), "{faulted}");
-            assert!(!faulted.contains("Insufficient input"), "{faulted}");
         }
         monitor.stations[1].health.failure_category = None;
         monitor.stations[1].health.processing.failure = None;
@@ -3541,7 +3495,7 @@ mod tests {
         roster.payload = serde_json::to_value(&monitor)?;
         backend.products = vec![feed, roster].into();
         let awaiting = watch_card_text(root.path(), backend, None, Duration::ZERO);
-        assert!(awaiting.contains("Insufficient input"), "{awaiting}");
+        assert!(awaiting.contains("Waiting for station data"), "{awaiting}");
         Ok(())
     }
 
@@ -3959,7 +3913,7 @@ mod tests {
 
         let initial_view = watch_card_text(root.path(), load("initial")?, None, Duration::ZERO);
         assert!(
-            initial_view.contains("Insufficient input"),
+            initial_view.contains("Waiting for station data"),
             "{initial_view}"
         );
 

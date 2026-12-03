@@ -1,16 +1,17 @@
 //! Local monitoring settings and the evidence behind the Watch status.
 
+use std::borrow::Cow;
+
 use eew_protocol::BackendMode;
 use eew_viz::{
     color::Rgb,
     tokens::{neutral, status as tone},
 };
 use eframe::egui::{
-    self, Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui,
-    pos2, vec2,
+    self, Align, Color32, Layout, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2,
 };
 
-use crate::{brand, theme};
+use crate::{brand, setup::FeedStartup, station_monitor::FeedActivity, theme};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Step {
@@ -69,8 +70,7 @@ pub(crate) struct Inputs {
     pub(crate) location: Option<(String, Option<bool>)>,
     /// An alert policy is evaluating the saved location.
     pub(crate) policy_active: bool,
-    /// At least one current, verified receipt from this regional service.
-    pub(crate) receiving: bool,
+    pub(crate) feed_activity: FeedActivity,
     /// The window is kept above others; the guide holds this setting.
     pub(crate) on_top: bool,
     /// A recorded replay is open and can be restarted from its beginning.
@@ -79,13 +79,14 @@ pub(crate) struct Inputs {
     pub(crate) feed: Option<&'static crate::feeds::Feed>,
     /// The user's answer to "Connect to live data"; the guide holds it.
     pub(crate) live_wanted: bool,
-    pub(crate) feed_startup: crate::setup::FeedStartup,
+    pub(crate) feed_startup: FeedStartup,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum State {
     Done,
     Missing,
+    Pending,
     /// Not set, and not needed in this build.
     Optional,
     Unavailable,
@@ -94,6 +95,8 @@ pub(crate) enum State {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Overall {
     Active,
+    Receiving,
+    Pending,
     Inactive,
     Stopped,
 }
@@ -121,6 +124,75 @@ pub(crate) struct Status {
     pub(crate) rows: Vec<Row>,
 }
 
+struct FeedStatus {
+    title: &'static str,
+    detail: Cow<'static, str>,
+    state: State,
+    retry: bool,
+}
+
+fn feed_status(inputs: &Inputs) -> FeedStatus {
+    let startup = inputs.feed_startup;
+    if inputs.connected && inputs.mode == Some(BackendMode::LiveShadow) {
+        let activity = inputs.feed_activity;
+        let (title, detail) = activity.readout();
+        let state = if matches!(activity, FeedActivity::Receiving { .. }) {
+            State::Done
+        } else if activity.in_progress() {
+            State::Pending
+        } else {
+            State::Unavailable
+        };
+        return FeedStatus {
+            title,
+            detail,
+            state,
+            retry: false,
+        };
+    }
+    let preparing = startup.is_preparing() && inputs.mode != Some(BackendMode::LiveShadow);
+    if (preparing || inputs.connected)
+        && let Some((title, detail)) = startup.status()
+    {
+        return FeedStatus {
+            title,
+            detail: detail.into(),
+            state: if preparing {
+                State::Pending
+            } else if matches!(startup, FeedStartup::Disabled | FeedStartup::Unsupported) {
+                State::Optional
+            } else {
+                State::Unavailable
+            },
+            retry: inputs.connected && startup.can_retry(),
+        };
+    }
+    if !inputs.connected {
+        return FeedStatus {
+            title: "Service unavailable",
+            detail: "Waiting for a connection to the local service.".into(),
+            state: State::Unavailable,
+            retry: false,
+        };
+    }
+    FeedStatus {
+        title: if !inputs.live_wanted {
+            "Recorded · live off"
+        } else if inputs.feed.is_some() {
+            "Recorded · live requested"
+        } else {
+            "Recorded or demonstration"
+        },
+        detail: "The current session uses recorded or demonstration data.".into(),
+        state: if inputs.live_wanted {
+            State::Unavailable
+        } else {
+            State::Optional
+        },
+        retry: false,
+    }
+}
+
 /// The overall status and its rows. Demo and replay builds never claim alerts.
 pub(crate) fn status(inputs: &Inputs) -> Status {
     let place = inputs.location.as_ref().map(|(label, _)| label.as_str());
@@ -130,31 +202,30 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
         .is_some_and(|(_, inside)| *inside == Some(false));
     let region = inputs.region.as_deref().unwrap_or("the chosen region");
     let live_mode = inputs.connected && inputs.mode == Some(BackendMode::LiveShadow);
-    let live = live_mode && inputs.receiving;
-    let preparation = inputs.feed_startup.status().filter(|_| {
-        inputs.feed_startup.is_preparing() && inputs.mode != Some(BackendMode::LiveShadow)
-    });
-    let (overall, pill, line) = if let Some((title, reason)) = preparation {
-        (Overall::Inactive, title.to_owned(), reason.to_owned())
+    let feed = feed_status(inputs);
+    let live = live_mode && feed.state == State::Done;
+    let pending = feed.state == State::Pending;
+    let (overall, pill, line) = if pending {
+        (
+            Overall::Pending,
+            feed.title.to_owned(),
+            feed.detail.as_ref().to_owned(),
+        )
     } else if !inputs.connected {
         (
             Overall::Stopped,
-            "Service unavailable".to_owned(),
-            "Waiting for a connection to the local service.".to_owned(),
-        )
-    } else if !live_mode && let Some((title, reason)) = inputs.feed_startup.status() {
-        (Overall::Inactive, title.to_owned(), reason.to_owned())
-    } else if !live_mode {
-        (
-            Overall::Inactive,
-            "No live alerts".to_owned(),
-            "The current session uses recorded or demonstration data.".to_owned(),
+            feed.title.to_owned(),
+            feed.detail.as_ref().to_owned(),
         )
     } else if !live {
         (
             Overall::Inactive,
-            "Waiting for station data".to_owned(),
-            "No current verified station receipts.".to_owned(),
+            if !live_mode && inputs.feed_startup == FeedStartup::Unmanaged {
+                "No live alerts".to_owned()
+            } else {
+                feed.title.to_owned()
+            },
+            feed.detail.as_ref().to_owned(),
         )
     } else if inputs.region.is_none() && !inputs.policy_active {
         (
@@ -176,10 +247,9 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
         )
     } else if !inputs.policy_active {
         (
-            Overall::Inactive,
-            "Site assessment unavailable".to_owned(),
-            "Station data is arriving. A current assessment for this location is required."
-                .to_owned(),
+            Overall::Receiving,
+            feed.title.to_owned(),
+            "A current site assessment is unavailable.".to_owned(),
         )
     } else {
         (
@@ -212,31 +282,19 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
         },
         Row {
             label: "Seismic data",
-            value: if let Some((title, _)) = preparation {
-                title.to_owned()
-            } else if !inputs.connected {
-                "Service unavailable".to_owned()
-            } else if live {
-                "Receiving station data".to_owned()
-            } else if live_mode {
-                "Awaiting station receipts".to_owned()
-            } else if let Some((title, _)) = inputs.feed_startup.status() {
-                title.to_owned()
-            } else if !inputs.live_wanted {
-                "Recorded · live off".to_owned()
-            } else if inputs.feed.is_some() {
-                "Recorded · live requested".to_owned()
+            value: if live
+                && let FeedActivity::Receiving {
+                    stations,
+                    configured,
+                    ..
+                } = inputs.feed_activity
+            {
+                format!("Receiving · {stations}/{configured} stations")
             } else {
-                "Recorded or demonstration".to_owned()
+                feed.title.to_owned()
             },
-            state: if live {
-                State::Done
-            } else if !inputs.connected || live_mode || inputs.live_wanted {
-                State::Unavailable
-            } else {
-                State::Optional
-            },
-            action: Some(("Set up", Action::OpenLive)),
+            state: feed.state,
+            action: Some(("Settings", Action::OpenLive)),
         },
         Row {
             label: "Location",
@@ -261,12 +319,15 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
             value: match (alerts_active, live_mode) {
                 (true, _) if inputs.on_top => "In this window · kept on top".to_owned(),
                 (true, _) => "In this window".to_owned(),
+                (false, _) if pending => "Awaiting station data".to_owned(),
                 (false, _) if !inputs.connected => "Unavailable".to_owned(),
                 (false, true) => "Awaiting assessment".to_owned(),
                 (false, false) => "Preview only".to_owned(),
             },
             state: if alerts_active {
                 State::Done
+            } else if pending {
+                State::Optional
             } else if live_mode {
                 State::Missing
             } else {
@@ -311,6 +372,7 @@ impl Action {
             Self::ChangeRegion => format!("{label} region"),
             Self::SetLocation => format!("{label} location"),
             Self::PreviewAlert => "Preview a sample alert".to_owned(),
+            Self::OpenLive => "Live data settings".to_owned(),
             _ => label.to_owned(),
         }
     }
@@ -464,7 +526,7 @@ impl Guide {
                             });
                         // Playing the demo clears the map: the panel closes and
                         // first-run setup counts as finished.
-                        // The status row's "Set up" opens the Live data step here.
+                        // The status row's settings button opens the Live data step here.
                         if action == Some(Action::OpenLive) {
                             action = None;
                             self.wizard = true;
@@ -635,17 +697,15 @@ fn live(ui: &mut Ui, inputs: &Inputs, wanted: &mut bool, action: &mut Option<Act
     if ui.checkbox(wanted, "Connect to live data").changed() {
         *action = Some(Action::LiveData(*wanted));
     }
-    let session = match (inputs.connected, inputs.mode, inputs.receiving) {
-        (false, _, _) => "Service unavailable.",
-        (_, Some(BackendMode::LiveShadow), true) => "This session is receiving station data.",
-        (_, Some(BackendMode::LiveShadow), false) => "Waiting for current station receipts.",
-        _ => inputs.feed_startup.status().map_or(
-            "This session uses recorded or demonstration data.",
-            |(_, reason)| reason,
-        ),
-    };
-    ui.label(session);
-    if inputs.feed_startup.can_retry()
+    let current = feed_status(inputs);
+    ui.horizontal(|ui| {
+        if current.state == State::Pending {
+            mark(ui, 14., tone::INFO, current.state);
+        }
+        ui.strong(current.title);
+    });
+    ui.label(current.detail);
+    if current.retry
         && feed.region_id == "southern-california"
         && *wanted
         && ui.button("Retry live data").clicked()
@@ -707,6 +767,10 @@ fn alerts(ui: &mut Ui, keep_on_top: &mut bool, action: &mut Option<Action>) {
 /// A circle carrying a tick, an exclamation mark or a dash; an optional item
 /// is an empty ring.
 fn mark(ui: &mut Ui, size: f32, colour: Rgb, state: State) {
+    if state == State::Pending {
+        ui.add(egui::Spinner::new().size(size).color(theme::paint(colour)));
+        return;
+    }
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let painter = ui.painter_at(rect.expand(1.));
     let c = rect.center();
@@ -728,7 +792,7 @@ fn mark(ui: &mut Ui, size: f32, colour: Rgb, state: State) {
             painter.line_segment([c + vec2(0., -s * 1.25), c + vec2(0., s * 0.35)], pen);
             painter.circle_filled(c + vec2(0., s * 1.2), pen.width * 0.6, ink);
         }
-        State::Unavailable | State::Optional => {
+        State::Unavailable | State::Optional | State::Pending => {
             painter.line_segment([c - vec2(s, 0.), c + vec2(s, 0.)], pen);
         }
     }
@@ -740,7 +804,8 @@ fn status_page(ui: &mut Ui, current: &Status, action: &mut Option<Action>) -> bo
     // Active alerts are experimental, so they take the information colour,
     // never an all-clear green.
     let (colour, state) = match current.overall {
-        Overall::Active => (tone::INFO, State::Done),
+        Overall::Active | Overall::Receiving => (tone::INFO, State::Done),
+        Overall::Pending => (tone::INFO, State::Pending),
         Overall::Inactive => (tone::WARN, State::Missing),
         Overall::Stopped => (tone::FAIL, State::Unavailable),
     };
@@ -789,19 +854,21 @@ fn status_row(ui: &mut Ui, row: &Row, live: bool, action: &mut Option<Action>) {
         State::Done if live => tone::OK,
         State::Done => neutral::TEXT_SECONDARY,
         State::Missing => tone::WARN,
+        State::Pending => tone::INFO,
         State::Optional | State::Unavailable => neutral::TEXT_TERTIARY,
     };
     ui.horizontal(|ui| {
         ui.set_min_height(26.);
         mark(ui, 12., colour, row.state);
         ui.add_space(2.);
-        let (label, _) = ui.allocate_exact_size(vec2(88., 18.), Sense::hover());
-        ui.painter().text(
-            label.left_center(),
-            Align2::LEFT_CENTER,
-            row.label,
-            FontId::proportional(13.),
-            theme::paint(neutral::TEXT_SECONDARY),
+        ui.add_sized(
+            vec2(88., 18.),
+            egui::Label::new(
+                RichText::new(row.label)
+                    .size(13.)
+                    .color(theme::paint(neutral::TEXT_SECONDARY)),
+            )
+            .truncate(),
         );
         let reserve = if row.action.is_some() { 84. } else { 0. };
         let room = (ui.available_width() - reserve).max(60.);
@@ -830,8 +897,17 @@ fn status_row(ui: &mut Ui, row: &Row, live: bool, action: &mut Option<Action>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Guide, Inputs, Overall, State, Step, status};
+    use super::{FeedActivity, Guide, Inputs, Overall, State, Step, status};
     use eew_protocol::BackendMode;
+    use std::time::Duration;
+
+    fn receiving() -> FeedActivity {
+        FeedActivity::Receiving {
+            stations: 3,
+            configured: 4,
+            refresh_after: Duration::from_secs(1),
+        }
+    }
 
     fn inputs(mode: BackendMode, location: Option<(&str, Option<bool>)>, policy: bool) -> Inputs {
         Inputs {
@@ -840,7 +916,11 @@ mod tests {
             region: Some("Southern California".to_owned()),
             location: location.map(|(place, inside)| (place.to_owned(), inside)),
             policy_active: policy,
-            receiving: mode == BackendMode::LiveShadow,
+            feed_activity: if mode == BackendMode::LiveShadow {
+                receiving()
+            } else {
+                FeedActivity::default()
+            },
             on_top: false,
             demo_available: true,
             feed: crate::feeds::for_region("southern-california"),
@@ -858,7 +938,8 @@ mod tests {
             true,
         );
         for (state, title) in [
-            (FeedStartup::Preparing, "Preparing live data"),
+            (FeedStartup::Preparing, "Loading station metadata"),
+            (FeedStartup::Starting, "Starting station service"),
             (FeedStartup::MetadataFailed, "Station metadata unavailable"),
             (FeedStartup::ServiceFailed, "Live service unavailable"),
             (FeedStartup::PreferencesFailed, "Live settings unreadable"),
@@ -874,12 +955,13 @@ mod tests {
         inputs.connected = false;
         inputs.feed_startup = FeedStartup::Live;
         let preparing = status(&inputs);
-        assert_eq!(preparing.pill, "Preparing live station processing");
+        assert_eq!(preparing.pill, "Preparing station responses");
+        assert_eq!(preparing.overall, Overall::Pending);
         assert_eq!(preparing.rows[1].value, preparing.pill);
         assert!(!preparing.alerts_active);
         inputs.connected = true;
         inputs.mode = Some(BackendMode::LiveShadow);
-        inputs.receiving = true;
+        inputs.feed_activity = receiving();
         assert!(status(&inputs).alerts_active);
     }
 
@@ -963,7 +1045,7 @@ mod tests {
             (
                 Some(("Pasadena", Some(true))),
                 false,
-                "Site assessment unavailable",
+                "Receiving station data",
             ),
             (
                 Some(("Pasadena", Some(true))),
@@ -1004,10 +1086,10 @@ mod tests {
             Some(("Local test site", Some(true))),
             true,
         );
-        input.receiving = false;
+        input.feed_activity = FeedActivity::Delayed;
         let stale = status(&input);
         assert!(!stale.alerts_active && !stale.live);
-        assert_eq!(stale.rows[1].value, "Awaiting station receipts");
+        assert_eq!(stale.rows[1].value, "Station data delayed");
         input.connected = false;
         let offline = status(&input);
         assert_eq!(offline.overall, Overall::Stopped);
@@ -1041,7 +1123,7 @@ mod tests {
         assert_eq!(requested.rows[1].state, State::Unavailable);
         assert_eq!(
             requested.rows[1].action,
-            Some(("Set up", super::Action::OpenLive))
+            Some(("Settings", super::Action::OpenLive))
         );
         let mut off = inputs(BackendMode::OfflineDemo, None, false);
         off.live_wanted = false;
@@ -1052,11 +1134,61 @@ mod tests {
         no_feed.feed = None;
         assert_eq!(status(&no_feed).rows[1].value, "Recorded or demonstration");
         let live = status(&inputs(BackendMode::LiveShadow, None, false));
-        assert_eq!(live.rows[1].value, "Receiving station data");
+        assert_eq!(live.rows[1].value, "Receiving · 3/4 stations");
         assert_eq!(live.rows[1].state, State::Done);
         assert_eq!(
             live.rows[1].action,
-            Some(("Set up", super::Action::OpenLive))
+            Some(("Settings", super::Action::OpenLive))
         );
+    }
+
+    #[test]
+    fn live_startup_stays_in_progress_and_retry_appears_after_failure() {
+        use super::{FeedStartup, live};
+
+        let show = |input: &Inputs| {
+            let mut wanted = true;
+            let mut action = None;
+            crate::a11y::tree_of(|ui| live(ui, input, &mut wanted, &mut action))
+        };
+        let has_retry = |tree: accesskit::TreeUpdate| {
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Retry live data"))
+        };
+
+        let mut input = inputs(
+            BackendMode::OfflineDemo,
+            Some(("Pasadena", Some(true))),
+            false,
+        );
+        input.connected = false;
+        input.feed_startup = FeedStartup::Live;
+        assert_eq!(status(&input).overall, Overall::Pending);
+        assert!(!has_retry(show(&input)));
+
+        input.connected = true;
+        input.mode = Some(BackendMode::LiveShadow);
+        for (activity, title) in [
+            (FeedActivity::Connecting, "Connecting to station feed"),
+            (FeedActivity::AwaitingData, "Waiting for station data"),
+        ] {
+            input.feed_activity = activity;
+            let pending = status(&input);
+            assert_eq!(pending.pill, title);
+            assert_eq!(pending.rows[1].state, State::Pending);
+            assert_eq!(pending.rows[3].value, "Awaiting station data");
+            assert!(!pending.alerts_active && !has_retry(show(&input)));
+        }
+        input.feed_activity = receiving();
+        let received = status(&input);
+        assert_eq!(received.overall, Overall::Receiving);
+        assert_eq!(received.rows[1].value, "Receiving · 3/4 stations");
+        assert!(!received.alerts_active && !has_retry(show(&input)));
+
+        input.mode = Some(BackendMode::OfflineDemo);
+        input.feed_startup = FeedStartup::ServiceFailed;
+        assert_eq!(status(&input).rows[1].state, State::Unavailable);
+        assert!(has_retry(show(&input)));
     }
 }

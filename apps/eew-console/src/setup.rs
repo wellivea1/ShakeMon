@@ -341,12 +341,12 @@ impl FeedStartup {
     pub(crate) const fn status(self) -> Option<(&'static str, &'static str)> {
         Some(match self {
             Self::Preparing => (
-                "Preparing live data",
-                "The map is available while ShakeMon checks the feed and station metadata.",
+                "Loading station metadata",
+                "ShakeMon is checking the regional station list and instrument metadata.",
             ),
             Self::Starting => (
-                "Starting live monitoring",
-                "Connecting the local station service.",
+                "Starting station service",
+                "The map stays available while the local station service starts.",
             ),
             Self::ChooseRegion => (
                 "Choose a monitoring region",
@@ -381,8 +381,8 @@ impl FeedStartup {
                 "The local launcher did not provide current setup status.",
             ),
             Self::Live => (
-                "Preparing live station processing",
-                "Checking station responses before live data is available.",
+                "Preparing station responses",
+                "Preparing instrument responses can take a minute or more. ShakeMon will connect automatically.",
             ),
             Self::Unmanaged => return None,
         })
@@ -927,14 +927,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn presets_open_distinct_workspaces_and_personal_clears_previous_map_tools() {
+    fn presets_open_distinct_workspaces_and_restore_station_visibility() {
         let mut workspace = crate::operator::Workspace::default();
         for (profile, view, dock, beside) in [
             (Profile::Professional, View::Map, true, true),
             (Profile::CitizenScientist, View::Array, false, false),
             (Profile::Personal, View::Watch, false, false),
         ] {
-            workspace.watch_stations = true;
+            workspace.watch_stations = false;
             workspace.details = true;
             workspace.station = Some("selected".into());
             let startup = StartupLayout::for_profile(profile);
@@ -944,7 +944,7 @@ mod tests {
                 (workspace.linked_dock, workspace.dock_beside),
                 (dock, beside)
             );
-            assert!(!workspace.details && !workspace.watch_stations && workspace.station.is_none());
+            assert!(!workspace.details && workspace.watch_stations && workspace.station.is_none());
         }
     }
 
@@ -1321,7 +1321,7 @@ mod tests {
         console.backend = Arc::new(live);
         let stale = frame(&mut console, now + life, Some(wall), Vec::new());
         assert!(widget(&stale, OPEN).is_some_and(|(_, disabled)| disabled));
-        assert!(text(&stale, "No current regional station receipts"));
+        assert!(text(&stale, "Station data delayed"));
         let missing_clock = frame(&mut console, now, None, Vec::new());
         assert!(widget(&missing_clock, OPEN).is_some_and(|(_, disabled)| disabled));
         assert!(text(&missing_clock, "Local publication timing unavailable"));
