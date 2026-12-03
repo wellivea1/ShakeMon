@@ -11,7 +11,7 @@ ShakeMon is an experimental earthquake-monitoring application with a native desk
 
 | Starting layout | What you can do |
 | --- | --- |
-| **Map + alert** · Personal | Stay on the full-window map with one alert card. Open **Details** for the connection, data source or a labelled display test. Further layers and workspaces are optional. |
+| **Map + alert** · Personal | Stay on the full-window map with one alert card. Open **Details** for the connection, data source or a labelled display test. Use Details to change the map layers or open another workspace. |
 | **Station explorer** · Citizen scientist | Compare original station components on one time axis, inspect gaps and units, and open a channel in **Waveforms**. |
 | **Network monitor** · Professional | Follow events on the analysis map with linked station traces. Inspect the original arrival or shaking field, monitored-site references and revisions. |
 
@@ -39,7 +39,7 @@ cargo run -p eewd -- --serve
 cargo run -p eew-console
 ```
 
-Choose **Use map + alert now**. The card identifies the bundled scenario as **Authored demo**. **Policy unavailable** means the current view has no applicable site assessment. **Alert status unavailable** means the console cannot present a current decision state. Closing the console leaves the service running. [Getting started](guide/getting-started.md)
+Choose **Use map + alert now**. The card identifies the bundled scenario as **Authored demo**. **Shaking alerts unavailable** explains when the recording has no assessment for your location. **Alert status unavailable** means ShakeMon could not verify the current alert state. Closing the console leaves the service running. [Getting started](guide/getting-started.md)
 
 <a id="dataflow-and-timing"></a>
 <a id="built-for-inspection"></a>

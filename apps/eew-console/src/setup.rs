@@ -221,7 +221,7 @@ impl Draft {
             && ui
                 .add_enabled(
                     personal.ready,
-                    egui::Button::new("Remember this site and open Watch"),
+                    egui::Button::new("Use this location for alerts"),
                 )
                 .clicked()
         {
@@ -366,11 +366,11 @@ impl FeedStartup {
             ),
             Self::MetadataFailed => (
                 "Station metadata unavailable",
-                "The map is offline. Retry from the Live data setup.",
+                "The map is using a recording. Open Live data to retry.",
             ),
             Self::ServiceFailed => (
                 "Live service unavailable",
-                "The map is offline. Retry from the Live data setup.",
+                "The map is using a recording. Open Live data to retry.",
             ),
             Self::OfflineRecovered => (
                 "Offline service restored",
@@ -378,7 +378,7 @@ impl FeedStartup {
             ),
             Self::Unavailable => (
                 "Live setup status unavailable",
-                "The local launcher did not provide current setup status.",
+                "ShakeMon could not read the current live data settings.",
             ),
             Self::Live => (
                 "Preparing station responses",
@@ -791,7 +791,7 @@ pub(super) fn service_facts(ui: &mut Ui, source: &str, connection: &str) {
             for (label, value) in [
                 ("Local service", connection),
                 ("Data source", source),
-                ("Alert output", "In-app display only"),
+                ("Alert delivery", "ShakeMon window only"),
             ] {
                 ui.weak(label);
                 ui.label(value);
@@ -803,7 +803,7 @@ pub(super) fn service_facts(ui: &mut Ui, source: &str, connection: &str) {
 pub(super) fn display_test(ui: &mut Ui, open: &mut bool) {
     if *open {
         ui.add_space(4.);
-        ui.label("A sample alert is shown across the top of the map. It is not a real earthquake.");
+        ui.label("The banner is a sample that lets you check how alerts look.");
         if ui.button("End test").clicked() {
             *open = false;
         }
@@ -1296,14 +1296,11 @@ mod tests {
         frame(&mut console, now, Some(wall), Vec::new());
         assert!(console.setup.is_open());
         console.setup.open_personal_review();
-        const OPEN: &str = "Remember this site and open Watch";
+        const OPEN: &str = "Use this location for alerts";
 
         let unavailable = frame(&mut console, now, Some(wall), Vec::new());
         assert!(widget(&unavailable, OPEN).is_some_and(|(_, disabled)| disabled));
-        assert!(text(
-            &unavailable,
-            "Waiting for a coherent local connection"
-        ));
+        assert!(text(&unavailable, "Connecting to the ShakeMon service"));
         assert!(!text(&unavailable, &site.label));
 
         console.backend = Arc::new(BackendView {
@@ -1314,7 +1311,7 @@ mod tests {
         assert!(widget(&archive, OPEN).is_some_and(|(_, disabled)| disabled));
         assert!(text(
             &archive,
-            "A configured regional live feed is required"
+            "Connect to live station data to check alerts"
         ));
         assert!(!text(&archive, &site.label));
 
@@ -1324,7 +1321,7 @@ mod tests {
         assert!(text(&stale, "Station data delayed"));
         let missing_clock = frame(&mut console, now, None, Vec::new());
         assert!(widget(&missing_clock, OPEN).is_some_and(|(_, disabled)| disabled));
-        assert!(text(&missing_clock, "Local publication timing unavailable"));
+        assert!(text(&missing_clock, "Alert timing is unavailable"));
 
         let ready = frame(&mut console, now, Some(wall), Vec::new());
         let (action, false) = widget(&ready, OPEN).ok_or("current selected site action")? else {
@@ -1334,11 +1331,11 @@ mod tests {
         assert!(text(&ready, "test.setup.policy"));
         assert!(text(
             &ready,
-            "Observed motion · awaiting a current site evaluation"
+            "Alert settings are in place for this location"
         ));
         assert!(text(
             &ready,
-            "Host UTC unqualified · local timing available"
+            "Local timing available · system UTC unverified"
         ));
         assert!(!watch_path.exists() && !layout_path.exists());
         frame(&mut console, now, Some(wall), click(action));
@@ -1373,7 +1370,7 @@ mod tests {
         assert!(widget(&mismatch, OPEN).is_some_and(|(_, disabled)| disabled));
         assert!(text(
             &mismatch,
-            "Remembered site or policy differs. Review it in Sites."
+            "The saved location or alert settings changed. Review them in Sites."
         ));
         assert!(
             console

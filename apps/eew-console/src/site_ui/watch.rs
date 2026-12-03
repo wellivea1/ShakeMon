@@ -65,7 +65,7 @@ impl Preference {
             Err(error) if error.kind() == io::ErrorKind::NotFound => (None, None),
             Err(_) => (
                 None,
-                Some("The saved Personal Watch site could not be read."),
+                Some("ShakeMon could not read the saved alert location."),
             ),
         };
         Self {
@@ -85,7 +85,7 @@ impl Preference {
                 self.saved = Some(target);
                 self.error = None;
             } else {
-                self.error = Some("The Personal Watch site could not be saved.");
+                self.error = Some("ShakeMon could not save the alert location.");
             }
         }
     }
@@ -99,7 +99,7 @@ impl Preference {
                 self.saved = None;
                 self.error = None;
             } else {
-                self.error = Some("The saved Personal Watch site could not be removed.");
+                self.error = Some("ShakeMon could not remove the saved alert location.");
             }
         }
     }

@@ -4,8 +4,8 @@
 
 The personal layout must work as a complete monitoring view. A person can remain on the map through a decision update, a loss of connection and recovery. Station explorer and Network monitor make the contributing station data and event history inspectable. [Parity acceptance criteria](operator-parity.md#how-to-test-the-milestone)
 
-On first launch, geography fills the client area. One card at the lower left identifies the source, the connection or alert state, and the **Details** command. A disconnected service reads **Alert status unavailable**. In live mode the card shows preparation and connection progress, then the count of stations with current verified receipts. It states when the feed is delayed or when the current site assessment is unavailable.
-A recorded policy preview can show **Site evaluated below threshold** for the exact selected site,
+On first launch, geography fills the client area. One card at the lower left identifies the source, the connection or alert state, and the **Details** command. A disconnected service reads **Alert status unavailable**. In live mode the card distinguishes preparation, connection, delayed readings, usable shaking data and alert readiness. When monitoring is ready, it shows **No shaking alert** until a shaking alert takes over the window.
+A recorded assessment can show **Shaking below alert level in replay** for the exact selected site,
 profile and replay cut. A current site alert or an explicit preview replaces the quiet card with a single full-width top band. Ending the alert or its preview restores the card. The band gives the admitted timing range, shaking evidence and decision revision when available. A sample carries its own label. Keep urgency colors on the band and use the window palette for the quiet state.
 
 ## First launch and startup layout

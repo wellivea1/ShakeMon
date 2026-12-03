@@ -117,7 +117,7 @@ fn source_policy_inspection(
     }) else {
         small(
             ui,
-            "No applicable conditional source assessment in the current site view.",
+            "There is no current source-based assessment for this location.",
         );
         return;
     };
@@ -271,15 +271,21 @@ fn overview(ui: &mut Ui, projected: &Projected, site: &MonitoredSite, backend: &
 
     heading(ui, "Conditional arrival references");
     if !backend.connection.is_current() {
-        small(ui, "Values withheld: backend snapshot is not current.");
+        small(
+            ui,
+            "Values are hidden because the service data is out of date.",
+        );
     } else if !site.active {
-        small(ui, "Values withheld: site monitoring is inactive.");
+        small(
+            ui,
+            "Values are hidden while monitoring for this location is off.",
+        );
     } else {
         let references = projected.site_arrivals_for(&site.site_id, site.revision, backend);
         if references.is_empty() {
             small(
                 ui,
-                "No matching current reference. Missing, expired or withheld data is unavailable, not zero.",
+                "There are no current values for this location. A blank value means data is unavailable.",
             );
         }
         for reference in references {
@@ -352,7 +358,7 @@ mod tests {
         .collect::<Vec<_>>()
         .join(" ");
         assert!(
-            text.contains("No applicable conditional source assessment"),
+            text.contains("There is no current source-based assessment"),
             "{text}"
         );
         assert!(!text.contains("Score / assessment lease"), "{text}");
@@ -718,8 +724,8 @@ mod tests {
             .join("\n")
             .to_lowercase();
         for expected in [
-            "values withheld",
-            "not current",
+            "values are hidden",
+            "service data is out of date",
             "unavailable",
             "not zero",
             "unknown",

@@ -489,7 +489,7 @@ fn replay_timeline(
     use eew_protocol::BackendMode;
 
     if backend.mode == Some(BackendMode::LiveShadow) {
-        ui.label("Development live shadow · finite capture · host clocks unqualified · no warning delivery");
+        ui.label("Experimental live data · bounded capture · host clocks unverified · no external alerts");
         return None;
     }
     let Some(mut position) = backend.position_s() else {

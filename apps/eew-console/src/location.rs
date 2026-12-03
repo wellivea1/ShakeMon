@@ -412,7 +412,7 @@ impl Picker {
                 }
             });
         });
-        ui.small("Saved on this computer for site-specific shaking estimates.");
+        ui.small("ShakeMon saves this location on your computer and uses it to check for shaking nearby.");
         if let Some(site) = current {
             ui.add_space(4.);
             theme::stacked_field(
@@ -431,7 +431,7 @@ impl Picker {
         let label = ui.strong("Town or city");
         let search = ui.add(
             egui::TextEdit::singleline(&mut self.query)
-                .hint_text("For example Pasadena or Lyon")
+                .hint_text("Pasadena or Lyon")
                 .desired_width(f32::INFINITY),
         );
         let search = search.labelled_by(label.id);
@@ -443,7 +443,7 @@ impl Picker {
             Ok(gazetteer) => {
                 let results = gazetteer.search(&self.query, extent);
                 if results.is_empty() && fold(&self.query).chars().count() >= 2 {
-                    ui.weak("No bundled place matches. Try the map or coordinates.");
+                    ui.weak("No matching place. Choose a point on the map or enter coordinates.");
                 }
                 for place in results {
                     let mut text = format!(
@@ -486,7 +486,7 @@ impl Picker {
         };
         if ui
             .button(map_text)
-            .on_hover_text("The next click on the map sets your location")
+            .on_hover_text("Click the map to choose a location, then save it.")
             .clicked()
         {
             self.map_armed = !self.map_armed;

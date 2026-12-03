@@ -78,7 +78,7 @@ mod tests {
             "counts are displayed original products",
             "display leases",
             "station_output_capacity",
-            "unqualified",
+            "host utc and source timing unverified",
             "connection identities",
             "processing and product details",
         ] {
@@ -215,7 +215,7 @@ mod tests {
         });
         let text = readable(&tree);
         for expected in [
-            "development live shadow",
+            "experimental live monitoring",
             "no replay clock or countdown",
             "unqualified",
             "display leases",
@@ -469,9 +469,9 @@ mod tests {
         let text = readable(&update);
         for expected in [
             "event lifecycle",
-            "source solutions unavailable",
+            "no source solution is available",
             "host utc",
-            "unqualified",
+            "unverified",
             "event 1",
             "revision 1",
             "tentative",
@@ -496,10 +496,10 @@ mod tests {
         let text = readable(&update);
         for expected in [
             "local decision lifecycle",
-            "scientific policy",
-            "notifications unavailable",
+            "alert rules",
+            "no live notifications or countdown",
             "unverified",
-            "unqualified",
+            "host utc",
             "decision 1",
             "revision 1",
             "active",
@@ -574,7 +574,10 @@ mod tests {
             let text = readable(&update);
             assert!(text.contains("final regional decision cut"), "{text}");
             assert!(text.contains(expected), "{text}");
-            assert!(text.contains("notifications unavailable"), "{text}");
+            assert!(
+                text.contains("no live notifications or countdown"),
+                "{text}"
+            );
         }
     }
 
@@ -604,8 +607,8 @@ mod tests {
         let text = events(&linked, true);
         for expected in [
             "event-linked decision history".to_owned(),
-            "recorded bookkeeping".to_owned(),
-            "recorded leases have no client countdown".to_owned(),
+            "these records show alert history".to_owned(),
+            "no live notifications or countdown".to_owned(),
             "final regional decision cut".to_owned(),
             "decision 1 / revision 2 — cancelled (cancel)".to_owned(),
             "decision 2 / revision 2 — expired (expire)".to_owned(),

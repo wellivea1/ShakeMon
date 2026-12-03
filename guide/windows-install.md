@@ -34,10 +34,13 @@ Java or separate ShakeMon checkout. The package also opens offline.
    Start with **Map + alert**, which shows stations, events and shaking by
    default. A location edit can take up to the next eligible rolling boundary
    before evaluation begins at the revised site.
-5. Open **Details → Setup and status** to check the feed, saved location and
-   assessment. A recorded session, unavailable source or stale station data has
-   its own status. Use **Retry live data** after a preparation or startup
-   failure. The location, starting layout and feed choice survive relaunch.
+5. Open **Details → Setup and status**. **Seismic data** shows whether
+   stations are reporting. **Alerts** shows whether ShakeMon is monitoring
+   your location, waiting for usable shaking data, or unable to alert.
+   **No shaking alert** appears on the map while monitoring is ready and
+   there is no active alert. Use **Retry live data** after a preparation or
+   startup failure. The location, starting layout and live data choice survive
+   relaunch.
 
 ShakeMon shows experimental, uncalibrated alerts in its window. Use official
 earthquake alerts as your primary source. Sound, system notifications, public

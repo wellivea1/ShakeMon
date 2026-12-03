@@ -274,13 +274,13 @@ impl RegionUi {
                                     next_focus = Some(1 - index);
                                 }
                                 let info = format!(
-                                    "{} authored stations · {} s at {} Hz",
+                                    "Sample recording · {} stations · {} s at {} Hz",
                                     region.stations.len(),
                                     region.duration_s,
                                     region.sample_rate_hz
                                 );
                                 ui.small(if current == Some(index) {
-                                    format!("Current offline replay · {info}")
+                                    format!("Open offline · {info}")
                                 } else {
                                     info
                                 });

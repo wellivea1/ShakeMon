@@ -45,7 +45,7 @@ pub(crate) struct Band {
     pub(crate) tone: Tone,
     pub(crate) title: &'static str,
     pub(crate) status: &'static str,
-    /// The large figure, or none when no arrival estimate exists.
+    /// The large figure, or none when Arrival time unavailable exists.
     pub(crate) time: Option<String>,
     pub(crate) time_caption: &'static str,
     pub(crate) intensity: Option<(u8, u8)>,
@@ -97,7 +97,9 @@ pub(crate) fn band(facts: &Facts, sample: bool) -> Option<Band> {
             "Experimental · not official"
         },
         time: facts.timing.map(Timing::short),
-        time_caption: facts.timing.map_or("no arrival estimate", Timing::caption),
+        time_caption: facts
+            .timing
+            .map_or("Arrival time unavailable", Timing::caption),
         intensity: facts
             .intensity
             .filter(|range| intensity_text(*range).is_some()),
@@ -571,7 +573,7 @@ mod tests {
         assert_eq!(quiet.title, "Shaking alert");
         assert_eq!(quiet.status, "Experimental · not official");
         assert!(quiet.time.is_none() && quiet.intensity.is_none() && quiet.revision.is_none());
-        assert_eq!(quiet.time_caption, "no arrival estimate");
+        assert_eq!(quiet.time_caption, "Arrival time unavailable");
         for (timing, figure, caption) in [
             (
                 Timing::Ahead {
