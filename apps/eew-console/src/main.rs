@@ -1624,6 +1624,10 @@ impl eframe::App for Console {
                     }
                     Some("guide") => self.guide.open_first_run(),
                     Some("guide-status") => self.guide.open_status(),
+                    Some("guide-region-night") => {
+                        self.operator.dark = true;
+                        self.guide.open_first_run_at(setup_guide::Step::Region);
+                    }
                     Some("guide-preview") if self.view == View::Watch => {
                         self.operator.monitor_test = true;
                         self.guide.open_status();

@@ -432,6 +432,93 @@ fn number(value: f64) -> String {
 }
 
 /// Draws a horizontal hairline across the available width.
+/// How much a button stands out, in the alert visual language (the GPT 6.2
+/// Astra reference boards, refined in the alert sketch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Emphasis {
+    /// A surface with a 1 px edge: every ordinary action.
+    Plain,
+    /// A 2 px ink outline, bold: the one way forward on a surface.
+    Strong,
+}
+
+/// The focus ring colour of the alert visual language.
+pub fn focus_ring() -> Color32 {
+    if NIGHT.get() {
+        Color32::from_rgb(0x5F, 0xD3, 0xE6)
+    } else {
+        Color32::from_rgb(0x0B, 0x72, 0x85)
+    }
+}
+
+/// A button in the alert visual language: 6 px corners, a hover tint and a
+/// 2 px focus ring. Plain buttons are 30 px tall unless `size` asks for more;
+/// strong ones are 38 px. A selected toggle, not a button, is what fills with
+/// the accent.
+pub fn button(
+    ui: &mut Ui,
+    label: &str,
+    emphasis: Emphasis,
+    size: egui::Vec2,
+    enabled: bool,
+) -> egui::Response {
+    let ink = paint(neutral::TEXT_PRIMARY);
+    let (text, fill, stroke, height) = match emphasis {
+        Emphasis::Plain => (
+            RichText::new(label).size(12.5).color(ink),
+            paint(neutral::SURFACE_1),
+            Stroke::new(1_f32, paint(neutral::HAIRLINE)),
+            30_f32,
+        ),
+        Emphasis::Strong => (
+            RichText::new(label).size(13.).strong().color(ink),
+            Color32::TRANSPARENT,
+            Stroke::new(2_f32, ink),
+            38_f32,
+        ),
+    };
+    let response = ui
+        .scope(|ui| {
+            ui.spacing_mut().button_padding = egui::vec2(12., 7.);
+            ui.add_enabled(
+                enabled,
+                egui::Button::new(text)
+                    .fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(6)
+                    .min_size(egui::vec2(size.x, size.y.max(height))),
+            )
+        })
+        .inner;
+    if response.hovered() && enabled {
+        ui.painter()
+            .rect_filled(response.rect, 6, translucent(neutral::TEXT_PRIMARY, 0.07));
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect.expand(2.),
+            8,
+            Stroke::new(2_f32, focus_ring()),
+            egui::StrokeKind::Outside,
+        );
+    }
+    response
+}
+
+/// A square plain button with a drawn cross, named `name` for screen readers.
+pub fn close_button(ui: &mut Ui, name: &str) -> egui::Response {
+    let response = button(ui, "", Emphasis::Plain, egui::vec2(30., 30.), true);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+    let c = response.rect.center();
+    let pen = Stroke::new(1.8_f32, paint(neutral::TEXT_PRIMARY));
+    let s = 5.;
+    ui.painter()
+        .line_segment([c + egui::vec2(-s, -s), c + egui::vec2(s, s)], pen);
+    ui.painter()
+        .line_segment([c + egui::vec2(s, -s), c + egui::vec2(-s, s)], pen);
+    response
+}
+
 pub fn rule(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), rhythm::HAIRLINE),

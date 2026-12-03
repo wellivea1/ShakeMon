@@ -15,7 +15,10 @@ use eframe::egui::{
     pos2, vec2,
 };
 
-use crate::{brand, theme};
+use crate::{
+    brand,
+    theme::{self, Emphasis},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Step {
@@ -404,8 +407,9 @@ impl Guide {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
                     .fill(theme::paint(neutral::CANVAS))
+                    .stroke(Stroke::new(1_f32, theme::paint(neutral::HAIRLINE)))
                     .inner_margin(16)
-                    .corner_radius(10)
+                    .corner_radius(8)
                     .show(ui, |ui| {
                         ui.set_width(width);
                         ui.spacing_mut().item_spacing.y = 8.;
@@ -419,7 +423,7 @@ impl Guide {
                             };
                             ui.label(RichText::new(title).size(17.).strong());
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("Close").clicked() {
+                                if theme::close_button(ui, "Close setup").clicked() {
                                     self.open = false;
                                 }
                             });
@@ -473,8 +477,7 @@ impl Guide {
                         ui.horizontal(|ui| {
                             if wizard
                                 && let Some(previous) = step.previous()
-                                && ui
-                                    .add(egui::Button::new("Back").min_size(vec2(72., 30.)))
+                                && theme::button(ui, "Back", Emphasis::Plain, vec2(72., 38.), true)
                                     .clicked()
                             {
                                 move_to = Some(previous);
@@ -485,7 +488,9 @@ impl Guide {
                                     None if self.first_run => "Finish",
                                     None => "Done",
                                 };
-                                if primary(ui, label).clicked() {
+                                if theme::button(ui, label, Emphasis::Strong, vec2(88., 38.), true)
+                                    .clicked()
+                                {
                                     if let Some(next) = step.next() {
                                         self.read_notice = true;
                                         move_to = Some(next);
@@ -513,19 +518,6 @@ fn muted(ui: &mut Ui, text: &str) {
             .size(12.5)
             .color(theme::paint(neutral::TEXT_SECONDARY)),
     );
-}
-
-/// The filled button for the step's main way forward.
-fn primary(ui: &mut Ui, label: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(
-            RichText::new(label)
-                .strong()
-                .color(theme::paint(neutral::CANVAS)),
-        )
-        .fill(theme::paint(neutral::ACCENT))
-        .min_size(vec2(88., 30.)),
-    )
 }
 
 /// Five numbered nodes on a line; a node can be clicked to go to its step.
@@ -810,8 +802,7 @@ fn item(
                 });
                 if let Some(label) = button {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        pressed = ui
-                            .add(egui::Button::new(label).min_size(vec2(72., 28.)))
+                        pressed = theme::button(ui, label, Emphasis::Plain, vec2(72., 30.), true)
                             .clicked();
                     });
                 }
@@ -1068,15 +1059,12 @@ fn status_page(ui: &mut Ui, current: &Status, action: &mut Option<Action>) -> bo
             });
         });
     if let Some(available) = current.demo {
-        let play = ui.add_enabled(
+        let play = theme::button(
+            ui,
+            "Play the recorded demo",
+            Emphasis::Plain,
+            vec2(0., 30.),
             available,
-            egui::Button::new(
-                RichText::new("Play the recorded demo")
-                    .strong()
-                    .color(theme::paint(neutral::ACCENT)),
-            )
-            .stroke(Stroke::new(1.5_f32, theme::paint(neutral::ACCENT)))
-            .min_size(vec2(0., 32.)),
         );
         if play.clicked() {
             *action = Some(Action::PlayDemo);
@@ -1110,11 +1098,14 @@ fn status_page(ui: &mut Ui, current: &Status, action: &mut Option<Action>) -> bo
     .id_salt("setup advanced")
     .show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            again = ui.button("Go through setup again").clicked();
-            if ui.button("Default view…").clicked() {
+            let plain = |ui: &mut Ui, label| {
+                theme::button(ui, label, Emphasis::Plain, vec2(0., 30.), true).clicked()
+            };
+            again = plain(ui, "Go through setup again");
+            if plain(ui, "Default view…") {
                 *action = Some(Action::DefaultView);
             }
-            if ui.button("Developer review…").clicked() {
+            if plain(ui, "Developer review…") {
                 *action = Some(Action::DeveloperReview);
             }
         });
@@ -1156,7 +1147,7 @@ fn status_row(ui: &mut Ui, row: &Row, live: bool, action: &mut Option<Action>) {
         );
         if let Some((label, chosen)) = row.action {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let response = ui.add(egui::Button::new(label).min_size(vec2(72., 26.)));
+                let response = theme::button(ui, label, Emphasis::Plain, vec2(72., 30.), true);
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, true, chosen.spoken(label))
                 });
