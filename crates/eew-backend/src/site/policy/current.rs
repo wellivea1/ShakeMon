@@ -9,7 +9,7 @@ use eew_core::{
     DecisionLifecycleRecord, DecisionPolicyClass, DecisionTargetRef,
 };
 use eew_domain::{ContentHash, MonotonicTimestamp};
-use eew_protocol::{MonitoredSite, OpaqueId, ProductEnvelope, Revision};
+use eew_protocol::{MonitoredSite, OpaqueId, ProductEnvelope, Revision, SitePersistencePolicy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
@@ -18,6 +18,20 @@ use super::HostObservedPolicy;
 
 pub const SCHEMA: &str = "eew.backend-decision.current-site/1";
 pub const PRODUCT_ID: &str = "site-policy.current";
+/// The experimental observed-PGA profile offered to installed private sites.
+pub const INSTALLED_OBSERVED_PROFILE: &str = "shakemon.experimental.pga-mmi5";
+
+/// An explicit profile always takes precedence. The installed default may
+/// bind an unassigned saved site, preserving its exact revision and hash.
+pub(crate) fn matches_observed_profile(site: &MonitoredSite, profile: &str) -> bool {
+    site.local_decision_profile_id.as_ref().map_or_else(
+        || {
+            site.persistence == SitePersistencePolicy::LocalFile
+                && profile == INSTALLED_OBSERVED_PROFILE
+        },
+        |configured| configured.as_str() == profile,
+    )
+}
 /// The opaque, persisted registry identity for the matching private policy target.
 pub const WATCH_REGISTRY_LINEAGE: &str = "site.registry.identity";
 const PENDING_CUTS: usize = 8;
@@ -108,10 +122,7 @@ impl CurrentSiteDecision {
         (site.active
             && site.site_id == self.site_id
             && site.revision == self.site_revision
-            && site
-                .local_decision_profile_id
-                .as_ref()
-                .is_some_and(|id| id.as_str() == self.profile_id)
+            && matches_observed_profile(site, &self.profile_id)
             && snapshot_sha256 == self.site_snapshot_sha256)
             .then_some(DecisionTargetRef {
                 identity_sha256,

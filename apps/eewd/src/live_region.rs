@@ -100,7 +100,6 @@ const RETAINED_RUNS: u64 = 6;
 const JOURNAL_EPOCHS: u64 = 8;
 /// The journal segment size the daemon is started with (`--regional-journal-segment-bytes`).
 pub const JOURNAL_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
-const POLICY_ID: &str = "shakemon.experimental.pga-mmi5";
 const MAX_STATIONXML_BYTES: usize = 16 * 1024 * 1024;
 
 /// What `prepare` and `write` produced.
@@ -264,7 +263,7 @@ fn policy(region: &Region) -> Value {
             "location_source": "manual", "acquired_utc": time, "persistence": "session_only",
             "privacy": "private_local_exact", "active": true, "created_utc": time,
             "updated_utc": time},
-        "policy": {"profiles": [{"policy_id": POLICY_ID, "policy_class": "human",
+        "policy": {"profiles": [{"policy_id": eew_backend::site::policy::current::INSTALLED_OBSERVED_PROFILE, "policy_class": "human",
             "measure": "pga", "rule": {"kind": "observed_finite_window"},
             "levels": [{"ordinal": 1, "issue_score": 0.39, "retain_score": 0.30}],
             "maximum_lease_nanos": 10_000_000_000_u64}]},

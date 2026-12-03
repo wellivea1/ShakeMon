@@ -630,6 +630,7 @@ pub(crate) async fn run_rolling_regional_monitor(
     site_registry_path: Option<PathBuf>,
     signing_key: Option<PathBuf>,
     installed_stop_file: Option<PathBuf>,
+    serve_during_preparation: bool,
 ) -> Result<()> {
     use eewd::development_regional::RegionalRunAdmission;
     anyhow::ensure!(
@@ -705,18 +706,28 @@ pub(crate) async fn run_rolling_regional_monitor(
     });
     let stop_requested = operator_stop(installed_stop_file.as_deref());
     tokio::pin!(stop_requested);
-    let first = tokio::select! {
-        ready = async {
-            let Some(ready) = successors.recv().await else {
-                return Ok::<_, anyhow::Error>(None);
-            };
-            ready.ready().await.map(Some)
-        } => ready,
-        stopped = &mut stop_requested => stopped.map(|()| None),
+    let first = if serve_during_preparation {
+        // The installed client can inspect its saved local state while
+        // response preparation runs. Live products still require the full
+        // admission path, and replay is not enabled on this owner.
+        Ok(None)
+    } else {
+        tokio::select! {
+            ready = async {
+                let Some(ready) = successors.recv().await else {
+                    return Ok::<_, anyhow::Error>(None);
+                };
+                ready.ready().await.map(Some)
+            } => ready,
+            stopped = &mut stop_requested => stopped.map(|()| None),
+        }
     };
     let outcome = match first {
-        Ok(Some(ready)) => {
-            ready.attach(&mut service, false)?;
+        Ok(ready) if ready.is_some() || serve_during_preparation => {
+            let mut attached = ready.is_some();
+            if let Some(ready) = ready {
+                ready.attach(&mut service, false)?;
+            }
             let (execution, mut owner) = ExecutionHandle::spawn(service);
             let follower = site_sender.map(|sender| follow_saved_site(execution.clone(), sender));
             let mut owner_finished = false;
@@ -728,11 +739,15 @@ pub(crate) async fn run_rolling_regional_monitor(
                     while let Some(ready) = successors.recv().await {
                         match ready.ready().await {
                             Ok(views) => {
-                                if let Err(error) = execution
-                                    .change(move |service| views.attach(service, true))
+                                let replace = attached;
+                                match execution
+                                    .change(move |service| views.attach(service, replace))
                                     .await
                                 {
-                                    tracing::warn!(%error, "rolling successor views were not attached");
+                                    Ok(()) => attached = true,
+                                    Err(error) => {
+                                        tracing::warn!(%error, "rolling successor views were not attached")
+                                    }
                                 }
                             }
                             Err(error) => {
@@ -775,7 +790,7 @@ pub(crate) async fn run_rolling_regional_monitor(
                 outcome.and(drain_execution_owner(execution, owner).await)
             }
         }
-        Ok(None) => Ok(()),
+        Ok(_) => Ok(()),
         Err(error) => Err(error),
     };
     stop.send_replace(true);

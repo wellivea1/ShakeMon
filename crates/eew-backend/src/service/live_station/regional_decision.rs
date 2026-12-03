@@ -11,7 +11,7 @@ use crate::{
     site::policy::current::{
         CurrentSiteDecision, CurrentSiteDecisionStatus as Status, DirectMotionParent, PRODUCT_ID,
         RegionalDecisionReceiver, SCHEMA, UnavailableReason as Reason, WATCH_REGISTRY_LINEAGE,
-        below_issue_threshold,
+        below_issue_threshold, matches_observed_profile,
     },
 };
 
@@ -145,11 +145,7 @@ impl BackendService {
         let matches_site = !self.sites.recovery_required()
             && self.sites.get(&owner.site.site_id) == Some(&owner.site)
             && owner.site.active
-            && owner
-                .site
-                .local_decision_profile_id
-                .as_ref()
-                .is_some_and(|id| id.as_str() == owner.profile_id);
+            && matches_observed_profile(&owner.site, &owner.profile_id);
         let status = if matches_site {
             current_status(owner, nowcast, store, now)
         } else {

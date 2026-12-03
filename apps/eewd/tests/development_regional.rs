@@ -9649,9 +9649,17 @@ async fn a_rolling_served_daemon_pins_the_saved_registry_site_into_its_run()
     )?;
     grid["maximum_cell_comparisons"] = json!(100_000);
     config["verified_direct_motion"] = grid;
-    // The base policy evaluates an authored session-only site; the run must
-    // evaluate the saved one instead.
-    config["verified_observed_policy"] = host_policy::policy_selection(root.path())?;
+    // The base policy has a placeholder. An ordinary saved location lacks
+    // an explicit policy choice and uses the installed observed profile.
+    use eew_backend::site::policy::current::{
+        INSTALLED_OBSERVED_PROFILE, SCHEMA, WATCH_REGISTRY_LINEAGE,
+    };
+    host_policy::policy_selection(root.path())?;
+    let mut base_policy: Value =
+        serde_json::from_slice(&fs::read(root.path().join("policy.json"))?)?;
+    base_policy["policy"]["profiles"][0]["policy_id"] = json!(INSTALLED_OBSERVED_PROFILE);
+    base_policy["site"]["local_decision_profile_id"] = json!(INSTALLED_OBSERVED_PROFILE);
+    config["verified_observed_policy"] = write_selection(root.path(), "policy", &base_policy)?;
     fs::write(&path, serde_json::to_vec(&config)?)?;
 
     replace_profile_limits(
@@ -9670,10 +9678,9 @@ async fn a_rolling_served_daemon_pins_the_saved_registry_site_into_its_run()
     let registry = root.path().join("sites.json");
     fs::write(
         &registry,
-        serde_json::to_vec(
-            &json!({"schema_version": eew_backend::site::SITE_REGISTRY_SCHEMA,
-            "next_site_number": 2, "sites": [saved]}),
-        )?,
+        serde_json::to_vec(&json!({"schema_version": "eew.monitored-site-registry/2",
+            "registry_identity": "a5".repeat(32),
+            "next_site_number": 2, "sites": [saved]}))?,
     )?;
     let rolling_root = root.path().join("rolling");
     let rolling = root.path().join("rolling.json");
@@ -9774,6 +9781,48 @@ async fn a_rolling_served_daemon_pins_the_saved_registry_site_into_its_run()
     assert_eq!(pinned["site"], saved);
     let base: Value = serde_json::from_slice(&fs::read(root.path().join("policy.json"))?)?;
     assert_eq!(pinned["policy"], base["policy"]);
+    let bound_default = |product: &eew_protocol::ProductEnvelope, revision: u64| {
+        product.payload_schema_version == SCHEMA
+            && product.payload["site_revision"] == revision
+            && product.payload["profile_id"] == INSTALLED_OBSERVED_PROFILE
+            && product.payload["status"]["reason"] != "registry_mismatch"
+            && product
+                .lineage
+                .iter()
+                .any(|item| item.id.as_str() == WATCH_REGISTRY_LINEAGE)
+    };
+    if !initial
+        .products
+        .iter()
+        .any(|product| bound_default(product, 1))
+    {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                match read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await? {
+                    LogicalMessage::Delta(delta)
+                        if delta
+                            .changes
+                            .iter()
+                            .any(|change| bound_default(&change.product, 1)) =>
+                    {
+                        break;
+                    }
+                    LogicalMessage::Snapshot(snapshot)
+                        if snapshot
+                            .products
+                            .iter()
+                            .any(|product| bound_default(product, 1)) =>
+                    {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await??;
+    }
+
     let generated_utc = ProtocolTimestamp::from_utc(SystemClock::new().now()?.utc.utc());
     let command = Command {
         schema_version: eew_protocol::COMMAND_SCHEMA.to_owned(),
@@ -9844,6 +9893,37 @@ async fn a_rolling_served_daemon_pins_the_saved_registry_site_into_its_run()
     })
     .await??;
     assert_eq!(next.service_instance_id, initial.service_instance_id);
+    if !next
+        .products
+        .iter()
+        .any(|product| bound_default(product, 2))
+    {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                match read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await? {
+                    LogicalMessage::Delta(delta)
+                        if delta
+                            .changes
+                            .iter()
+                            .any(|change| bound_default(&change.product, 2)) =>
+                    {
+                        break;
+                    }
+                    LogicalMessage::Snapshot(snapshot)
+                        if snapshot
+                            .products
+                            .iter()
+                            .any(|product| bound_default(product, 2)) =>
+                    {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await??;
+    }
     let pinned_next: Value = serde_json::from_slice(&fs::read(
         rolling_root.join("runs/000001/observed-policy.json"),
     )?)?;

@@ -380,7 +380,11 @@ impl FeedStartup {
                 "Live setup status unavailable",
                 "The local launcher did not provide current setup status.",
             ),
-            Self::Live | Self::Unmanaged => return None,
+            Self::Live => (
+                "Preparing live station processing",
+                "Checking station responses before live data is available.",
+            ),
+            Self::Unmanaged => return None,
         })
     }
 
