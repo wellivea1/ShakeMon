@@ -16,6 +16,7 @@ use eew_backend::{
         count_window::{ClosedPrefix, CompletedBatch},
         monitor::Subscription,
         nowcast::RegionalNowcastReceiver,
+        vertical_motion,
         view::{Channel, Health, InputMode, RegionalCountLane, SCHEMA, View},
     },
     site::{arrival::RegionalSiteArrivalsReceiver, policy::current::RegionalDecisionReceiver},
@@ -263,6 +264,7 @@ impl StationViewRequest {
             products: Arc::from([]),
             active_transport_session: None,
             count_lane: None,
+            vertical_motion: None,
             waveform_support: Vec::new(),
         }));
         let (waveforms, retain_products) = match &mut self.scope {
@@ -372,6 +374,33 @@ impl Publisher {
                 last_completed: None,
                 latest_closed_prefix: None,
             });
+            true
+        });
+    }
+
+    /// Declares the station's vertical-only lane with its initial snapshot,
+    /// so its source never appears mid-session.
+    pub(super) fn enable_vertical_motion(&self, lane: vertical_motion::Lane) {
+        let observed = self.views.borrow().health.observed;
+        self.update(observed, |view| {
+            view.vertical_motion = Some(lane);
+            true
+        });
+    }
+
+    /// Replaces the lane snapshot after its windows were journaled.
+    pub(super) fn vertical_motion(&self, lane: vertical_motion::Lane) {
+        let observed = self.views.borrow().health.observed;
+        self.update(observed, |view| {
+            if view.vertical_motion.as_ref() == Some(&lane)
+                || view
+                    .vertical_motion
+                    .as_ref()
+                    .is_some_and(|current| current.canonical_source != lane.canonical_source)
+            {
+                return false;
+            }
+            view.vertical_motion = Some(lane);
             true
         });
     }

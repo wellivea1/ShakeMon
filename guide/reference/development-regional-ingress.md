@@ -207,6 +207,42 @@ residual can cross the unselected threshold. Treat candidates from this
 option as unadjudicated research output; thresholds remain unselected and the
 option is not a promoted detector change.
 
+## Declared vertical-only motion
+
+A station with only a vertical channel can publish vertical PGA and PGV through
+`verified_vertical_motion` (ADR-0114 stage 1b). Name each station's vertical
+source, its response correction (`compensated_anchor_v5` or
+`nyquist_regularized_v6`) and its single-channel release. Subscribe to the exact
+source on the selected connection. A station is either a declared triplet or a
+declared vertical-only station, never both.
+
+```json
+{
+  "verified_vertical_motion": {
+    "stations": [
+      {
+        "source": "FDSN:CI_PASC_00_H_H_Z",
+        "response": "nyquist_regularized_v6",
+        "release": "complete_channel_or_deadline",
+        "maximum_wait_nanos": 5000000000
+      }
+    ]
+  }
+}
+```
+
+The lane runs the shared detector-input front end on the declared channel and
+reads its response-corrected, resampled samples directly. Admitted StationXML
+geometry must be vertical; the channel code is never trusted for direction.
+Each result is labelled `vertical_only`. Vertical motion understates horizontal
+shaking, so no intensity, site decision, source or warning uses it.
+
+`vertical_motion_update` journal rows carry each new window's grid, peaks,
+availability reasons and reference capture record before the station view shows
+them. A pipeline failure stops the lane, is journaled once and stays visible
+until the station resets. Station explorer shows the newest window and counters
+while the station is connected and withholds them when the link is lost.
+
 ## Independent observed station motion
 
 Select `--regional-station-motion --regional-working-state` to journal
@@ -1227,3 +1263,99 @@ For read-only inspection in the reference console, set `EEW_BACKEND_ENDPOINT`
 to the relay's local endpoint and run `eew-console --trusted-backend-key
 PUBLIC_KEY_HEX`. Local decision details retain the recorded actions and
 indicate whether the final cut confirmed upstream closure or loss.
+
+## Rolling local successors
+
+`eewd --development-regional DESCRIPTOR --regional-rolling ROLLING.json` runs one
+finite regional run after another (ADR-0116). When a run stops at its own bounds,
+the next run starts from it as a pinned, finalized predecessor. With
+`--regional-working-state` the station frontiers carry over; without it each run
+starts cold. Each successor gets freshly written profiles that differ from the
+base only in their run directory.
+
+```json
+{
+  "root": "D:/ShakeMon/rolling",
+  "public_source_terms": ["earthscope-public-seedlink"],
+  "retained_runs": 3,
+  "failure_backoff_millis": 30000
+}
+```
+
+Only profiles whose recorded `source_terms_id` appears in
+`public_source_terms` may roll. The list is the operator's declaration that
+those terms allow unattended public use; the daemon never infers it. Signed
+capture successors in the descriptor are refused. The base profiles need an
+absolute data directory.
+
+Everything lives under `root`. Each run has its own `runs/NNNNNN` folder with
+its descriptor, profiles, capture and journal. The run's result is written as
+`rolling-result.json` in the first connection's run directory, where predecessor
+recovery reads it. Finished runs are kept as a ring of `retained_runs` (at least
+two, so the current predecessor always survives); older run folders are deleted
+whole, oldest first. `rolling-ledger.jsonl` records every start, predecessor
+pin, finish, deletion with its result hash and size, and supervisor stop, and is
+synced before the next step.
+
+A run that fails is never pinned: after `failure_backoff_millis` the next run
+starts cold. An authority failure or a refused run stops the supervisor. On
+restart the supervisor continues the sequence from the ledger and pins the last
+run only if it finished cleanly and its result is unchanged.
+
+Each run boundary is a cold start, so the gap between runs is recorded by the
+runs themselves; provider sequence resume across runs is not restored.
+
+Add `--serve --regional-station-monitor` to serve the console across the
+runs. The first run's station monitor, regional source, direct-motion and site
+decision views attach before serving starts. Each successor's views replace
+them at a new stream epoch in the same service, so a connected console receives
+a fresh snapshot rather than the finished run's state. A successor whose views
+fail to start or attach leaves the finished run's last state in place and is
+logged. `--regional-station-view` cannot be combined with rolling. Starting a
+rolling session from the installed launcher is a later ADR-0115 step.
+
+### Default live region setup
+
+`eewd --prepare-live-region southern-california --live-root DIR` writes the
+default live setup for a region (ADR-0115). It sends one bounded HTTPS request
+to EarthScope's FDSN station service for the 45 CI stations that streamed in
+real time inside the region on 2026-12-01 (HN channels, blank location,
+response level). It admits the document with the EarthScope StationXML profile
+and keeps only stations with all three HN components; the first run kept 44
+and left out PASC. Under `DIR/base` it writes the pinned `stations.xml`, one
+profile per station (SeedLink 4 over TLS to `rtserve.earthscope.org:18500`,
+5-minute runs, three reconnect attempts, the development caps), a 25 × 31 cell
+shaking grid at 0.2° and an experimental PGA site policy (issue 0.39 m/s²,
+retain 0.30 m/s², 10 s lease, unselected), and `regional.json`. `DIR/rolling.json`
+keeps 12 runs and follows the saved site. Start the daemon with `--serve
+--development-regional DIR/base/regional.json --regional-rolling DIR/rolling.json
+--regional-station-monitor --regional-working-state --regional-station-motion
+--regional-journal-segment-bytes 8388608 --site-registry SITES`.
+
+This setup cannot yet run continuously. A live check on 2026-12-03 ingested
+all 44 stations and served the console, but the station journal grew about
+3 MB/s and reached its capacity in 22 s, which stops the run and the rolling
+supervisor. Gzip segments raise the bound to 256 MiB of decoded events per
+run; the rotating compact journal needs a checkpoint that serving refuses.
+The launcher does not start this setup yet.
+
+### Following the saved site
+
+With `"follow_saved_site": true` in the rolling configuration and a serving
+daemon with `--site-registry`, each run evaluates the user's saved site
+(ADR-0117). The saved site is the most recently updated active site kept in
+the local registry file; a session-only site is never written to disk. At each
+run start the supervisor copies the base descriptor's `verified_observed_policy`
+file, replaces its `site` with that saved site, writes it as
+`observed-policy.json` in the run folder and pins its SHA-256 in the run's
+descriptor. With no saved site, or one bound to a different decision profile,
+the run has no site policy and the console keeps saying alerts are not running.
+
+The daemon reads the registry once a second. When the saved site changes, the
+current run stops cleanly and its successor pins the new site, but never sooner
+than `minimum_site_rotation_millis` (default 60000, between 1000 and 3600000)
+after the run started, so repeated edits cannot burst reconnects. The ledger
+records each run's pinned site as identity, revision and policy digest, and
+each rotation as a `site_rotation` row; coordinates stay in the run folder and
+are deleted with it by the retention ring. Following needs `--serve`; without
+it the supervisor refuses to start.

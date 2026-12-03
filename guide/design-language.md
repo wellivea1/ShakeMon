@@ -4,20 +4,21 @@
 
 The personal layout must work as a complete monitoring view. A person can remain on the map through a decision update, a loss of connection and recovery. Station explorer and Network monitor make the contributing station data and event history inspectable. [Parity acceptance criteria](operator-parity.md#how-to-test-the-milestone)
 
-On first launch, geography fills the client area. One card at the lower left identifies the source, the connection or alert state, and the **Details** command. A disconnected service reads **Alert status unavailable**. The card shows **Insufficient input** when the monitored routes have no current verified receipts.
-It shows **Policy unavailable** when a current applicable site policy result is missing.
+On first launch, geography fills the client area. One card at the lower left identifies the source, the connection or alert state, and the **Details** command. A disconnected service reads **Alert status unavailable**. In live mode the card shows preparation and connection progress, then the count of stations with current verified receipts. It states when the feed is delayed or when the current site assessment is unavailable.
 A recorded policy preview can show **Site evaluated below threshold** for the exact selected site,
-profile and replay cut.
+profile and replay cut. A current site alert or an explicit preview replaces the quiet card with a single full-width top band. Ending the alert or its preview restores the card. The band gives the admitted timing range, shaking evidence and decision revision when available. A sample carries its own label. Keep urgency colors on the band and use the window palette for the quiet state.
 
 ## First launch and startup layout
 
 The setup sheet opens over the real map, at the upper right. A personal user can choose **Use map + alert now** and finish in one click. For a different layout, select a row, choose **Continue**, review the arrangement and choose **Save and open**.
 
+**Set up monitoring…** opens the regional feed, private location, display preview and status settings. The step name and position share one line. Keep the footer visible above the map card on compact windows. Use standard window controls, a single accent-filled primary action and aligned property rows. Provider terms, metadata, attribution and a copyable address belong beside the feed. The feed preference and the current receipt state are separate values.
+
 ![Native first launch at 640 × 420. The three starting layouts sit above the separate alert card.](images/first-launch.png)
 
 | Starting layout | What opens | How to find more |
 | --- | --- | --- |
-| **Map + alert** · Personal | A full-window map with one alert card at the lower left. The command strip, station marks, trace dock and inspectors start closed. | **Details** shows the local service, data source, in-app output and any local presentations. The user can preview the card here. **Workspaces and map layers** reveals station traces, science layers, recordings and the full directory. |
+| **Map + alert** · Personal | A full-window map with station markers, available events and shaking, and one alert card at the lower left. The command strip, trace dock and inspectors start closed. | **Details** shows the local service, data source, in-app output and any local presentations. The user can preview the card here. **Workspaces and map layers** provides layer toggles, recordings and the full workspace directory. |
 | **Station explorer** · Citizen scientist | **Station array** gives synchronized traces most of the width. The station list sits to the left on wide windows. Narrow windows give the available space to traces. | Change the time window or component in the array, choose a station, or follow a channel into **Waveforms**. A session without waveform channels offers **Open recording…** when the service accepts recordings. |
 | **Network monitor** · Professional | The analysis **Map** opens with linked station traces. With at least 900 logical points of map-pane width the trace dock sits beside the map. It moves below on narrower maps and yields to the map when the pane is too short. | Inspect a station, open an original field from **Events**, or use the workspace chooser. When a source publishes observations alone, the dock lists those readings. Open the property inspector when its detail is needed. |
 
@@ -46,7 +47,7 @@ Every expanded workspace offers a direct return to **Map + alert**. The workspac
 
 ## Cartography
 
-Terrain and water establish orientation. Roads, labels and scientific marks use the same latitude/longitude transform as the terrain. Global context loads offline. Finer western US, South Bay and Japan context appears within its documented extent. The opening South Bay view is a navigation default in the absence of published locations.
+Relief establishes orientation behind the scientific layers. The native map filters the geographic relief at the physical display resolution. At regional and closer zooms, shorelines, lakes and islands follow geographic polygons. Finer relief is packaged for the western US, Southern California and the South Bay, metropolitan and southeastern France, Japan and Ogasawara. Beyond useful source detail the relief contrast tapers. Roads, places, stations, native intensity cells and water stay registered to the same camera. The opening South Bay view is a navigation default in the absence of published locations. [Sources and resolution](../assets/map-context/operator/README.md)
 
 Paint terrain first, then the scientific surface, then geographic linework, source and station marks, and labels. Reserve screen space for selected marks before placing town names. The night palette changes terrain and label contrast while preserving each mark’s meaning. The analysis toolbar owns zoom, fit and layer controls. The map edge holds the distance scale and a key for the displayed field.
 
@@ -65,6 +66,7 @@ A published regular grid draws **one value per native cell**. Missing or unsuppo
 | Partial or missing | A half fill identifies partial coverage. An interior horizontal bar identifies a known gap on every offered component. Missing viewport information remains unknown. |
 | Stale receipt | Small clock beside the station. This uses acquisition freshness and remains independent of sample coverage. |
 | Selection | Four open corner brackets. Preserve the mark and its data state inside them. |
+| Saved location | Cased circular pin and a separate label on the active palette's map background color. The label shifts left near the right edge. |
 | External origin | Hollow diamond with a centre dot and the catalog authority. |
 | Local source and observed motion | Use a source target for the published origin and a station-anchored measurement mark for observed motion. Show quantity, units, time and source on inspection. |
 
@@ -75,6 +77,8 @@ Station marks retain their screen size as the map zooms. Hover opens a short, ge
 Order named vertical, north and east components consistently. Preserve numbered and nonstandard channel identities. Min/max envelopes keep the extremes of the returned raw counts. A reduced envelope fills its original, equal-time bins up to each reported gap. Earlier payloads without bin geometry retain their timestamped extrema. Use a continuous stroke only across observed coverage. A gap breaks the trace. The cursor is a thin warm line. Independent lane scales carry numerical bounds and units. Amplitude ranges sit in each channel header, outside its sample area. A station column has a geographic locator, common UTC limits, and its own gutter. Pagination appears when the next group of stations is available. Each view identifies its time basis. Sample UTC, replay elapsed time and host receipt time must remain distinguishable.
 
 Alert severity, revisions, cancellation, expiry, and feed degradation carry text as well as color. Catalog origins use their own mark and authority label. The Alerts workspace offers an isolated display preview for issue, update, cancellation, expiry and disconnection. Live-shadow views identify unqualified clocks. Where delivery or a result is unavailable, the corresponding surface remains reachable and explains its state in one line.
+
+![Native display test at 640 × 420. The top band identifies a simulated alert and its timing and intensity ranges.](images/watch-alert-preview.png)
 
 ## Controls and typography
 

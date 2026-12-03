@@ -587,6 +587,29 @@ impl DetectorInputPipeline {
         Ok(Self::with_assembler(config, assembler))
     }
 
+    /// Uses the same bounded stages for one explicitly declared vertical-only
+    /// group (ADR-0114).
+    ///
+    /// The assembler treats one admitted vertical as the complete component
+    /// set; health, response correction and resampling then run unchanged.
+    /// Orientation and coherence still run and report the single component as
+    /// incomplete, so no canonical axis is fabricated; vertical-only consumers
+    /// read the resampled channel. The caller admits only the declared source.
+    pub fn with_declared_vertical_wait(
+        config: DetectorInputPipelineConfig,
+        vertical: &crate::DeclaredVerticalChannel,
+        release: crate::VerticalRelease,
+        wait_nanos: u64,
+    ) -> Result<Self, ComponentAssemblyError> {
+        let assembler = ComponentAssembler::with_declared_vertical_coverage_wait(
+            config.component_assembly(),
+            vertical,
+            release,
+            wait_nanos,
+        )?;
+        Ok(Self::with_assembler(config, assembler))
+    }
+
     fn with_assembler(config: DetectorInputPipelineConfig, assembler: ComponentAssembler) -> Self {
         Self {
             assembler,

@@ -21,16 +21,19 @@ pub(crate) mod raw_epochs;
 #[cfg(test)]
 #[path = "../tests/common/regional.rs"]
 mod regional_fixture;
+pub mod rolling;
 mod shadow;
 mod source;
 mod source_archive;
 mod standby;
 mod station_view;
 mod vertical_counts;
+mod vertical_motion;
 pub use predecessor::PredecessorInput;
+pub use rolling::{RollingConfig, RollingRunOptions, run_rolling, run_rolling_with};
 pub use source::SourceSignature;
 pub use source_archive::inspect_regional_event_archive;
-pub use station_view::StationViewRequest;
+pub use station_view::{RegionalSourceViews, StationViewRequest};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -129,6 +132,8 @@ pub struct RegionalConfig {
     #[serde(default)]
     verified_vertical_counts: Option<vertical_counts::Selection>,
     #[serde(default)]
+    verified_vertical_motion: Option<vertical_motion::Selection>,
+    #[serde(default)]
     verified_journal_encoding: journal_segments::Encoding,
     #[serde(default)]
     verified_journal_maximum_epochs: Option<u8>,
@@ -162,6 +167,16 @@ impl RegionalConfig {
         self.verified_vertical_counts
             .as_ref()
             .map(|selection| selection.resolve(self.format))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    fn vertical_motion_sources(
+        &self,
+    ) -> Result<BTreeMap<SeedLinkStationKey, vertical_motion::ResolvedSource>> {
+        self.verified_vertical_motion
+            .as_ref()
+            .map(vertical_motion::Selection::resolve)
             .transpose()
             .map(Option::unwrap_or_default)
     }
@@ -938,6 +953,7 @@ struct StationWorker {
     working_retirement: bool,
     station_motion: bool,
     vertical_counts: Option<Box<vertical_counts::Lane>>,
+    vertical_motion: Option<Box<vertical_motion::Lane>>,
     direct_motion: Option<nowcast::Dispatch>,
     source: Option<source::Dispatch>,
     source_local_magnitude: bool,
@@ -1042,6 +1058,7 @@ impl StationWorker {
         // Journal admission happens after this snapshot is attached to the row.
         if let Some(station) = snapshot.as_object_mut() {
             station.remove("qualified_vertical_counts");
+            station.remove("vertical_motion");
         }
         if self.station_motion {
             if let Some(station) = snapshot.as_object_mut() {
@@ -1299,6 +1316,12 @@ impl StationWorker {
                 event["qualified_vertical_counts"] = lane.reset(self.selected != previous);
                 if let Some(view) = &self.view {
                     view.clear_count_window();
+                }
+            }
+            if let Some(lane) = &mut self.vertical_motion {
+                event["vertical_motion"] = lane.reset()?;
+                if let Some(view) = &self.view {
+                    view.vertical_motion(lane.snapshot()?);
                 }
             }
         }
@@ -1625,6 +1648,15 @@ impl StationWorker {
             closed_prefix = update.closed_prefix;
             self.publish_count_window(update.window, generation);
         }
+        if delivery.connection == self.selected
+            && self.generation.load(Ordering::Acquire) == generation
+            && let Some(lane) = &mut self.vertical_motion
+        {
+            let windows = lane.ingest(&record, self.clock.as_ref());
+            if !self.emit_vertical_motion(&windows, generation, false)? {
+                return Ok(());
+            }
+        }
         let update =
             self.runtime
                 .ingest(&delivery.connection, record.clone(), self.clock.as_ref())?;
@@ -1768,6 +1800,12 @@ impl StationWorker {
                 self.publish_count_window(update.window, fenced);
             }
         }
+        if let Some(lane) = &mut self.vertical_motion {
+            let windows = lane.advance(self.clock.as_ref(), finish);
+            if !self.emit_vertical_motion(&windows, fenced, finish)? {
+                return Ok(());
+            }
+        }
         let updates = self.runtime.advance(self.clock.as_ref(), finish)?;
         if self.generation.load(Ordering::Acquire) != fenced {
             self.counters.stale_generation_withheld += 1;
@@ -1841,6 +1879,9 @@ impl StationWorker {
     fn summary(&mut self) -> Value {
         self.counters.queue_drops = self.queue_drops.load(Ordering::Acquire);
         let mut summary = json!({"network":self.key.network(), "station":self.key.station(), "selected_connection":self.selected, "counters":self.counters, "runtime":self.runtime.summaries().pop()});
+        if let Some(lane) = &self.vertical_motion {
+            summary["vertical_motion"] = lane.summary();
+        }
         if let Some(lane) = &self.vertical_counts {
             summary["qualified_vertical_counts"] = lane.summary();
         }
@@ -1869,6 +1910,48 @@ impl StationWorker {
             }
         }
         summary
+    }
+
+    /// Journals new vertical-only windows, or a first lane failure, before the
+    /// view shows them. Returns false when processing must stop for this call.
+    fn emit_vertical_motion(
+        &mut self,
+        windows: &[eew_core::VerticalMotionWindow],
+        generation: u64,
+        finished: bool,
+    ) -> Result<bool> {
+        let Some(lane) = &mut self.vertical_motion else {
+            return Ok(true);
+        };
+        let newly_failed = lane.take_new_failure();
+        if windows.is_empty() && !newly_failed {
+            return Ok(true);
+        }
+        if self.generation.load(Ordering::Acquire) != generation {
+            self.reset_if_needed()?;
+            return Ok(false);
+        }
+        if self.authority.failure().is_some() {
+            return Ok(false);
+        }
+        let Some(lane) = &self.vertical_motion else {
+            return Ok(true);
+        };
+        let admitted = self
+            .journal
+            .try_emit(json!({"record_type":"vertical_motion_update",
+            "network":self.key.network(),"station":self.key.station(),
+            "connection":self.selected,"generation":self.observed_generation,"finished":finished,
+            "canonical_source":lane.source(),"component_basis":"vertical_only",
+            "windows":vertical_motion::Lane::journal(windows)?,
+            "failure":lane.summary()["failure"],"warning_capability":false}));
+        if !admitted || self.authority.failure().is_some() {
+            return Ok(false);
+        }
+        if let Some(view) = &self.view {
+            view.vertical_motion(lane.snapshot()?);
+        }
+        Ok(true)
     }
 
     fn publish_count_window(&self, change: vertical_counts::WindowChange, generation: u64) {
@@ -2229,6 +2312,11 @@ fn prepare(
     }
     let mut triplets = config.triplets()?;
     let mut vertical_sources = config.vertical_count_sources()?;
+    let mut motion_sources = config.vertical_motion_sources()?;
+    ensure!(
+        motion_sources.keys().all(|key| !triplets.contains_key(key)),
+        "a station is either a declared triplet or a declared vertical-only station"
+    );
     let mut assignments = BTreeSet::new();
     for station in &config.stations {
         let key = SeedLinkStationKey::new(&station.network, &station.station)?;
@@ -2254,7 +2342,14 @@ fn prepare(
         if let Some(selection) = vertical_sources.remove(&key) {
             vertical_counts::check_subscription(selection.source, subscription.selectors())?;
         }
+        if let Some(selection) = motion_sources.remove(&key) {
+            vertical_motion::check_subscription(&selection.source, subscription.selectors())?;
+        }
     }
+    ensure!(
+        motion_sources.is_empty(),
+        "declared vertical-only motion station is unassigned"
+    );
     ensure!(
         triplets.is_empty(),
         "declared physical triplet station is unassigned"
@@ -2868,6 +2963,7 @@ pub async fn run_with_admission(
         "verified regional vertical counts require native working-state mode"
     );
     let vertical_sources = config.vertical_count_sources()?;
+    let motion_sources = config.vertical_motion_sources()?;
     let triplets = config.triplets()?;
     let has_verified_triplets = !triplets.is_empty();
     let mut handoff_channels = configure_grant_handoffs(&config, &triplets)?;
@@ -3306,6 +3402,9 @@ pub async fn run_with_admission(
     if let Some(preparation) = &response_preparation {
         header["station_response_preparation"] = preparation.clone();
     }
+    if let Some(selection) = &config.verified_vertical_motion {
+        header["verified_vertical_motion"] = json!(selection);
+    }
     if let Some(selection) = &config.verified_vertical_counts {
         header["verified_vertical_counts"] = json!(selection);
     }
@@ -3592,6 +3691,15 @@ pub async fn run_with_admission(
                 .insert(wire.clone(), route);
         }
         let activity = Arc::new(StationActivity::new());
+        let motion_lane = motion_sources
+            .get(&key)
+            .cloned()
+            .map(vertical_motion::Lane::new)
+            .transpose()?
+            .map(Box::new);
+        if let (Some(lane), Some(view)) = (&motion_lane, &view) {
+            view.enable_vertical_motion(lane.snapshot()?);
+        }
         let count_lane = vertical_sources
             .get(&key)
             .map(|&selection| {
@@ -3635,6 +3743,7 @@ pub async fn run_with_admission(
             working_retirement,
             station_motion: options.station_motion,
             vertical_counts: count_lane,
+            vertical_motion: motion_lane,
             direct_motion: regional_direct.as_ref().map(|run| run.dispatch.clone()),
             source: regional_source.as_ref().map(source::Run::dispatch),
             source_local_magnitude,
@@ -3825,6 +3934,9 @@ pub async fn run_with_admission(
     }
     if let Some(selection) = &config.verified_station_assembly {
         result["verified_station_assembly"] = json!(selection);
+    }
+    if let Some(selection) = &config.verified_vertical_motion {
+        result["verified_vertical_motion"] = json!(selection);
     }
     if let Some(selection) = &config.verified_vertical_counts {
         result["verified_vertical_counts"] = json!(selection);

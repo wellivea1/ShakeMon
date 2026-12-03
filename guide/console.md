@@ -7,25 +7,58 @@ Choose a home in setup. All three layouts follow the same data source and backen
 
 ## Map + alert
 
-The personal view is a map and one card at the lower left. Read the source line first. **Authored demo**, **Historical replay** and **Live shadow · clock unqualified** describe different kinds of input. The offline map can remain visible after the service disconnects.
+The personal view opens on a map. One lower-left card names the current source and site assessment. An active site alert or a labelled display test replaces the card with a band at the top. The map remains available when the local service disconnects.
+
+### Set up ShakeMon
+
+Choose **Use map + alert now** to keep the map as your home. **Station explorer** opens synchronized traces and **Network monitor** opens a map with linked traces. To configure the service first, select your layout and choose **Set up monitoring…**. Closing monitoring setup returns to the layout choice. **Finish** saves the selected layout.
+
+In monitoring setup, choose the region, review its public feed, set your location, and preview the alert. **Use this region** saves the choice. **Open offline replay** opens its bundled recording. The current step’s menu and the **Back** and **Next** buttons navigate the sheet. Each feed has a copyable address, station metadata and terms.
+
+In the Windows tester, **Connect to live data** enables EarthScope’s SeedLink 4 feed for Southern California. The map opens while ShakeMon checks station responses. Turn the setting off to return to offline replay or use **Retry live data** after a startup failure. Metropolitan France supports offline playback and lists Résif’s SeedLink 3.1 feed for reference. [Windows tester installation](windows-install.md)
+
+Use **Details → Setup and status…** on the map or **Tools → Setup and status…** in an analytical workspace. Each row pairs a setting with its current value and action. **Seismic data** tracks station metadata and response preparation, connection, and receipt of station data. Response preparation can take a minute or more. ShakeMon continues automatically through **Connecting to station feed** and **Waiting for station data**. **Receiving** shows the number of configured stations with current verified receipts. If all receipts on the current stream go stale, the status shows **Station data delayed**. **Site monitoring active** requires current station receipts and an unexpired assessment for the location followed by Watch. During replay, **Play recorded demo** restarts the open region recording. **Keep this window on top** applies for the current session.
 
 | What the card shows | How to read it |
 | --- | --- |
-| **Insufficient input** | The monitored live routes have no current verified waveform receipts. |
-| **Policy unavailable** | The current view has no applicable site assessment. Check the reason below the headline. |
+| **Preparing station responses**, **Connecting to station feed**, or **Waiting for station data** | Live startup or reconnection is underway. Watch names the current step. |
+| **Receiving station data** | Current verified station receipts are available. Read the second line for the station count and the site assessment status. |
+| **Station data delayed** | The feed is connected and earlier receipts have gone stale. |
 | **Site evaluated below threshold** | An applicable development policy scored the selected site below its issue threshold. The card identifies the recorded replay cut or the currently supported live-shadow assessment. |
 | **Local decision preview** | The service supplied a development presentation. Check its revision in Details. |
 | **Active site decision** | In an explicitly configured regional development session, the selected site has an admitted observed-motion decision. Time spent in local IPC counts against the original decision and measurement leases. The card requires a fresh publication from the service. |
 | **Site decision · Expired** or **Cancelled** | The regional policy producer published a terminal revision for the selected site. |
 | **Recorded decision** | The card shows the last recorded state and revision. Current alert status is unknown. The recorded expiry uses the producer's clock. Open Details to inspect the decision. |
 | **Alert status unavailable** | The console cannot present current decision state. Examples include disconnection, stalled regional publications, a stale replay clock, or an ambiguous or faulted decision owner. Read the reason beneath the headline. The map itself can still be explored. |
-| **Display test · local example** | You chose **Details → Preview alert card**. **End test** closes the example. The current card remains visible. |
+| **Sample alert** | You chose **Preview an alert** in setup or Details. A band across the top is labelled **Sample alert** and **Sample · not a real earthquake** and shows every part a full alert can carry. **End test** closes it. The current card remains visible. |
 
-**Details** shows the service connection, data source and alert output. For a current live-shadow assessment, **Inspect original motion field** opens the exact parent revision in the Map inspector. That inspection follows the original Watch assessment and lease. A below-threshold result shows the original site score and issue threshold in the decision's motion units. Map inspection shows published grid cells. Acknowledging an available local presentation records that choice on the device. To see more on the same map, expand **Workspaces and map layers** and turn on **Stations and traces** or **Published event and shaking layers**. Both start off for a personal user. Desktop notifications, sound, speech and automated protective actions are disabled.
+**Details** shows the service connection, data source and alert output. For a current live-shadow assessment, **Inspect original motion field** opens the exact parent revision in the Map inspector. That inspection follows the original Watch assessment and lease. A below-threshold result shows the original site score and issue threshold in the decision's motion units. Map inspection shows published grid cells. Acknowledging an available local presentation records that choice on the device. Map + alert shows stations, published events and shaking by default. Expand **Workspaces and map layers** to toggle **Stations and traces** or **Published event and shaking layers**. Desktop notifications, sound, speech and automated protective actions are disabled.
+
+### Reading the alert band
+
+The top band identifies a **Shaking alert** and its experimental status. The timing figure shows an estimated range, such as **≈9–14 s**, when the model and clock support one. **NOW** and **PASSED** describe the arrival window. The mark along the lower edge places that window on a 0–30 s scale. A rose band indicates the source is too close for advance warning.
+
+A supplied intensity range appears in Roman numerals. Each of the twelve bars corresponds to one intensity level. Solid bars reach the lower bound, and a lighter shade extends to the upper bound. The measured-motion path can instead say **Measured near you**. The band also shows the conditional protective action and the original decision revision. **Details** exposes the timing basis and source when available. At compact widths these elements occupy two rows.
+
+### Reading a full alert card
+
+Under the headline, a card can carry more when the service supplies it. Each line names its basis:
+
+- **Strong shaking possible in about 9–14 s** with a bar: the window when strong shaking (S waves) could reach your saved location. It is a range from the model's fast and slow speeds, labelled *not calibrated*, with its clock. It is never a single countdown and never shows zero or a negative time. Later it reads **may be arriving now**, **expected arrival passed … ago**, or **too close for advance warning**.
+- The shaking line says whether shaking was measured nearby or is expected, and whether the relation is calibrated.
+- **If you feel shaking or get an official alert: Drop, Cover, Hold On.** appears on an active alert. ShakeMon does not issue official warnings.
+- The distance from the estimated source, magnitude and revision are preliminary.
+- The footer points to official alerts, which come first.
+
+### Set your location
+
+Choose **Your location** in monitoring setup, or **Details → Set your location…** on the map. Search a town or city, click **Choose on map** and then your location, or enter decimal coordinates. Place search uses the place names bundled with the map and works offline. A chosen town is marked as accurate to about 5 km, a South Bay name to about 1 km, and a map click to its map scale. **Save location** stores it on this computer only; nothing is sent elsewhere. The map marks it with **Your location**. **Remove saved location** deletes it.
+
+The installed launcher keeps the location in `%LOCALAPPDATA%\ShakeMon\monitored-sites.json`. A service started without `--site-registry` keeps it for the session only, and the sheet says so. A saved location does not by itself produce alerts. Live alerts for it need a configured regional feed and a site policy, reviewed below.
 
 ### Review personal test alerts
 
-Open **Personal testing setup…** from first run, Watch **Details**, or the analytical **Tools** menu. The review reads the currently configured local regional session. It shows whether station receipts and publication timing are current, and whether an observed-motion policy applies to the recorded private site. Host UTC can remain unqualified while the local publication timing is available. A policy can be bound to a site while it awaits its first evaluation.
+Open **Personal testing setup…** from Watch **Details** or the analytical **Tools** menu. The review reads the currently configured local regional session. It shows whether station receipts and publication timing are current, and whether an observed-motion policy applies to the recorded private site. Host UTC can remain unqualified while the local publication timing is available. A policy can be bound to a site while it awaits its first evaluation.
 
 When the local inputs, publication timing and applicable saved site are available, **Remember this site and open Watch** stores the exact site and policy choice on this machine and opens the personal map for this window. **Save and open** separately saves the starting layout. If the remembered site or policy differs, review it in **Sites**. The Watch card continues to follow the current backend assessment. [Regional development setup](live-development.md)
 
@@ -40,6 +73,8 @@ On a map with stations enabled, hover over a triangle to inspect its components.
 For a regional live-shadow channel, **Waveforms** ends the recent window at the newest retained sample time. **Station array** uses a common endpoint from the retained channels. A late record can fill a gap in either view without moving the endpoint backward. A held trace can remain visible with a stale label. Check transport receipt freshness separately in **Connection and alerts → Station processing**. [Regional station setup](live-development.md)
 
 For a configured regional count detector, **Stations** shows how many samples from the last completed window reached the detector and how many opening tests ran. When the same publication includes the reason, it distinguishes refused input, health withholding and filter warmup. Detector warmup refers to samples that reached the detector. A newer service also reports detector startup after the window, for example *Detector startup 482/1000 samples since reset*; the detector tests for onsets only after its startup count, so repeated resets explain a station that never reaches a test. Earlier recordings without this report keep their original rows. The window's input receipt age appears separately from the latest channel receipt. The row withholds the window when the channel expires or changes session. Open **Waveforms** for the original window UTC and capture record. When one update finishes several slices, the same panel lists up to eight earlier refusals with their original intervals and capture records.
+
+A station declared vertical-only in a regional session shows **Vertical only** with its response profile, the newest window's PGA and PGV (or why each is unavailable) and its window counts. These values come from the vertical channel alone and understate horizontal shaking, so they never produce intensity or a site decision. They are withheld while the station's link is lost. [Vertical-only motion](reference/development-regional-ingress.md#declared-vertical-only-motion)
 
 ## Network monitor
 

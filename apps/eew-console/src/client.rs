@@ -924,19 +924,7 @@ async fn session(
             }
             let declaration = regional_decision_declaration(hello.mode, &hello.stream_epoch)
                 .map_err(str::to_owned)?;
-            if hello.mode != BackendMode::LiveShadow
-                || !hello
-                    .capabilities
-                    .product_schema_versions
-                    .iter()
-                    .any(|schema| {
-                        matches!(
-                            schema.as_str(),
-                            eew_backend::site::policy::current::SCHEMA
-                                | eew_backend::site::policy::source_inspection::SCHEMA
-                        )
-                    })
-            {
+            if !offers_site_clock(hello.mode, &hello.capabilities.product_schema_versions) {
                 site_hello = None;
             }
             if declaration.is_some() && server.authentication.is_none() {
@@ -1099,7 +1087,17 @@ async fn session(
         }
         let mut site_epoch_changed = false;
         if let LogicalMessage::Snapshot(snapshot) = &message.message {
-            site_epoch_changed = site_clock_supported && snapshot.stream_epoch != stream_epoch;
+            // A prepared regional owner can first expose only its saved
+            // local settings, or start a run before a site was saved. The
+            // first live site snapshot needs its own publication-time hello.
+            site_epoch_changed = if site_clock_supported {
+                snapshot.stream_epoch != stream_epoch
+            } else {
+                offers_site_clock(
+                    snapshot.mode,
+                    &snapshot.capabilities.product_schema_versions,
+                )
+            };
             stream_epoch = snapshot.stream_epoch.clone();
         }
         if let Err(error) = apply(
@@ -1132,6 +1130,17 @@ async fn session(
     };
     reader_task.abort();
     outcome
+}
+
+fn offers_site_clock(mode: BackendMode, schemas: &[String]) -> bool {
+    mode == BackendMode::LiveShadow
+        && schemas.iter().any(|schema| {
+            matches!(
+                schema.as_str(),
+                eew_backend::site::policy::current::SCHEMA
+                    | eew_backend::site::policy::source_inspection::SCHEMA
+            )
+        })
 }
 
 fn validate_regional_publication(

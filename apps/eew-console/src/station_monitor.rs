@@ -1,6 +1,9 @@
 //! The regional Stations roster uses transport receipt time on the backend's monotonic clock.
 
-use std::time::{Duration, Instant};
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
+};
 
 use eew_backend::{
     LinkState,
@@ -15,6 +18,173 @@ use eew_backend::{
 };
 
 use crate::{client::BackendView, projection::Projected};
+
+/// Distinguishes transport progress from verified waveform receipts.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum FeedActivity {
+    #[default]
+    AwaitingStatus,
+    Connecting,
+    AwaitingData,
+    Receiving {
+        stations: usize,
+        configured: usize,
+        refresh_after: Duration,
+    },
+    Delayed,
+    Disconnected,
+    Unavailable(&'static str),
+}
+
+impl FeedActivity {
+    pub(crate) const fn in_progress(self) -> bool {
+        matches!(
+            self,
+            Self::AwaitingStatus | Self::Connecting | Self::AwaitingData
+        )
+    }
+
+    pub(crate) const fn refresh_after(self) -> Option<Duration> {
+        match self {
+            Self::Receiving { refresh_after, .. } => Some(refresh_after),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn readout(self) -> (&'static str, Cow<'static, str>) {
+        match self {
+            Self::AwaitingStatus => (
+                "Waiting for station status",
+                "Waiting for the local service to publish station status.".into(),
+            ),
+            Self::Connecting => (
+                "Connecting to station feed",
+                "ShakeMon is opening the station stream automatically.".into(),
+            ),
+            Self::AwaitingData => (
+                "Waiting for station data",
+                "The feed is connected. ShakeMon is waiting for current waveform data.".into(),
+            ),
+            Self::Receiving {
+                stations,
+                configured,
+                ..
+            } => (
+                "Receiving station data",
+                format!("Current data from {stations} of {configured} configured stations.").into(),
+            ),
+            Self::Delayed => (
+                "Station data delayed",
+                "The feed is connected. The last station data has gone stale.".into(),
+            ),
+            Self::Disconnected => (
+                "Station feed disconnected",
+                "There is no active connection to the station feed.".into(),
+            ),
+            Self::Unavailable(reason) => ("Station status unavailable", reason.into()),
+        }
+    }
+}
+
+pub(crate) fn feed_activity(
+    backend: &BackendView,
+    projected: &Projected,
+    now: Instant,
+) -> FeedActivity {
+    if let Some(reason) = projected.live_station_healths().find_map(|health| {
+        if health.processing.failure.is_some() || health.failure_category.is_some() {
+            Some("A monitored input reported a processing fault")
+        } else if health.finished {
+            Some("A monitored input stopped processing")
+        } else {
+            None
+        }
+    }) {
+        return FeedActivity::Unavailable(reason);
+    }
+    if let Some(monitor) = projected.regional_station_monitor() {
+        return regional_feed_activity(backend, monitor, now);
+    }
+    if backend
+        .products
+        .iter()
+        .any(|p| p.payload_schema_version == eew_backend::live_station::monitor::SCHEMA)
+    {
+        return FeedActivity::Unavailable("Current regional station status could not be verified.");
+    }
+    let Some(feed) = projected.feed().filter(|feed| {
+        feed.feed_id == "development.station"
+            && feed.schema_version == eew_backend::FEED_HEALTH_SCHEMA
+    }) else {
+        return FeedActivity::AwaitingStatus;
+    };
+    match feed.link_state {
+        LinkState::Connected
+            if feed.stations.named > 0
+                && feed.stations.delivering == 0
+                && feed.stations.silent == feed.stations.named =>
+        {
+            FeedActivity::AwaitingData
+        }
+        LinkState::Connected => {
+            FeedActivity::Unavailable("Current station receipts could not be verified.")
+        }
+        LinkState::Reconnecting => FeedActivity::Connecting,
+        LinkState::Lost => FeedActivity::Disconnected,
+        LinkState::NotConfigured => FeedActivity::AwaitingStatus,
+    }
+}
+
+fn regional_feed_activity(backend: &BackendView, monitor: &Monitor, now: Instant) -> FeedActivity {
+    let mut stations = 0;
+    let mut refresh_after = None;
+    let mut connected = false;
+    let mut connecting = false;
+    let mut earlier_receipt = false;
+    let mut missing_clock = false;
+    for station in &monitor.stations {
+        if station.health.transport_link != LinkState::Connected {
+            connecting |= station.health.transport_link == LinkState::Reconnecting;
+            continue;
+        }
+        connected = true;
+        let lease = Duration::from_nanos(station.health.receipt_stale_after_nanos);
+        let mut station_expiry = None;
+        for channel in station.health.channels.iter().filter(|channel| {
+            station.active_transport_session.as_deref() == Some(channel.transport_session.as_str())
+        }) {
+            earlier_receipt = true;
+            if let Some(age) = receipt_age(backend, station, channel, now) {
+                station_expiry =
+                    station_expiry.max(lease.checked_sub(age).filter(|delay| !delay.is_zero()));
+            } else {
+                missing_clock = true;
+            }
+        }
+        if let Some(expiry) = station_expiry {
+            stations += 1;
+            refresh_after =
+                Some(refresh_after.map_or(expiry, |previous: Duration| previous.min(expiry)));
+        }
+    }
+    if let Some(refresh_after) = refresh_after {
+        FeedActivity::Receiving {
+            stations,
+            configured: monitor.stations.len(),
+            refresh_after,
+        }
+    } else if missing_clock {
+        FeedActivity::Unavailable("Current station receipt timing is unavailable.")
+    } else if earlier_receipt {
+        FeedActivity::Delayed
+    } else if connected {
+        FeedActivity::AwaitingData
+    } else if connecting {
+        FeedActivity::Connecting
+    } else {
+        FeedActivity::Disconnected
+    }
+}
 
 pub(crate) fn receipt_age(
     backend: &BackendView,
@@ -125,6 +295,44 @@ fn input_state(
     }
 }
 
+/// Compact Station explorer lines for a declared vertical-only station.
+pub(crate) fn vertical_motion_lines(
+    lane: &eew_backend::live_station::vertical_motion::Lane,
+) -> Vec<String> {
+    let response = match lane.response_profile.as_str() {
+        Some("compensated_anchor_v5") => "anchor (/5) response",
+        Some("nyquist_regularized_v6") => "regularized (/6) response",
+        _ => "response unknown",
+    };
+    let mut lines = vec![format!("Vertical only · {response}")];
+    let peak =
+        |label: &str, unit: &str, peak: &eew_backend::live_station::vertical_motion::Peak| match (
+            peak.value,
+            peak.unavailable
+                .as_ref()
+                .and_then(serde_json::Value::as_str),
+        ) {
+            (Some(value), _) => format!("{label} {value:.2e} {unit}"),
+            (None, Some(reason)) => format!("{label} unavailable ({})", reason.replace('_', " ")),
+            (None, None) => format!("{label} unavailable"),
+        };
+    match lane.latest() {
+        Some(window) => lines.push(format!(
+            "{} · {}",
+            peak("PGA", "m/s²", &window.pga),
+            peak("PGV", "m/s", &window.pgv)
+        )),
+        None => lines.push("No vertical window yet".to_owned()),
+    }
+    let counters = &lane.counters;
+    lines.push(format!(
+        "{} windows · {} with PGA · {} with PGV · {} resets",
+        counters.windows, counters.pga_available, counters.pgv_available, counters.resets
+    ));
+    lines.push("Vertical motion understates horizontal shaking; no intensity".to_owned());
+    lines
+}
+
 /// Detector startup after the window, when the producer reported it.
 pub(crate) fn detector_startup_text(observation: &Observation) -> Option<String> {
     let since = observation.detector_samples_since_reset?;
@@ -232,6 +440,16 @@ pub(crate) fn show(
                 let identity = format!("{}.{}", station.network, station.station);
                 ui.vertical(|ui| {
                     ui.strong(&identity);
+                    for lane in station
+                        .health
+                        .configured_sources
+                        .iter()
+                        .filter_map(|source| projected.regional_vertical_motion(source))
+                    {
+                        for line in vertical_motion_lines(lane) {
+                            ui.small(line);
+                        }
+                    }
                     for lane in station
                         .health
                         .configured_sources
@@ -1044,5 +1262,58 @@ mod tests {
             check_row(fault, label);
         }
         check_row(stopped, "Stopped");
+    }
+
+    #[test]
+    fn vertical_only_lines_name_the_basis_response_and_latest_peaks() {
+        use eew_backend::live_station::vertical_motion::{
+            COMPONENT_BASIS, Counters, Lane, Peak, Window,
+        };
+        let peak = |value: Option<f64>, reason: Option<&str>| Peak {
+            unit: serde_json::json!("metres_per_second_squared"),
+            value,
+            unavailable: reason.map(|reason| serde_json::json!(reason)),
+            method: "native".to_owned(),
+            valid_sample_count: 50,
+        };
+        let start = eew_domain::UtcTimestamp::from_unix_nanos(0).unwrap();
+        let mut lane = Lane {
+            canonical_source: "FDSN:CI_PASC_00_H_H_Z".to_owned(),
+            component_basis: COMPONENT_BASIS.to_owned(),
+            response_profile: serde_json::json!("nyquist_regularized_v6"),
+            method: eew_core::VERTICAL_MOTION_IDENTITY.to_owned(),
+            counters: Counters {
+                windows: 12,
+                pga_available: 10,
+                pgv_available: 9,
+                resets: 1,
+                ..Counters::default()
+            },
+            windows: Vec::new(),
+            warning_capability: false,
+        };
+        assert_eq!(
+            super::vertical_motion_lines(&lane),
+            [
+                "Vertical only · regularized (/6) response",
+                "No vertical window yet",
+                "12 windows · 10 with PGA · 9 with PGV · 1 resets",
+                "Vertical motion understates horizontal shaking; no intensity",
+            ]
+        );
+        lane.windows.push(Window {
+            window_index: 11,
+            window_start_utc: start,
+            window_end_exclusive_utc: eew_domain::UtcTimestamp::from_unix_nanos(1_000_000_000)
+                .unwrap(),
+            reference_capture_record_id: "record".to_owned(),
+            pga: peak(Some(0.0123), None),
+            pgv: peak(None, Some("conversion_warmup")),
+            reset: false,
+        });
+        assert_eq!(
+            super::vertical_motion_lines(&lane)[1],
+            "PGA 1.23e-2 m/s² · PGV unavailable (conversion warmup)"
+        );
     }
 }

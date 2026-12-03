@@ -431,6 +431,14 @@ fn number(value: f64) -> String {
     }
 }
 
+/// The committing action on a native setup sheet.
+pub(super) fn primary_button(ui: &mut Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).color(paint(neutral::CANVAS)))
+            .fill(paint(neutral::ACCENT)),
+    )
+}
+
 /// Draws a horizontal hairline across the available width.
 pub fn rule(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(

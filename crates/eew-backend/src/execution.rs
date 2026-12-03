@@ -46,7 +46,14 @@ enum Request {
     Malformed {
         generation: u64,
     },
+    /// A change made by the service's owner process, outside any client.
+    Change {
+        change: Box<OwnerChange>,
+        reply: oneshot::Sender<Result<(), crate::BackendError>>,
+    },
 }
+
+type OwnerChange = dyn FnOnce(&mut BackendService) -> Result<(), crate::BackendError> + Send;
 
 pub(crate) struct Connection {
     pub(crate) generation: u64,
@@ -256,6 +263,26 @@ impl ExecutionHandle {
             .map_err(|_| SessionError::ExecutionUnavailable)
     }
 
+    /// Runs one change on the owned service, such as attaching a rolling
+    /// successor's views. Publication follows on the next execution tick.
+    pub async fn change(
+        &self,
+        change: impl FnOnce(&mut BackendService) -> Result<(), crate::BackendError> + Send + 'static,
+    ) -> Result<(), crate::BackendError> {
+        let (reply, receive) = oneshot::channel();
+        let unavailable = || crate::BackendError::DevelopmentStation {
+            reason: "the backend owner is not accepting changes".to_owned(),
+        };
+        self.requests
+            .send(Request::Change {
+                change: Box::new(change),
+                reply,
+            })
+            .await
+            .map_err(|_| unavailable())?;
+        receive.await.map_err(|_| unavailable())?
+    }
+
     pub(crate) async fn malformed(&self, generation: u64) -> Result<(), SessionError> {
         self.requests
             .send(Request::Malformed { generation })
@@ -340,6 +367,9 @@ async fn run(
                             let (messages, finish) = answer(service, &outbox.client, &command)?;
                             outbox.enqueue(service, messages, finish)
                         });
+                    }
+                    Request::Change { change, reply } => {
+                        drop(reply.send(change(&mut service)));
                     }
                     Request::Malformed { generation } => {
                         deliver(&mut active, &mut service, generation, |service, outbox| {

@@ -34,12 +34,15 @@ impl Target {
         }
         let (view, registry) = projected.current_watch_policy()?;
         let site = &projected.site(&view.site_id)?.payload;
+        if !view.matches_site(site) {
+            return None;
+        }
         Some(Self {
             registry,
             site: site.site_id.clone(),
             revision: site.revision,
             snapshot: Sha256Hex::from_content_hash(view.site_snapshot_sha256),
-            profile: site.local_decision_profile_id.clone()?,
+            profile: OpaqueId::new("profile", &view.profile_id).ok()?,
             policy: Sha256Hex::from_content_hash(view.policy_sha256),
         })
     }

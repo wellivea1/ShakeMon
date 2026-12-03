@@ -9,6 +9,7 @@ from zipfile import ZipFile
 import numpy as np
 import shapefile
 from PIL import Image, ImageDraw
+from pyramid import pyramid
 
 ROOT = Path(__file__).resolve().parent
 HASHES = {
@@ -16,7 +17,6 @@ HASHES = {
     "lakes.zip": "0803a06f9c3cb4671d89b68c48b142aad9366ba40f665245e12a913fbc61722a",
     "SR_HR.zip": "b2619fff2fc73c17152983c066adfaa25c4b626916b822bad2fae8bcd9be41a5",
     "places.geojson": "fd3fa867a320cbd5c5b6bb5bc550afeec2939fb2cef688e508007282a55ac42f",
-    "south-bay-hillshade.png": "34ba8b399c3cccddc65865f078d23cd939ced808a1c07f60ffebbf98bd26ab70",
 }
 
 
@@ -59,46 +59,9 @@ def image(bounds, size, relief, land, lakes):
             (90 - south) * source_px,
         )
     )
-    shade = np.asarray(
-        relief.crop(bbox).resize(size, Image.Resampling.BILINEAR), dtype=np.float32
-    )
+    shade = np.asarray(relief.crop(bbox).resize(size, Image.Resampling.BILINEAR), dtype=np.float32)
     shade = np.clip((220 - shade) * 0.65, 0, 78).astype(np.uint8)
-    return Image.fromarray(
-        np.where(np.asarray(mask) > 0, 1 + shade, 0).astype(np.uint8)
-    )
-
-
-def local(shade_file):
-    geo = json.loads((ROOT / "south-bay.json").read_bytes())
-    west, south, east, north = geo["bounds"]
-    size = (2560, 1856)
-
-    def ring_points(ring):
-        return [
-            (
-                (x - west) * size[0] / (east - west),
-                (north - y) * size[1] / (north - south),
-            )
-            for x, y in ring
-        ]
-
-    mask = Image.new("L", size, 0)
-    draw = ImageDraw.Draw(mask)
-    for key, fill in (("land", 1), ("parks", 81), ("airports", 161), ("water", 0)):
-        for ring in geo[key]:
-            draw.polygon(
-                ring_points(ring["points"] if isinstance(ring, dict) else ring),
-                fill=fill,
-            )
-    base = np.asarray(mask)
-    shade = np.asarray(
-        Image.open(shade_file).convert("L").resize(size, Image.Resampling.BILINEAR),
-        dtype=np.float32,
-    )
-    shade = np.clip((242 - shade) * 0.82, 0, 78).astype(np.uint8)
-    Image.fromarray(np.where(base > 0, base + shade, 0).astype(np.uint8)).save(
-        ROOT / "south-bay.png", optimize=True
-    )
+    return Image.fromarray(np.where(np.asarray(mask) > 0, 1 + shade, 0).astype(np.uint8))
 
 
 def main():
@@ -118,22 +81,17 @@ def main():
         shapefile.Reader(str(args.inputs / "land.zip")) as land,
         shapefile.Reader(str(args.inputs / "lakes.zip")) as lakes,
     ):
-        for name, box, dims in [
-            ("world", (-180, -90, 180, 90), (8192, 4096)),
-            ("western", (-125, 31, -112, 43), (1300, 1200)),
-            ("japan", (122, 23, 150, 47), (2240, 1920)),
-        ]:
-            image(box, dims, relief, land, lakes).save(
-                ROOT / (name + ".png"), optimize=True
-            )
+        world = image((-180, -90, 180, 90), (8192, 4096), relief, land, lakes)
+        pyramid(world, indexed_world=True).save(ROOT / "world.png", optimize=True)
+        world.resize((1024, 512), Image.Resampling.NEAREST).save(
+            ROOT / "overview.png", optimize=True
+        )
     features = json.loads((args.inputs / "places.geojson").read_bytes())["features"]
     places = []
     for item in features:
         p = item["properties"]
         lon, lat = item["geometry"]["coordinates"]
-        places.append(
-            [p["scalerank"], -p["pop_max"], p["name"], round(lon, 4), round(lat, 4)]
-        )
+        places.append([p["scalerank"], -p["pop_max"], p["name"], round(lon, 4), round(lat, 4)])
     places.sort()
     (ROOT / "places.json").write_text(
         json.dumps(
@@ -145,10 +103,6 @@ def main():
         encoding="utf8",
         newline="\n",
     )
-    Image.open(ROOT / "world.png").resize((1024, 512), Image.Resampling.NEAREST).save(
-        ROOT / "overview.png", optimize=True
-    )
-    local(args.inputs / "south-bay-hillshade.png")
 
 
 if __name__ == "__main__":

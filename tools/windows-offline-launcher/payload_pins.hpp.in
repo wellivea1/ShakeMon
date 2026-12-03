@@ -2,6 +2,7 @@
 
 // Generated from the independently pinned installer-input manifest.
 namespace pins {
+inline constexpr bool allow_installed_live = @allow_installed_live@;
 inline constexpr auto manifest_sha = L"@manifest_hash@";
 inline constexpr auto manifest_size = @manifest_size@ull;
 inline constexpr auto daemon_sha = L"@daemon_hash@";

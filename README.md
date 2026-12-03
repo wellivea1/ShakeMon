@@ -20,6 +20,13 @@ The three choices set a starting layout. All use the same service, scientific pr
 <a id="quick-start"></a>
 <a id="historical-console"></a>
 
+## Windows tester
+
+The Windows x64 tester packages the map and background service together.
+Southern California can connect to the public station feed for experimental
+in-app monitoring. Both bundled regions can open without a network connection.
+[Install and check the supported workflows](guide/windows-install.md)
+
 ## Try the local demo
 
 From the repository root, run the service in one terminal and the console in another. The repository pins Rust 1.97.0. The console needs a desktop graphics session. [Toolchain](rust-toolchain.toml)

@@ -233,16 +233,16 @@ pub use components::{
     AssembledComponentWindow, AssembledComponentWindowSummary,
     COMPONENT_ORIENTATION_TOLERANCE_DEGREES, COVERAGE_WATERMARK_COMPONENT_WINDOW_IDENTITY,
     ClosedComponentPrefix, ComponentAssembler, ComponentAssemblyConfig, ComponentAssemblyError,
-    ComponentAssemblyStatistics, ComponentChannelProcessingSummary, ComponentChannelWindow,
-    ComponentEligibility, ComponentEmissionReason, ComponentGroupKey, ComponentGroupRetirement,
-    ComponentIngestResult, ComponentInputDisposition, ComponentInputObservation,
-    ComponentOrientationClass, ComponentProcessingResetReason, ComponentQualityReason,
-    ComponentRecordSummary, ComponentReleasePolicy, ComponentSampleSlice,
+    ComponentAssemblyStatistics, ComponentBasis, ComponentChannelProcessingSummary,
+    ComponentChannelWindow, ComponentEligibility, ComponentEmissionReason, ComponentGroupKey,
+    ComponentGroupRetirement, ComponentIngestResult, ComponentInputDisposition,
+    ComponentInputObservation, ComponentOrientationClass, ComponentProcessingResetReason,
+    ComponentQualityReason, ComponentRecordSummary, ComponentReleasePolicy, ComponentSampleSlice,
     ComponentSliceBoundarySummary, ComponentSliceTimingObservation, ComponentTimingAlignment,
     ComponentWindowTimingBasis, DEFAULT_COMPONENT_REORDER_WINDOW_NANOS, DeclaredComponentTriplet,
-    MAX_COMPONENT_RECORDS_PER_WINDOW, MAX_COMPONENT_REORDER_WINDOW_NANOS, MetadataContinuity,
-    RateContinuity, ResponseContinuity, SampleContinuity, SessionContinuity, TripletRelease,
-    classify_component_orientation,
+    DeclaredVerticalChannel, MAX_COMPONENT_RECORDS_PER_WINDOW, MAX_COMPONENT_REORDER_WINDOW_NANOS,
+    MetadataContinuity, RateContinuity, ResponseContinuity, SampleContinuity, SessionContinuity,
+    TripletRelease, VerticalRelease, classify_component_orientation,
 };
 pub use config::{
     ACQUISITION_EXPOSURE_CHILD_IDENTITY, APPLICATION_DIAGNOSTICS_CHILD_IDENTITY, AppConfig,
@@ -562,8 +562,11 @@ pub use sample_grid::{
     WINDOW_DURATION_NANOS, WindowCoverage, WindowIndex,
 };
 pub use station_motion::{
-    MOTION_SAMPLE_RATE_HZ, MotionPeaks, MotionReset, MotionUnavailable, STATION_MOTION_IDENTITY,
-    StationMotionError, StationMotionFrame, StationMotionObserver, WindowMotion,
+    MAX_RECENT_VERTICAL_WINDOWS, MOTION_SAMPLE_RATE_HZ, MotionPeaks, MotionReset,
+    MotionUnavailable, STATION_MOTION_IDENTITY, StationMotionError, StationMotionFrame,
+    StationMotionObserver, VERTICAL_MOTION_IDENTITY, VerticalLaneCounters, VerticalLaneError,
+    VerticalMotionFrame, VerticalMotionLane, VerticalMotionObserver, VerticalMotionUnavailable,
+    VerticalMotionWindow, VerticalWindowMotion, WindowMotion,
 };
 pub use stationxml_refresh::{
     LIVE_STATIONXML_ACCEPT_ENCODING, LIVE_STATIONXML_MEDIA_TYPE,

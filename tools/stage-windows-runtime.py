@@ -23,6 +23,9 @@ SOURCE_MANIFEST = "payload/package-manifest.json"
 BUILD_PROVENANCE = "build-provenance.json"
 DEVELOPER_FILES = {"Install-ShakeMon.ps1", "START-HERE.txt"}
 DEVELOPER_LAUNCHER = "Start-ShakeMon.ps1"
+OFFLINE_STAGE = "R0 local offline development"
+LIVE_TESTER_STAGE = "Bounded regional development tester"
+RELEASE_STAGES = {OFFLINE_STAGE, LIVE_TESTER_STAGE}
 MAXIMUM_ARCHIVE_BYTES = 512 * 1024**2
 MAXIMUM_JSON_BYTES = 1024**2
 MAXIMUM_STATIONXML_BYTES = 16 * 1024**2
@@ -236,7 +239,7 @@ def verify_zip(archive, manifest_sha256):
             for field in ("commit", "tree")
         )
         and manifest["id"] == f"0.1.0-test-{manifest['commit'][:8]}"
-        and manifest["release_stage"] == "R0 local offline development"
+        and manifest["release_stage"] in RELEASE_STAGES
         and SHA256.fullmatch(build["lockfile_sha256"]),
         "unsupported or inconsistent development build provenance",
     )

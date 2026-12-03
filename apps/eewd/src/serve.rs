@@ -52,6 +52,26 @@ pub fn default_endpoint() -> io::Result<String> {
     eew_backend::local_endpoint::default_endpoint()
 }
 
+/// The launcher creates the unique marker before waiting for the daemon to
+/// finish its existing capture and backend drains. Terminal runs also accept Ctrl+C.
+async fn operator_stop(marker: Option<&std::path::Path>) -> Result<()> {
+    let file_stop = async {
+        let Some(path) = marker else {
+            return std::future::pending::<Result<()>>().await;
+        };
+        loop {
+            if path.try_exists().context("read installed stop request")? {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    };
+    tokio::select! {
+        result = file_stop => result,
+        result = tokio::signal::ctrl_c() => result.context("wait for operator stop"),
+    }
+}
+
 /// Runs the backend until the process is asked to stop.
 ///
 /// # Errors
@@ -74,6 +94,7 @@ pub(super) async fn run(
     development_station_motion: bool,
     development_direct_nowcast: Option<ScientificJsonInput>,
     development_source: Option<ScientificJsonInput>,
+    installed_stop_file: Option<PathBuf>,
 ) -> Result<()> {
     anyhow::ensure!(
         !development_station_motion || development_live_shadow.is_some(),
@@ -296,7 +317,7 @@ pub(super) async fn run(
     let mut owner_finished = false;
     let outcome = tokio::select! {
         result = serve_clients(&mut listener, &execution, signer) => result,
-        result = tokio::signal::ctrl_c() => result.context("wait for operator stop"),
+        result = operator_stop(installed_stop_file.as_deref()) => result,
         result = &mut owner => {
             owner_finished = true;
             match result {
@@ -462,6 +483,314 @@ pub(crate) async fn run_regional_station_view(
         report["status"] == "stopped",
         "regional station capture failed; see the retained regional result"
     );
+    outcome
+}
+
+/// One rolling run's view receivers, fulfilled as the run starts.
+struct RunViews {
+    monitor: tokio::sync::oneshot::Receiver<Vec<eew_backend::live_station::monitor::Subscription>>,
+    source: tokio::sync::oneshot::Receiver<Option<eewd::development_regional::RegionalSourceViews>>,
+    nowcast: tokio::sync::oneshot::Receiver<
+        Option<eew_backend::live_station::nowcast::RegionalNowcastReceiver>,
+    >,
+    decision: tokio::sync::oneshot::Receiver<
+        Option<eew_backend::site::policy::current::RegionalDecisionReceiver>,
+    >,
+}
+
+/// A started run's views, ready for the backend owner.
+struct ReadyViews {
+    monitor: Vec<eew_backend::live_station::monitor::Subscription>,
+    source: Option<eewd::development_regional::RegionalSourceViews>,
+    nowcast: Option<eew_backend::live_station::nowcast::RegionalNowcastReceiver>,
+    decision: Option<eew_backend::site::policy::current::RegionalDecisionReceiver>,
+}
+
+impl RunViews {
+    /// The monitor, source, direct-motion and site-decision requests the
+    /// single-run monitor path makes, for one rolling run.
+    fn request() -> (eewd::development_regional::StationViewRequest, Self) {
+        let (request, monitor) = eewd::development_regional::StationViewRequest::monitor();
+        let (request, source) = request.with_regional_source();
+        let (request, nowcast) = request.with_regional_nowcast();
+        let (request, decision) = request.with_regional_decision();
+        (
+            request,
+            Self {
+                monitor,
+                source,
+                nowcast,
+                decision,
+            },
+        )
+    }
+
+    async fn ready(self) -> Result<ReadyViews> {
+        Ok(ReadyViews {
+            monitor: self
+                .monitor
+                .await
+                .context("the rolling run did not start its station monitor")?,
+            source: self
+                .source
+                .await
+                .context("the rolling run's regional source view did not start")?,
+            nowcast: self
+                .nowcast
+                .await
+                .context("the rolling run's direct-motion view did not start")?,
+            decision: self
+                .decision
+                .await
+                .context("the rolling run's site decision view did not start")?,
+        })
+    }
+}
+
+impl ReadyViews {
+    /// Attaches the monitor, replacing a finished predecessor's, then the
+    /// run's own source, direct-motion and site-decision views.
+    fn attach(
+        self,
+        service: &mut BackendService,
+        replace: bool,
+    ) -> Result<(), eew_backend::BackendError> {
+        if replace {
+            service.replace_development_regional_station_monitor(self.monitor)?;
+        } else {
+            service.attach_development_regional_station_monitor(self.monitor)?;
+        }
+        if let Some(source) = self.source {
+            source.attach(service)?;
+        }
+        if let Some(nowcast) = self.nowcast {
+            service.attach_development_regional_nowcast(nowcast)?;
+        }
+        if let Some(decision) = self.decision {
+            service.attach_development_regional_decision(decision)?;
+        }
+        Ok(())
+    }
+}
+
+/// The saved site a rolling run evaluates (ADR-0117), from this service's registry.
+fn saved_site(service: &BackendService) -> Option<eew_protocol::MonitoredSite> {
+    eewd::development_regional::rolling::eligible_site(service.site_registry().sites())
+}
+
+/// Reads the registry's saved site once a second through the owner and
+/// publishes a change to the rolling supervisor, which rotates the run.
+fn follow_saved_site(
+    execution: ExecutionHandle,
+    sender: std::sync::Arc<tokio::sync::watch::Sender<Option<eew_protocol::MonitoredSite>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let sender = sender.clone();
+            let read = execution
+                .change(move |service| {
+                    let site = saved_site(service);
+                    sender.send_if_modified(|current| {
+                        let changed = *current != site;
+                        if changed {
+                            *current = site;
+                        }
+                        changed
+                    });
+                    Ok(())
+                })
+                .await;
+            if read.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+/// Serves one console across rolling regional runs (ADR-0116). The first
+/// run's views attach before serving starts; each successor's replace them at
+/// a fresh stream epoch, with its own source, direct-motion and site-decision
+/// views, so a connected console receives a new snapshot instead of the
+/// finished run's state.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors the single-run serving entry point"
+)]
+pub(crate) async fn run_rolling_regional_monitor(
+    path: PathBuf,
+    context: eew_core::ConfigValidationContext,
+    producer: ProducerIdentity,
+    options: eewd::development_regional::RollingRunOptions,
+    rolling: eewd::development_regional::RollingConfig,
+    endpoint: String,
+    service_instance_id: Option<String>,
+    site_registry_path: Option<PathBuf>,
+    signing_key: Option<PathBuf>,
+    installed_stop_file: Option<PathBuf>,
+) -> Result<()> {
+    use eewd::development_regional::RegionalRunAdmission;
+    anyhow::ensure!(
+        !rolling.follow_saved_site || site_registry_path.is_some(),
+        "following the saved site needs --site-registry"
+    );
+    let signer = signing_key
+        .as_deref()
+        .map(load_development_signer)
+        .transpose()?;
+    let mut listener = Endpoint::bind(&endpoint)
+        .with_context(|| format!("binding the local endpoint at {endpoint}"))?;
+    let clock = std::sync::Arc::new(eew_core::SystemClock::new());
+    let mut service = build_service(
+        &service_instance_id.unwrap_or_else(|| runtime_identity("service")),
+        &runtime_identity("epoch"),
+        site_registry_path,
+        clock.clone(),
+    )?;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let (views, mut successors) = tokio::sync::mpsc::channel::<RunViews>(2);
+    // ADR-0117: the saved site each run evaluates, kept current from the
+    // registry this service owns.
+    let (site_sender, site_receiver) = if rolling.follow_saved_site {
+        let (sender, receiver) = tokio::sync::watch::channel(saved_site(&service));
+        (Some(std::sync::Arc::new(sender)), Some(receiver))
+    } else {
+        (None, None)
+    };
+    let mut capture = tokio::spawn({
+        let clock = clock.clone();
+        async move {
+            eewd::development_regional::run_rolling_with(
+                &path,
+                stopped,
+                options,
+                &rolling,
+                site_receiver,
+                |descriptor, run_options, run_stop| {
+                    let (request, ready) = RunViews::request();
+                    let admission = RegionalRunAdmission {
+                        station_view: Some(request),
+                        finalized_predecessor_only: true,
+                        ..Default::default()
+                    };
+                    let (context, producer, clock, stop, views) = (
+                        &context,
+                        producer.clone(),
+                        clock.clone(),
+                        run_stop,
+                        views.clone(),
+                    );
+                    async move {
+                        views
+                            .send(ready)
+                            .await
+                            .map_err(|_| anyhow::anyhow!("the console server stopped"))?;
+                        eewd::development_regional::run_with_admission(
+                            &descriptor,
+                            context,
+                            producer,
+                            clock,
+                            stop,
+                            run_options,
+                            admission,
+                        )
+                        .await
+                    }
+                },
+            )
+            .await
+        }
+    });
+    let stop_requested = operator_stop(installed_stop_file.as_deref());
+    tokio::pin!(stop_requested);
+    let first = tokio::select! {
+        ready = async {
+            let Some(ready) = successors.recv().await else {
+                return Ok::<_, anyhow::Error>(None);
+            };
+            ready.ready().await.map(Some)
+        } => ready,
+        stopped = &mut stop_requested => stopped.map(|()| None),
+    };
+    let outcome = match first {
+        Ok(Some(ready)) => {
+            // Admitting the first live view before serving this endpoint
+            // keeps a bundled replay from becoming a competing authority.
+            ready.attach(&mut service, false)?;
+            let (execution, mut owner) = ExecutionHandle::spawn(service);
+            let follower = site_sender.map(|sender| follow_saved_site(execution.clone(), sender));
+            let mut owner_finished = false;
+            let outcome = {
+                let clients = serve_clients(&mut listener, &execution, signer);
+                let follow_runs = async {
+                    // Admit successors in producer order, even when an older
+                    // run's views take longer to become ready.
+                    while let Some(ready) = successors.recv().await {
+                        match ready.ready().await {
+                            Ok(views) => {
+                                if let Err(error) = execution
+                                    .change(move |service| views.attach(service, true))
+                                    .await
+                                {
+                                    tracing::warn!(%error, "rolling successor views were not attached");
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "a rolling successor did not start its views")
+                            }
+                        }
+                    }
+                };
+                tokio::pin!(clients, follow_runs);
+                let mut rolling_open = true;
+                loop {
+                    tokio::select! {
+                        result = &mut clients => break result,
+                        result = &mut stop_requested => break result,
+                        result = &mut owner => {
+                            owner_finished = true;
+                            result.context("join rolling regional backend owner")?;
+                            break Err(anyhow::anyhow!("rolling regional backend owner stopped unexpectedly"));
+                        }
+                        () = &mut follow_runs, if rolling_open => {
+                            // Installed owners can reopen the offline feed on
+                            // terminal failure. Standalone runs retain their
+                            // last view for inspection.
+                            if installed_stop_file.is_some() {
+                                break Ok(());
+                            }
+                            rolling_open = false;
+                        },
+                    }
+                }
+            };
+            stop.send_replace(true);
+            if let Some(follower) = follower {
+                follower.abort();
+                drop(follower.await);
+            }
+            if owner_finished {
+                outcome
+            } else {
+                outcome.and(drain_execution_owner(execution, owner).await)
+            }
+        }
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
+    };
+    stop.send_replace(true);
+    let report =
+        match tokio::time::timeout(eew_core::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, &mut capture).await
+        {
+            Ok(result) => result.context("join rolling regional capture")??,
+            Err(_) => {
+                capture.abort();
+                anyhow::bail!("rolling regional capture shutdown outcome unknown");
+            }
+        };
+    tracing::info!(runs = %report["runs"], reason = %report["reason"], "rolling regional supervisor stopped");
     outcome
 }
 

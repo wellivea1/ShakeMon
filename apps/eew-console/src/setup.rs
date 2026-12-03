@@ -1,14 +1,14 @@
 //! Local startup layout and the optional setup sheet.
-use crate::{View, brand, operator, theme};
+use crate::{View, brand, theme};
 use eew_protocol::MonitoredSite;
 use eew_viz::tokens::neutral;
-use egui::{Align, Align2, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Align, Align2, Color32, FontId, Layout, Rect, Sense, Stroke, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 
@@ -108,6 +108,7 @@ struct Draft {
     focus_profile: bool,
     preview: bool,
     error: Option<String>,
+    monitoring: bool,
 }
 
 impl Draft {
@@ -119,6 +120,7 @@ impl Draft {
             focus_profile: true,
             preview: false,
             error: None,
+            monitoring: false,
         }
     }
 
@@ -140,13 +142,7 @@ impl Draft {
             }
         }
         ui.add_space(3.);
-        ui.small("Experimental alerts appear in this window. External delivery is disabled.");
-        if self.layout.profile == Profile::Personal
-            && ui.button("Personal testing setup…").clicked()
-        {
-            self.step = Step::Review;
-            self.automatic = false;
-        }
+        ui.small("Site alerts require live station data and a saved location.");
     }
 
     fn review(
@@ -212,7 +208,7 @@ impl Draft {
                 if ui.button("Use for this session").clicked() {
                     decision = Some(Decision::Session(self.layout));
                 }
-                if primary(ui, "Retry save").clicked() {
+                if theme::primary_button(ui, "Retry save").clicked() {
                     decision = Some(Decision::Save(self.layout));
                 }
             });
@@ -234,9 +230,10 @@ impl Draft {
         let quick_personal =
             first_run && step == Step::Layout && self.layout.profile == Profile::Personal;
         ui.horizontal(|ui| {
-            if quick_personal && ui.button("Review layout").clicked() {
-                self.step = Step::Review;
+            if first_run && step == Step::Layout && ui.button("Set up monitoring…").clicked() {
+                self.monitoring = true;
                 self.automatic = false;
+                decision = Some(Decision::Monitoring);
             } else if step == Step::Review && ui.button("Back").clicked() {
                 self.step = Step::Layout;
                 self.focus_profile = true;
@@ -248,7 +245,7 @@ impl Draft {
                     (Step::Layout, false) => "Continue",
                     (Step::Review, _) => "Save and open",
                 };
-                if primary(ui, command).clicked() {
+                if theme::primary_button(ui, command).clicked() {
                     if step == Step::Review || quick_personal {
                         decision = Some(Decision::Save(self.layout));
                     } else {
@@ -294,10 +291,123 @@ impl PersonalWatchReview<'_> {
 pub(super) enum Applied {
     Layout(StartupLayout),
     OpenWatch,
+    /// The layout was saved; open "Your location" next.
+    Monitoring,
+}
+
+/// Launch progress comes from the matching Windows owner. Station receipts
+/// and decisions still come only from the backend's validated snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FeedStartup {
+    #[default]
+    Unmanaged,
+    Preparing,
+    Starting,
+    ChooseRegion,
+    Disabled,
+    Unsupported,
+    PreferencesFailed,
+    MetadataFailed,
+    ServiceFailed,
+    OfflineRecovered,
+    Live,
+    Unavailable,
+}
+
+impl FeedStartup {
+    fn read(path: &Path) -> Self {
+        let mut bytes = Vec::new();
+        if fs::File::open(path)
+            .and_then(|file| file.take(32).read_to_end(&mut bytes))
+            .is_err()
+        {
+            return Self::Unavailable;
+        }
+        match bytes.as_slice() {
+            b"checking" => Self::Preparing,
+            b"starting" => Self::Starting,
+            b"choose-region" => Self::ChooseRegion,
+            b"disabled" => Self::Disabled,
+            b"unsupported" => Self::Unsupported,
+            b"preferences-failed" => Self::PreferencesFailed,
+            b"metadata-failed" => Self::MetadataFailed,
+            b"service-failed" => Self::ServiceFailed,
+            b"offline-recovered" => Self::OfflineRecovered,
+            b"live" => Self::Live,
+            _ => Self::Unavailable,
+        }
+    }
+
+    pub(crate) const fn status(self) -> Option<(&'static str, &'static str)> {
+        Some(match self {
+            Self::Preparing => (
+                "Loading station metadata",
+                "ShakeMon is checking the regional station list and instrument metadata.",
+            ),
+            Self::Starting => (
+                "Starting station service",
+                "The map stays available while the local station service starts.",
+            ),
+            Self::ChooseRegion => (
+                "Choose a monitoring region",
+                "Select the region for your station feed.",
+            ),
+            Self::Disabled => (
+                "Live data off",
+                "The selected recording is available offline.",
+            ),
+            Self::Unsupported => (
+                "Offline region",
+                "Live monitoring is available in Southern California. The selected region has a bundled recording.",
+            ),
+            Self::PreferencesFailed => (
+                "Live settings unreadable",
+                "Review the live-data choice or choose a region again.",
+            ),
+            Self::MetadataFailed => (
+                "Station metadata unavailable",
+                "The map is offline. Retry from the Live data setup.",
+            ),
+            Self::ServiceFailed => (
+                "Live service unavailable",
+                "The map is offline. Retry from the Live data setup.",
+            ),
+            Self::OfflineRecovered => (
+                "Offline service restored",
+                "The recording is available. Review Live data to resume monitoring.",
+            ),
+            Self::Unavailable => (
+                "Live setup status unavailable",
+                "The local launcher did not provide current setup status.",
+            ),
+            Self::Live => (
+                "Preparing station responses",
+                "Preparing instrument responses can take a minute or more. ShakeMon will connect automatically.",
+            ),
+            Self::Unmanaged => return None,
+        })
+    }
+
+    pub(crate) const fn is_preparing(self) -> bool {
+        matches!(self, Self::Preparing | Self::Starting | Self::Live)
+    }
+
+    pub(crate) const fn can_retry(self) -> bool {
+        matches!(
+            self,
+            Self::PreferencesFailed
+                | Self::MetadataFailed
+                | Self::ServiceFailed
+                | Self::OfflineRecovered
+        )
+    }
 }
 
 pub(super) struct Setup {
     path: Option<PathBuf>,
+    feed_startup_path: Option<PathBuf>,
+    feed_startup: FeedStartup,
+    poll_feed_after: Option<Instant>,
     current: StartupLayout,
     completed: bool,
     draft: Option<Draft>,
@@ -309,11 +419,18 @@ impl Setup {
         if !interactive {
             return Self::isolated();
         }
-        Self::from_path(preference_path(), show_first_run)
+        let mut setup = Self::from_path(preference_path(), show_first_run);
+        setup.feed_startup_path = std::env::var_os("SHAKEMON_INSTALL_RUNTIME_STATUS")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+        setup
     }
     fn isolated() -> Self {
         Self {
             path: None,
+            feed_startup_path: None,
+            feed_startup: FeedStartup::Unmanaged,
+            poll_feed_after: None,
             current: StartupLayout::default(),
             completed: false,
             draft: None,
@@ -342,6 +459,23 @@ impl Setup {
         }
         state
     }
+    pub(super) fn poll_feed_startup(&mut self, ctx: &egui::Context, now: Instant) {
+        let Some(path) = &self.feed_startup_path else {
+            return;
+        };
+        if self.poll_feed_after.is_none_or(|after| now >= after) {
+            self.feed_startup = FeedStartup::read(path);
+            self.poll_feed_after = Some(now + Duration::from_millis(500));
+        }
+        if let Some(after) = self.poll_feed_after {
+            ctx.request_repaint_after(after.saturating_duration_since(now));
+        }
+    }
+
+    pub(super) const fn feed_startup(&self) -> FeedStartup {
+        self.feed_startup
+    }
+
     pub(super) fn current(&self) -> StartupLayout {
         self.current
     }
@@ -351,14 +485,27 @@ impl Setup {
             .as_ref()
             .map(|path| path.with_file_name("watch-site.json"))
     }
+    /// The saved answer to "Connect to live data" (ADR-0115).
+    pub(super) fn live_data_path(&self) -> Option<PathBuf> {
+        self.path
+            .as_ref()
+            .map(|path| path.with_file_name("live-data.json"))
+    }
     pub(super) fn region_preference_path(&self) -> Option<PathBuf> {
         self.path
             .as_ref()
             .map(|path| path.with_file_name("startup-region.json"))
     }
     pub(super) fn is_open(&self) -> bool {
-        self.draft.is_some()
+        self.draft.as_ref().is_some_and(|draft| !draft.monitoring)
     }
+
+    pub(super) fn resume_layout(&mut self) {
+        if let Some(draft) = &mut self.draft {
+            draft.monitoring = false;
+        }
+    }
+
     pub(super) fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
     }
@@ -383,6 +530,16 @@ impl Setup {
             self.close();
         }
     }
+    /// Finish monitoring setup with the layout chosen on first launch.
+    pub(super) fn finish_guided(&mut self) -> Option<StartupLayout> {
+        if self.completed {
+            return None;
+        }
+        self.resume_layout();
+        let layout = self.draft.as_ref()?.layout;
+        self.apply(layout, true)
+    }
+
     pub(super) fn configure_capture(&mut self, profile: Option<Profile>) {
         let mut draft = Draft::new(
             profile.map_or_else(StartupLayout::default, StartupLayout::for_profile),
@@ -508,6 +665,7 @@ impl Setup {
             Some(Decision::Save(layout)) => self.apply(layout, true).map(Applied::Layout),
             Some(Decision::Session(layout)) => self.apply(layout, false).map(Applied::Layout),
             Some(Decision::OpenWatch) => Some(Applied::OpenWatch),
+            Some(Decision::Monitoring) => Some(Applied::Monitoring),
             Some(Decision::Cancel) => {
                 self.close();
                 ctx.request_repaint();
@@ -522,6 +680,7 @@ enum Decision {
     Save(StartupLayout),
     Session(StartupLayout),
     OpenWatch,
+    Monitoring,
     Cancel,
 }
 
@@ -586,19 +745,18 @@ pub(super) fn sheet_bounds(screen: Rect, card: Option<Rect>) -> Rect {
     let inset = if screen.width() < 800. { 8. } else { 16. };
     let available = screen.shrink(inset);
     let left = (available.right() - 448.).max(available.left());
-    let bottom = card
-        .filter(|r| r.right() + 8. > left && r.left() < available.right())
-        .map_or(available.bottom(), |r| available.bottom().min(r.top() - 8.));
+    let mut top = available.top();
+    let mut bottom = available.bottom();
+    if let Some(r) = card.filter(|r| r.right() + 8. > left && r.left() < available.right()) {
+        if r.top() <= available.top() {
+            top = top.max(r.bottom() + 8.);
+        } else {
+            bottom = bottom.min(r.top() - 8.);
+        }
+    }
     Rect::from_min_max(
-        pos2(left, available.top()),
-        pos2(available.right(), bottom.max(available.top() + 1.)),
-    )
-}
-
-fn primary(ui: &mut Ui, text: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(text).color(theme::paint(neutral::CANVAS)))
-            .fill(theme::paint(neutral::ACCENT)),
+        pos2(left, top),
+        pos2(available.right(), bottom.max(top + 1.)),
     )
 }
 
@@ -645,19 +803,11 @@ pub(super) fn service_facts(ui: &mut Ui, source: &str, connection: &str) {
 pub(super) fn display_test(ui: &mut Ui, open: &mut bool) {
     if *open {
         ui.add_space(4.);
-        let width = ui.available_width().min(347.);
-        if operator::alert_face(
-            ui,
-            width,
-            "Display test · local example",
-            "Example alert",
-            "Preview of an in-app decision",
-            Some(crate::alerts::Level::Watch),
-            Some("End test"),
-        ) {
+        ui.label("A sample alert is shown across the top of the map. It is not a real earthquake.");
+        if ui.button("End test").clicked() {
             *open = false;
         }
-    } else if ui.button("Preview alert card").clicked() {
+    } else if ui.button("Preview an alert").clicked() {
         *open = true;
     }
 }
@@ -777,14 +927,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn presets_open_distinct_workspaces_and_personal_clears_previous_map_tools() {
-        let mut workspace = operator::Workspace::default();
+    fn presets_open_distinct_workspaces_and_restore_station_visibility() {
+        let mut workspace = crate::operator::Workspace::default();
         for (profile, view, dock, beside) in [
             (Profile::Professional, View::Map, true, true),
             (Profile::CitizenScientist, View::Array, false, false),
             (Profile::Personal, View::Watch, false, false),
         ] {
-            workspace.watch_stations = true;
+            workspace.watch_stations = false;
             workspace.details = true;
             workspace.station = Some("selected".into());
             let startup = StartupLayout::for_profile(profile);
@@ -794,7 +944,7 @@ mod tests {
                 (workspace.linked_dock, workspace.dock_beside),
                 (dock, beside)
             );
-            assert!(!workspace.details && !workspace.watch_stations && workspace.station.is_none());
+            assert!(!workspace.details && workspace.watch_stations && workspace.station.is_none());
         }
     }
 
@@ -914,6 +1064,23 @@ mod tests {
     }
 
     #[test]
+    fn finishing_monitoring_preserves_each_selected_home() -> std::io::Result<()> {
+        for profile in Profile::ALL {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("startup-layout.json");
+            let mut setup = Setup::from_path(Some(path.clone()), true);
+            let expected = StartupLayout::for_profile(profile);
+            let draft = setup.draft.as_mut().expect("first-run layout");
+            draft.layout = expected;
+            draft.monitoring = true;
+            assert!(!setup.is_open());
+            assert_eq!(setup.finish_guided(), Some(expected));
+            assert_eq!(Setup::from_path(Some(path), true).current(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn layout_choices_and_primary_actions_have_accessible_names() {
         let mut draft = Draft::new(StartupLayout::default(), true);
         let tree = crate::a11y::tree_of(|ui| {
@@ -931,7 +1098,7 @@ mod tests {
                 "{names:?}"
             );
         }
-        for command in ["Use map + alert now", "Review layout"] {
+        for command in ["Use map + alert now", "Set up monitoring…"] {
             assert!(names.contains(&command), "{names:?}");
         }
     }
@@ -1118,12 +1285,17 @@ mod tests {
         };
         frame(&mut console, now, Some(wall), Vec::new());
         let first = frame(&mut console, now, Some(wall), Vec::new());
-        let (review_button, false) =
-            widget(&first, "Personal testing setup…").ok_or("first-run review")?
+        assert!(console.setup.is_open() && !console.guide.is_open());
+        let (monitoring, false) = widget(&first, "Set up monitoring…").ok_or("monitoring setup")?
         else {
-            return Err("first-run Personal review disabled".into());
+            return Err("monitoring setup disabled".into());
         };
-        frame(&mut console, now, Some(wall), click(review_button));
+        frame(&mut console, now, Some(wall), click(monitoring));
+        assert!(console.guide.is_open() && !console.setup.is_open());
+        console.guide.close();
+        frame(&mut console, now, Some(wall), Vec::new());
+        assert!(console.setup.is_open());
+        console.setup.open_personal_review();
         const OPEN: &str = "Remember this site and open Watch";
 
         let unavailable = frame(&mut console, now, Some(wall), Vec::new());
@@ -1149,7 +1321,7 @@ mod tests {
         console.backend = Arc::new(live);
         let stale = frame(&mut console, now + life, Some(wall), Vec::new());
         assert!(widget(&stale, OPEN).is_some_and(|(_, disabled)| disabled));
-        assert!(text(&stale, "No current regional station receipts"));
+        assert!(text(&stale, "Station data delayed"));
         let missing_clock = frame(&mut console, now, None, Vec::new());
         assert!(widget(&missing_clock, OPEN).is_some_and(|(_, disabled)| disabled));
         assert!(text(&missing_clock, "Local publication timing unavailable"));

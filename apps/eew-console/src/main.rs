@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod a11y;
+mod alert_band;
+mod alert_card;
 mod alerts;
 mod archive_inspector;
 mod atlas;
@@ -10,10 +12,12 @@ mod brand;
 mod client;
 mod context;
 mod event_view;
+mod feeds;
 mod field_ui;
 mod frame_report;
 mod glyphs;
 mod jma_map;
+mod location;
 mod map_interaction;
 mod motion_ui;
 mod operator;
@@ -26,6 +30,7 @@ mod requests;
 mod scene;
 mod screenshot;
 mod setup;
+mod setup_guide;
 mod site_fields;
 mod site_ui;
 mod station_array;
@@ -114,11 +119,12 @@ fn main() -> eframe::Result<()> {
             let app: Box<dyn eframe::App> = if context_glyph_review {
                 Box::new(ContextGlyphReview::new(&cc.egui_ctx))
             } else {
-                Box::new(Console::new(
-                    &cc.egui_ctx,
-                    backend_endpoint()?,
-                    include_private_sites,
-                ))
+                let mut console =
+                    Console::new(&cc.egui_ctx, backend_endpoint()?, include_private_sites);
+                if let Some(state) = &cc.wgpu_render_state {
+                    console.atlas.enable_gpu(state);
+                }
+                Box::new(console)
             };
             Ok(app)
         }),
@@ -738,6 +744,15 @@ struct Console {
     map_interactions: map_interaction::Controller,
     /// Private-site selection and drafts; saved state remains backend-owned.
     site_ui: site_ui::State,
+    /// "Your location" sheet and its lazily built offline gazetteer.
+    location: location::Picker,
+    gazetteer: Option<Result<location::Gazetteer, String>>,
+    /// A local-file save awaiting its outcome, retried once for the session.
+    location_retry: Option<location::Candidate>,
+    location_session_only: bool,
+    guide: setup_guide::Guide,
+    /// "Play the recorded demo": the restart awaiting acknowledgement before play.
+    demo_restart: Option<eew_protocol::OpaqueId>,
     archive_inspector: archive_inspector::Inspector,
 }
 
@@ -760,6 +775,8 @@ impl Console {
         );
         let home = setup.current();
         let site_ui = site_ui::State::with_watch_preference(setup.watch_site_path());
+        // Live data is on unless the user turned it off (ADR-0115).
+        let live_wanted = feeds::Choice::load(setup.live_data_path().as_deref());
         let regions = region_ui::RegionUi::load(
             &std::env::args().skip(1).collect::<Vec<_>>(),
             setup.region_preference_path(),
@@ -820,6 +837,12 @@ impl Console {
             context_render_error: None,
             map_interactions: map_interaction::Controller::default(),
             site_ui,
+            location: location::Picker::default(),
+            gazetteer: None,
+            location_retry: None,
+            location_session_only: false,
+            guide: setup_guide::Guide::with_live_wanted(live_wanted),
+            demo_restart: None,
             archive_inspector: archive_inspector::Inspector::default(),
         }
     }
@@ -1269,6 +1292,20 @@ impl Console {
         if self.regions.is_open() {
             return;
         }
+        if self.location.is_open() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.location.close();
+                ctx.request_repaint();
+            }
+            return;
+        }
+        if self.guide.is_open() && !self.setup.is_open() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.guide.close();
+                ctx.request_repaint();
+            }
+            return;
+        }
         if self.setup.is_open() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                 self.setup.close();
@@ -1397,6 +1434,7 @@ impl eframe::App for Console {
         }
         self.map_context.poll();
         self.atlas.poll();
+        self.setup.poll_feed_startup(ctx, std::time::Instant::now());
 
         // The backend's answer for this frame, taken once so every panel in it
         // draws the same state. Reading it twice could show a status strip and
@@ -1591,6 +1629,32 @@ impl eframe::App for Console {
                         self.operator.dock_beside = true;
                     }
                     Some("night") => self.operator.dark = true,
+                    Some("sample-alert") if self.view == View::Watch => {
+                        self.operator.monitor_test = true;
+                    }
+                    Some("guide") => self.guide.open_first_run(),
+                    Some("guide-status") => self.guide.open_status(),
+                    Some(focus @ ("guide-live" | "guide-live-france")) => {
+                        self.regions.assume_saved(if focus == "guide-live" {
+                            "southern-california"
+                        } else {
+                            "metropolitan-france"
+                        });
+                        self.guide.open_first_run_at(setup_guide::Step::Live);
+                    }
+                    Some("guide-region-night") => {
+                        self.operator.dark = true;
+                        self.guide.open_first_run_at(setup_guide::Step::Region);
+                    }
+                    Some("guide-preview") if self.view == View::Watch => {
+                        self.operator.monitor_test = true;
+                        self.guide.open_status();
+                    }
+                    Some("guide-region") => self.guide.open_first_run_at(setup_guide::Step::Region),
+                    Some("guide-location") => {
+                        self.guide.open_first_run_at(setup_guide::Step::Location);
+                    }
+                    Some("guide-alerts") => self.guide.open_first_run_at(setup_guide::Step::Alerts),
                     _ => {}
                 }
                 if screenshot::argument("--screenshot-focus").as_deref() == Some("navigation") {
@@ -1755,6 +1819,8 @@ impl eframe::App for Console {
         } else {
             self.show_startup_setup(ctx, display_now, client::now_timestamp().ok());
         }
+        self.show_location_sheet(ctx);
+        self.show_setup_guide(ctx);
         // Text fields and controls resolve focus and consume input before the
         // canvas/global bindings run. A click-and-type frame must not leak a
         // space into replay control or a letter into a layer toggle.

@@ -45,6 +45,7 @@ pub(super) fn declaration(
         value["projection_schedule"] = json!(PROJECTION_SCHEDULE);
         value["projection_interval_millis"] = json!(millis);
         value["collecting_batches"] = json!(derived::MAX_PROJECTION_BATCHES);
+        value["collecting_payload_bytes_target"] = json!(derived::PROJECTION_TARGET_BYTES);
         value["pending_projections"] = json!(derived::PENDING_PROJECTIONS);
         value["in_flight_batches"] = json!(derived::MAX_PROJECTION_BATCHES);
     }

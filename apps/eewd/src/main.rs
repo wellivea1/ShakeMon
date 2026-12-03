@@ -58,6 +58,29 @@ struct Cli {
     #[arg(long, requires = "inspect_regional_event_archive")]
     regional_event_archive_ordinal: Option<u64>,
 
+    /// Write a region's default live setup (ADR-0115): fetch and pin its station
+    /// metadata once, then write profiles, descriptor and rolling configuration
+    /// under --live-root. One bounded HTTPS request; no waveform contact.
+    #[arg(long, value_name = "REGION", requires = "live_root", conflicts_with_all = ["serve", "dry_run", "development_regional"])]
+    prepare_live_region: Option<String>,
+
+    /// The folder that holds a region's default live setup.
+    #[arg(long, value_name = "DIR", requires = "prepare_live_region")]
+    live_root: Option<PathBuf>,
+
+    /// Prepare the default live feed using the installed console's saved preferences.
+    #[arg(long, value_name = "SETTINGS_DIR", conflicts_with_all = ["serve", "dry_run", "prepare_live_region", "development_regional", "development_capture", "recorded_regional"])]
+    prepare_installed_live: Option<PathBuf>,
+
+    /// Run the default live feed after admitting the installed preparation and preferences again.
+    #[arg(long, value_name = "SETTINGS_DIR", requires_all = ["serve", "endpoint", "site_registry", "installed_stop_file"],
+        conflicts_with_all = ["prepare_live_region", "development_regional", "development_live_shadow", "regional_rolling", "regional_predecessor", "regional_policy_predecessor", "regional_observed_policy", "recorded_policy_file", "development_replay_checkpoint", "lifecycle_root", "decision_root", "development_signing_key", "config_signature"])]
+    installed_live: Option<PathBuf>,
+
+    /// A unique stop request path used by the paired desktop owner.
+    #[arg(long, value_name = "PATH", requires = "serve")]
+    installed_stop_file: Option<PathBuf>,
+
     /// Process existing verified regional SeedLink captures without provider contact.
     /// Processing clocks/order are authored; this is not continuous or latency evidence.
     #[arg(long, requires = "recorded_regional_output", conflicts_with_all = ["serve", "dry_run", "development_capture", "development_station_processing", "development_regional"])]
@@ -126,6 +149,11 @@ struct Cli {
     /// Exact SHA-256 of the finalized predecessor result supplied above.
     #[arg(long, requires = "regional_predecessor", conflicts_with_all = ["recorded_regional", "recorded_regional_output", "dry_run", "development_capture", "development_station_processing"])]
     regional_predecessor_sha256: Option<String>,
+
+    /// Rolling local successors for operator-declared public profiles (ADR-0116):
+    /// a JSON file with the rolling root, public source terms and retained runs.
+    #[arg(long, requires = "development_regional", conflicts_with_all = ["regional_predecessor", "regional_policy_predecessor", "regional_source_signature", "regional_station_view", "recorded_regional", "recorded_regional_output", "dry_run", "development_capture", "development_station_processing"])]
+    regional_rolling: Option<PathBuf>,
 
     /// Retire the last independently published observed-policy cut in a new run.
     #[arg(long, num_args=4, value_names=["DIRECTORY","DECLARATION_SHA256","CUT","CUT_SHA256"],
@@ -244,6 +272,9 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let cli = Cli::parse();
+    if let Some(settings) = &cli.prepare_installed_live {
+        return eewd::live_region::prepare_installed(settings).into();
+    }
     let runtime = match build_groundwork_runtime() {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -260,6 +291,7 @@ fn main() -> ExitCode {
     let development = cli.development_capture
         || cli.development_live_shadow
         || cli.development_regional.is_some()
+        || cli.installed_live.is_some()
         || !cli.regional_observed_policy.is_empty();
     let outcome = runtime.block_on(run(cli));
     if development {
@@ -300,20 +332,53 @@ fn validate_served_regional_recovery(cli: &Cli) -> Result<()> {
             cli.regional_station_monitor,
             "serving regional recovery requires --regional-station-monitor"
         );
+        // Rolling runs start only from a finalized predecessor result, never
+        // from a served checkpoint prefix, so they may keep the rotating
+        // compact journal that 44 live stations need (ADR-0115).
         anyhow::ensure!(
-            cli.regional_journal_segment_bytes.is_none(),
+            cli.regional_journal_segment_bytes.is_none()
+                || (cli.regional_rolling.is_some() && cli.regional_predecessor.is_none()),
             "serving regional recovery requires a plain regional journal"
         );
     }
     Ok(())
 }
 
-async fn run(cli: Cli) -> Result<()> {
+async fn run(mut cli: Cli) -> Result<()> {
+    let _installed_owner = if let Some(settings) = &cli.installed_live {
+        let (owner, descriptor, rolling) = eewd::live_region::open_installed(settings)?;
+        cli.development_regional = Some(descriptor);
+        cli.regional_rolling = Some(rolling);
+        cli.regional_station_monitor = true;
+        cli.regional_working_state = true;
+        cli.regional_station_motion = true;
+        cli.regional_checkpoint = true;
+        cli.regional_journal_segment_bytes = Some(eewd::live_region::JOURNAL_SEGMENT_BYTES);
+        Some(owner)
+    } else {
+        None
+    };
     validate_served_regional_recovery(&cli)?;
     anyhow::ensure!(
         cli.config_signature.is_none() || !cli.serve || cli.development_live_shadow,
         "--config-signature requires an application TOML consumer; ordinary --serve uses its own defaults"
     );
+    if let (Some(region), Some(root)) = (&cli.prepare_live_region, &cli.live_root) {
+        let region = eewd::live_region::region(region)
+            .with_context(|| format!("no default live setup for region {region}"))?;
+        let now = eew_core::Clock::now(&eew_core::SystemClock::new())?
+            .utc
+            .utc()
+            .unix_nanos();
+        let prepared = eewd::live_region::prepare(region, root, now)?;
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            serde_json::json!({"descriptor": prepared.descriptor, "rolling": prepared.rolling,
+                "stations": prepared.stations, "skipped": prepared.skipped})
+        )?;
+        return Ok(());
+    }
     if let [result, result_pin, terminal_pin, processing_ns] =
         cli.inspect_regional_event_archive.as_slice()
     {
@@ -386,6 +451,28 @@ async fn run(cli: Cli) -> Result<()> {
             source_signature,
             ..Default::default()
         };
+        if cli.serve
+            && let Some(rolling_path) = &cli.regional_rolling
+        {
+            anyhow::ensure!(
+                cli.regional_station_monitor,
+                "serving rolling regional runs requires --regional-station-monitor"
+            );
+            let endpoint = cli.endpoint.map_or_else(serve::default_endpoint, Ok)?;
+            return serve::run_rolling_regional_monitor(
+                path.clone(),
+                context,
+                producer,
+                rolling_options(&options),
+                read_rolling(rolling_path)?,
+                endpoint,
+                cli.service_instance_id,
+                cli.site_registry,
+                cli.development_signing_key,
+                cli.installed_stop_file,
+            )
+            .await;
+        }
         if cli.serve {
             let station = match cli.regional_station_view.as_slice() {
                 [network, station] => Some(eew_ingest::SeedLinkStationKey::new(network, station)?),
@@ -415,6 +502,26 @@ async fn run(cli: Cli) -> Result<()> {
                 stop.send_replace(true);
             }
         });
+        if let Some(rolling_path) = &cli.regional_rolling {
+            let rolling = read_rolling(rolling_path)?;
+            let summary = eewd::development_regional::run_rolling(
+                path,
+                &context,
+                producer,
+                Arc::new(eew_core::SystemClock::new()),
+                shutdown,
+                rolling_options(&options),
+                &rolling,
+            )
+            .await;
+            interrupt.abort();
+            writeln!(
+                io::stdout().lock(),
+                "{}",
+                serde_json::to_string_pretty(&summary?)?
+            )?;
+            return Ok(());
+        }
         let result = eewd::development_regional::run_with_admission(
             path,
             &context,
@@ -538,6 +645,7 @@ async fn run(cli: Cli) -> Result<()> {
                     signature: cli.source_signature,
                     public_key: cli.trusted_source_key,
                 }),
+            cli.installed_stop_file,
         )
         .await;
     }
@@ -748,6 +856,29 @@ fn prepare_schema_three_boundary(config: &ValidatedConfig, dry_run: bool) -> Res
         );
     }
     Ok(true)
+}
+
+/// A bounded read of the operator's rolling configuration (ADR-0116).
+fn read_rolling(path: &std::path::Path) -> Result<eewd::development_regional::RollingConfig> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("read rolling configuration {}", path.display()))?;
+    anyhow::ensure!(
+        bytes.len() <= 64 * 1024,
+        "rolling configuration is too large"
+    );
+    serde_json::from_slice(&bytes).context("rolling configuration")
+}
+
+const fn rolling_options(
+    options: &eewd::development_regional::RegionalRunOptions,
+) -> eewd::development_regional::RollingRunOptions {
+    eewd::development_regional::RollingRunOptions {
+        working_retirement: options.working_retirement,
+        checkpoint: options.checkpoint,
+        shadow_dsp: options.shadow_dsp,
+        station_motion: options.station_motion,
+        journal_segment_bytes: options.journal_segment_bytes,
+    }
 }
 
 #[cfg(test)]
@@ -1229,6 +1360,37 @@ mod tests {
                     .contains("requires a plain regional journal")
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn only_served_rolling_runs_may_segment_a_checkpointed_journal() -> anyhow::Result<()> {
+        let rolling = Cli::try_parse_from([
+            "eewd",
+            "--serve",
+            "--development-regional",
+            "private.json",
+            "--regional-rolling",
+            "rolling.json",
+            "--regional-station-monitor",
+            "--regional-working-state",
+            "--regional-checkpoint",
+            "--regional-journal-segment-bytes",
+            "8388608",
+        ])?;
+        validate_served_regional_recovery(&rolling)?;
+        let single = Cli::try_parse_from([
+            "eewd",
+            "--serve",
+            "--development-regional",
+            "private.json",
+            "--regional-station-monitor",
+            "--regional-working-state",
+            "--regional-checkpoint",
+            "--regional-journal-segment-bytes",
+            "8388608",
+        ])?;
+        assert!(validate_served_regional_recovery(&single).is_err());
         Ok(())
     }
 

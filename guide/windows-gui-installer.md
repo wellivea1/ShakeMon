@@ -1,6 +1,6 @@
 # ShakeMon GUI installer and personal test setup
 
-[Windows developer rehearsal](windows-test-release.md) · [Desktop design language](design-language.md) · [Local service](reference/local-service.md)
+[Install the Windows tester](windows-install.md) · [Windows developer rehearsal](windows-test-release.md) · [Desktop design language](design-language.md) · [Local service](reference/local-service.md)
 
 The proposed Windows x64 installer opens a branded, per-user wizard from `ShakeMon-Setup-x64.exe`. A clean installation includes the desktop console, its paired background daemon and two offline station replays. **Finish** can open ShakeMon, where the user chooses a region and can set up personal live test alerts. **Map + alert** is the default starting layout.
 
@@ -88,8 +88,14 @@ daemon available. Opening `ShakeMon.exe` again uses the same owner for that
 Windows user, session and version directory. `ShakeMon.exe --stop`
 terminates that owner's offline process group.
 
-This launch path is limited to the authored, session-only offline runtime.
-A durable live runtime requires its own drain and maintenance protocol.
+An offline rehearsal stage compiles an offline-only launcher. A bounded
+regional development tester stage also starts the offline service and opens
+the map immediately. The paired daemon checks the saved live preference and
+prepares the supported station metadata in a separate process. An eligible
+live service replaces the offline service at the same local endpoint with a
+fresh service identity. Stop requests drain the service before a switch.
+If live preparation or startup fails, the map explains the offline state
+and offers a retry.
 
 Include the original `payload/package-manifest.json` and the separately
 receipted `payload/ShakeMon.exe` alongside the manifest's 28 listed members.
@@ -160,7 +166,9 @@ files, Windows Installer identity and registration under
 `HKCU\Software\ShakeMon\Installer\Versions\VERSION`. A second package
 with the same version is refused. Repair and removal use that version's
 registered directory. Settings and user recordings live outside the installer
-inventory. The runtime MSI leaves the current Start menu shortcut alone.
+inventory. A bounded regional development tester registers one versioned
+Start menu entry. The offline rehearsal MSI leaves Start menu shortcuts to
+the separate activation tool.
 
 The Windows rehearsal stages two versions and uses the native shortcut
 helper to switch a test link with one move in the same directory. It
@@ -225,14 +233,14 @@ The catalog pin comes from the staged manifest. A region switch brings over
 the verified replay and its station identities. **Change region…** also opens
 the picker from Watch **Details** and the analytical **Tools** menu.
 
-Keep the setup sheet above the map, at the upper right on wide windows. Keep one Watch card at the lower left. The map is useful immediately with either bundled replay. **Use offline replay** closes setup into a saved Map + alert start, or the user can choose a different start from **Startup layout…**. Station explorer and Network monitor use the same admitted region and source. [First-run and workspace rules](design-language.md#first-launch-and-startup-layout)
+Keep the setup sheet above the map, at the upper right on wide windows. The lower-left Watch card gives way to the top band during an active alert or preview. **Use map + alert now** saves the personal layout. **Set up monitoring…** lets the user select a startup region, review its feed, or explicitly open either bundled replay. Station explorer and Network monitor use the same admitted region and source. [First-run and workspace rules](design-language.md#first-launch-and-startup-layout)
 
 | Step | User-facing controls | Service and state checks |
 | --- | --- | --- |
 | Region | **Southern California** and **Metropolitan France**. Each card shows **Offline replay included**. **Continue** or **Use offline replay**. | Use the admitted extent, source and complete station identities. Bundled offline files are authored and carry a replay clock. |
 | Mode | **Open station replay** or **Set up personal test alerts**. The user can defer setup. | Personal test mode uses a configured local live-shadow session. Show live profile availability separately from access to each replay. |
 | Live feed | **Choose a live feed** lists profiles provisioned for the selected region. Show the profile name and the kind of test decision it supports. A profile awaiting verification reads **Awaiting verification for this build** and is unavailable to enable. Offer the offline recording when live setup is unavailable. | Resolve profile, provider configuration, allowed scope and local policy from the existing service. An entry in the offline catalog supplies an offline session only. The current live cut establishes availability. |
-| Monitored site | Choose a point on the map or enter exact coordinates, confirm a name and review the private local save. | Reuse the existing site registry, revision and profile. An out-of-scope site needs a supported site or region. A refusal leaves the prior site valid for its prior scope. |
+| Monitored site | **Set your location…**: search the bundled place names offline, **Choose on map**, or enter coordinates; review the private local save. [Set your location](console.md#set-your-location) | Reuse the existing site registry, revision and profile. An out-of-scope site needs a supported site or region. A refusal leaves the prior site valid for its prior scope. |
 | Feed checks | Show the test feed profile and one row each for connection, eligible receipts, clock quality and applicable local policy. **Check again** or **Open offline replay** when unavailable. | Use one current coherent cut. Distinguish no configured profile, feed connection loss, unusable or stale data, unavailable clock and unavailable policy. Show the original sample time and receipt age in Details. |
 | Review local alerts | Review the site, the observed or conditional basis supported by the active profile and the in-app presentation. Offer **Try a display test** and **Enable personal test alerts**. | Display the test in a clearly labelled sample card in the sheet. The current Watch card stays visible. A real alert closes the display test. The sample never enters policy or decision history. Enabling binds the site and eligible policy to Watch. The current cut determines the next state. |
 | Watch | Single card with source, local state and **Details**. Include **Personal testing setup…**, **Change region…** and **Startup layout…** in Details and the analytical Tools menu. **Open offline replay** returns directly to the selected region's bundled replay. | Retain the exact mode, site, policy, input lineage, decision identity, revision and lease. Historical terminal records keep their original state and are never shown as a new alert on a fresh connection. |
@@ -260,6 +268,10 @@ Current authored localhost validation covers ordinary station motion, an active 
 | Installed runtime | Verify signed setup and the paired binaries on a clean standard-user Windows x64 machine. Check both included offline feeds, runtime startup and isolation, access controls, upgrades, rollback, repair, removal and the compact accessible Watch flow. |
 
 A verified personal-testing build can scope delivery to the in-app Watch card. Qualification for public warning distribution, physical devices and protective action is tracked separately. External warning delivery and automated protective action stay disabled. The experimental installer implements personal live setup once the supported profile and local decision path satisfy the checks above.
+
+### Verify the installed map
+
+Launch the packaged console with the network unavailable. Open both bundled regions and compare a regional and a local camera view at standard and high display scaling. Confirm a coastal harbor, a lake with islands and inland relief retain their geometry while panning and zooming. Switch to the night palette and open the station trace dock on the same recording. The intensity field must retain its original cells. **Map sources** in Watch details or the **Tools** menu identifies the geographic data. Record the exact payload size, renderer adapter and package digest with the installer test. [Atlas sources](../assets/map-context/operator/README.md) · [Capture and filter comparison](reference/ui-capture.md#compare-terrain-filters)
 
 ### Implementation handoff
 

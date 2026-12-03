@@ -47,6 +47,7 @@ pub(super) fn fixture() -> Result<(super::BackendService, ManualClock, View), Bo
         products: Arc::from([]),
         active_transport_session: Some(Arc::from("authored.1")),
         count_lane: None,
+        vertical_motion: None,
         waveform_support: Vec::new(),
         health: Health {
             observed: clock.now()?,
@@ -469,6 +470,172 @@ fn regional_monitor_keeps_closed_prefix_only_for_the_exact_current_receipt()
         assert!(service.poll_development_live_station()?.is_some());
         check(&service, &[], expected_window);
     }
+    Ok(())
+}
+
+#[test]
+fn regional_monitor_publishes_vertical_lanes_only_while_connected() -> Result<(), Box<dyn Error>> {
+    use crate::{
+        LinkState,
+        live_station::{monitor, vertical_motion},
+        waveform::LiveWaveformHistory,
+    };
+    use eew_ingest::SeedLinkStationKey;
+
+    let (_, _, mut view) = fixture()?;
+    let source = "FDSN:CI_GSC__H_N_Z";
+    view.health.configured_sources = vec![source.to_owned()];
+    view.health.channels[0].canonical_source = source.to_owned();
+    let start = view.health.channels[0].sample_start_utc;
+    let peak = |value: Option<f64>, unit: &str| vertical_motion::Peak {
+        unit: serde_json::json!(unit),
+        value,
+        unavailable: value
+            .is_none()
+            .then(|| serde_json::json!("conversion_warmup")),
+        method: "native".to_owned(),
+        valid_sample_count: 50,
+    };
+    let lane = vertical_motion::Lane {
+        canonical_source: source.to_owned(),
+        component_basis: vertical_motion::COMPONENT_BASIS.to_owned(),
+        response_profile: serde_json::json!("compensated_anchor_v5"),
+        method: eew_core::VERTICAL_MOTION_IDENTITY.to_owned(),
+        counters: vertical_motion::Counters {
+            records_admitted: 4,
+            windows: 1,
+            pga_available: 1,
+            ..vertical_motion::Counters::default()
+        },
+        windows: vec![vertical_motion::Window {
+            window_index: 0,
+            window_start_utc: start,
+            window_end_exclusive_utc: eew_domain::UtcTimestamp::from_unix_nanos(
+                start.unix_nanos() + 1_000_000_000,
+            )?,
+            reference_capture_record_id: view.health.channels[0].capture_record_id.clone(),
+            pga: peak(Some(0.02), "metres_per_second_squared"),
+            pgv: peak(None, "metres_per_second"),
+            reset: true,
+        }],
+        warning_capability: false,
+    };
+    view.vertical_motion = Some(lane.clone());
+    let subscription = |receiver| -> Result<_, Box<dyn Error>> {
+        Ok(vec![monitor::Subscription {
+            station: SeedLinkStationKey::new("CI", "GSC")?,
+            receiver,
+            waveforms: LiveWaveformHistory::default(),
+        }])
+    };
+    let product_id = super::identity(vertical_motion::PRODUCT_ID)?;
+    let roster_id = super::identity(monitor::PRODUCT_ID)?;
+    let published = |service: &super::BackendService| -> Result<_, Box<dyn Error>> {
+        let product = service
+            .store
+            .get(&product_id)
+            .ok_or("no vertical product")?;
+        let roster = service.store.get(&roster_id).ok_or("no roster")?;
+        assert_eq!(product.revision, roster.revision);
+        assert_eq!(product.payload_schema_version, vertical_motion::SCHEMA);
+        let details: vertical_motion::Details = serde_json::from_value(product.payload.clone())?;
+        assert!(details.valid());
+        Ok(details.lanes)
+    };
+
+    let (mut service, clock, _) = fixture()?;
+    let (sender, receiver) = tokio::sync::watch::channel(Arc::new(view.clone()));
+    service.attach_development_regional_station_monitor(subscription(receiver)?)?;
+    assert_eq!(published(&service)?, vec![lane.clone()]);
+
+    // A lost link withholds the windows instead of leaving them on display.
+    clock.advance(DurationNanos::from_nanos(1))?;
+    let mut lost = view.clone();
+    lost.version += 1;
+    lost.health.observed = clock.now()?;
+    lost.health.transport_link = LinkState::Lost;
+    lost.active_transport_session = None;
+    sender.send_replace(Arc::new(lost));
+    assert!(service.poll_development_live_station()?.is_some());
+    assert!(published(&service)?.is_empty());
+
+    // A lane outside the station's configured sources is refused.
+    let mut foreign = view.clone();
+    if let Some(lane) = foreign.vertical_motion.as_mut() {
+        lane.canonical_source = "FDSN:CI_XYZ__H_H_Z".to_owned();
+    }
+    let (mut refused, _, _) = fixture()?;
+    let (_sender, receiver) = tokio::sync::watch::channel(Arc::new(foreign));
+    assert!(
+        refused
+            .attach_development_regional_station_monitor(subscription(receiver)?)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn a_rolling_successor_replaces_the_regional_monitor_at_a_fresh_epoch() -> Result<(), Box<dyn Error>>
+{
+    use crate::{
+        live_station::{monitor, nowcast::tests::regional_desktop_motion_fixture},
+        waveform::LiveWaveformHistory,
+    };
+    use eew_ingest::SeedLinkStationKey;
+
+    let mut senders = Vec::new();
+    let mut subscription = |view: &View| -> Result<_, Box<dyn Error>> {
+        let (sender, receiver) = tokio::sync::watch::channel(Arc::new(view.clone()));
+        senders.push(sender);
+        Ok(vec![monitor::Subscription {
+            station: SeedLinkStationKey::new("CI", "GSC")?,
+            receiver,
+            waveforms: LiveWaveformHistory::default(),
+        }])
+    };
+    let (mut service, clock, mut view) = fixture()?;
+    let source = "FDSN:CI_GSC__H_N_Z";
+    view.health.configured_sources = vec![source.to_owned()];
+    view.health.channels[0].canonical_source = source.to_owned();
+    assert!(
+        service
+            .replace_development_regional_station_monitor(subscription(&view)?)
+            .is_err(),
+        "nothing to replace yet"
+    );
+    service.attach_development_regional_station_monitor(subscription(&view)?)?;
+    let (motion, _) = regional_desktop_motion_fixture(&clock)?;
+    let (_first_run, nowcast) = motion.regional_publication_channel()?;
+    service.attach_development_regional_nowcast(nowcast)?;
+    let first_epoch = service.stream_epoch.clone();
+    let first_generation = service.stream_generation;
+
+    // A successor run starts its own views from version zero.
+    clock.advance(DurationNanos::from_nanos(1))?;
+    let mut successor = view.clone();
+    successor.health.observed = clock.now()?;
+    service.replace_development_regional_station_monitor(subscription(&successor)?)?;
+    assert_ne!(service.stream_epoch, first_epoch);
+    assert_eq!(service.stream_generation, first_generation + 1);
+    assert!(service.pending_resnapshot);
+    assert!(service.regional_station_monitor_attached());
+    // The finished run's direct-motion owner went with it, so the
+    // successor's own attaches without a conflict.
+    let (motion, _) = regional_desktop_motion_fixture(&clock)?;
+    let (_successor_run, nowcast) = motion.regional_publication_channel()?;
+    service.attach_development_regional_nowcast(nowcast)?;
+
+    // A refused successor leaves the current attachment in place.
+    let epoch = service.stream_epoch.clone();
+    let mut broken = successor.clone();
+    broken.health.configured_sources.clear();
+    assert!(
+        service
+            .replace_development_regional_station_monitor(subscription(&broken)?)
+            .is_err()
+    );
+    assert_eq!(service.stream_epoch, epoch);
+    assert!(service.regional_station_monitor_attached());
     Ok(())
 }
 

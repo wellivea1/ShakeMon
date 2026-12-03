@@ -7,6 +7,7 @@
 pub mod development_capture;
 pub mod development_regional;
 pub mod development_station;
+pub mod live_region;
 pub mod live_stationxml;
 pub mod recorded_regional;
 pub mod regional_policy_publication;

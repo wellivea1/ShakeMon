@@ -1,0 +1,488 @@
+//! Default live region setup (ADR-0115 steps 3 and 5, ADR-0116, ADR-0117).
+//!
+//! `prepare` fetches the region's station metadata once from the provider's
+//! FDSN station service, admits and pins it, and writes everything a rolling,
+//! serving daemon needs: one profile per station that has all three HN
+//! accelerometer components, the regional descriptor with a shaking grid and
+//! an experimental site policy, and the rolling configuration that follows the
+//! user's saved site. `write` is the network-free part, so tests can use
+//! authored StationXML.
+//!
+//! The defaults are experimental and unselected: no accuracy is claimed. The
+//! site policy issues at a PGA of 0.39 m/s² (about the onset of MMI V in the
+//! Wald et al. 1999 PGA ranges) and retains above 0.30 m/s². Station
+//! diagnostics are off and the journal is compact; runs last five minutes,
+//! the development capture cap, and the last six are kept.
+
+mod installed;
+pub use installed::{open_installed, prepare_installed};
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use eew_domain::{
+    EndpointId, ProviderId, ServerReceiptTimestamp, TransportSessionId, UtcTimestamp,
+};
+use eew_ingest::{
+    BoundedHttpsClient, BoundedHttpsLimits, BoundedHttpsRequest, StationXmlAdmissionProfile,
+    StationXmlLimits, StationXmlSnapshotProvenance, admit_stationxml,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+/// One region's live defaults.
+#[derive(Clone, Copy, Debug)]
+pub struct Region {
+    pub id: &'static str,
+    pub network: &'static str,
+    pub stations: &'static [&'static str],
+    /// West, south, east, north.
+    pub extent: [f64; 4],
+    /// SEED location code of the selected channels; empty for blank.
+    pub location: &'static str,
+    /// Band and instrument codes of the selected channels, such as "HN".
+    pub channels: &'static str,
+    pub seedlink_host: &'static str,
+    pub seedlink_port: u16,
+    /// "tls" or "plaintext".
+    pub security: &'static str,
+    pub metadata_host: &'static str,
+    /// How the provider's StationXML is admitted.
+    pub admission: StationXmlAdmissionProfile,
+    pub source_terms_id: &'static str,
+    pub rights_reference: &'static str,
+}
+
+/// Southern California: the CI stations EarthScope streamed in real time
+/// inside the region on 2026-12-01 (claude-live-sources-inventory-20261201).
+pub const SOUTHERN_CALIFORNIA: Region = Region {
+    id: "southern-california",
+    network: "CI",
+    stations: &[
+        "ADO", "BAK", "BAR", "BBR", "BC3", "BEL", "BFS", "CHF", "CIA", "DAN", "DEC", "DGR", "DJJ",
+        "EDW2", "FMP", "GMR", "GSC", "HEC", "IKP", "IRM", "ISA", "LRL", "MPM", "MPP", "MUR", "MWC",
+        "OSI", "PASC", "PHL", "PLM", "RPV", "RRX", "SBC", "SCI2", "SHO", "SLA", "SMM", "SNCC",
+        "SVD", "SWS", "TUQ", "USC", "VES", "VOG", "VTV",
+    ],
+    extent: [-121.2, 31.55, -115.1, 36.4],
+    location: "",
+    channels: "HN",
+    seedlink_host: "rtserve.earthscope.org",
+    seedlink_port: 18500,
+    security: "tls",
+    metadata_host: "service.earthscope.org",
+    // EarthScope documents carry its station network annotation.
+    admission: StationXmlAdmissionProfile::ProviderV5,
+    source_terms_id: "earthscope-public-seedlink-20261201",
+    rights_reference: "Public CI waveforms via EarthScope SeedLink \
+        https://docs.earthscope.org/service/seedlink/ ; terms \
+        https://www.earthscope.org/terms-of-service/ ; Caltech/USGS Southern California Seismic \
+        Network https://doi.org/10.7914/SN/CI ; SCEDC https://doi.org/10.7909/C3WD3xH1",
+};
+
+/// The regions with a default live setup.
+pub fn region(id: &str) -> Option<&'static Region> {
+    [&SOUTHERN_CALIFORNIA]
+        .into_iter()
+        .find(|region| region.id == id)
+}
+
+const COMPONENTS: [&str; 3] = ["E", "N", "Z"];
+const GRID_SPACING_DEG: f64 = 0.2;
+// Development capture caps a run at 300 s, 4096 records and 8192 files.
+const RUN_MILLIS: u64 = 300_000;
+// A five-minute run of 44 stations keeps about 160-300 MB on disk.
+const RETAINED_RUNS: u64 = 6;
+/// Sealed journal epochs a run may use; each holds about three minutes.
+const JOURNAL_EPOCHS: u64 = 8;
+/// The journal segment size the daemon is started with (`--regional-journal-segment-bytes`).
+pub const JOURNAL_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STATIONXML_BYTES: usize = 16 * 1024 * 1024;
+
+/// What `prepare` and `write` produced.
+#[derive(Debug)]
+pub struct Prepared {
+    pub descriptor: PathBuf,
+    pub rolling: PathBuf,
+    /// Stations with all three components in the admitted metadata.
+    pub stations: Vec<String>,
+    /// Stations left out because a component was missing.
+    pub skipped: Vec<String>,
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn toml_path(path: &Path) -> Result<String> {
+    let text = path
+        .to_str()
+        .context("live paths must be UTF-8")?
+        .replace('\\', "/");
+    ensure!(
+        !text.contains('"'),
+        "live paths must not contain quotation marks"
+    );
+    Ok(text)
+}
+
+/// The FDSN station request for the region's channels at response level.
+pub fn metadata_target(region: &Region, start: &str) -> String {
+    let location = if region.location.is_empty() {
+        "--"
+    } else {
+        region.location
+    };
+    let channels = COMPONENTS.map(|component| format!("{}{component}", region.channels));
+    format!(
+        "/fdsnws/station/1/query?net={}&sta={}&loc={location}&cha={}&starttime={start}\
+         &level=response&includerestricted=false&format=xml&nodata=204",
+        region.network,
+        region.stations.join(","),
+        channels.join(",")
+    )
+}
+
+/// The canonical source of one component, as admitted metadata names it.
+fn canonical(region: &Region, station: &str, component: &str) -> String {
+    let mut codes = region.channels.chars();
+    let band = codes.next().unwrap_or('H');
+    let instrument = codes.next().unwrap_or('N');
+    format!(
+        "FDSN:{}_{station}_{}_{band}_{instrument}_{component}",
+        region.network, region.location
+    )
+}
+
+fn profile(region: &Region, station: &str, data: &Path) -> Result<String> {
+    let user_agent = format!("ShakeMon/{}", env!("CARGO_PKG_VERSION"));
+    Ok(format!(
+        r#"# ShakeMon default live profile ({id}); written by eewd --prepare-live-region.
+schema_version = 4
+
+[runtime]
+channel_capacity = 48
+
+[capture]
+max_payload_bytes = 4096
+
+[capture.run_safety]
+max_duration_millis = {RUN_MILLIS}
+capacity_check_interval_millis = 5000
+max_records = 4096
+max_original_payload_bytes = 16777216
+max_finalized_bytes = 67108864
+max_temporary_bytes = 1048576
+max_file_count = 8192
+max_staging_bytes = 1048576
+warning_free_bytes = 2147483648
+stop_free_bytes = 1073741824
+reserved_operator_bytes = 536870912
+
+[capture.data_directory]
+kind = "absolute"
+path = "{data}"
+
+[capture.integration]
+mode = "development_serial"
+source_terms_id = "{terms}"
+rights_reference = "{rights}"
+retention_days = 1
+
+[provider]
+enabled = true
+id = "earthscope-seedlink"
+
+[provider.seedlink]
+host = "{host}"
+port = {port}
+protocol = "v4"
+user_agent = "{user_agent}"
+security = "{security}"
+network = "{network}"
+station = "{station}"
+selectors = [{selectors}]
+connection_timeout_ms = 10000
+negotiation_timeout_ms = 10000
+frame_timeout_ms = 30000
+max_v4_payload_bytes = 1024
+max_frame_bytes = 1296
+reconnect_initial_ms = 1000
+reconnect_maximum_ms = 30000
+# Development allows three retries; a longer outage ends the run and the
+# rolling supervisor starts a successor after its back-off.
+reconnect_maximum_attempts = 3
+
+[live_stationxml]
+enabled = false
+"#,
+        id = region.id,
+        data = toml_path(data)?,
+        terms = region.source_terms_id,
+        rights = region.rights_reference,
+        host = region.seedlink_host,
+        port = region.seedlink_port,
+        security = region.security,
+        network = region.network,
+        selectors = COMPONENTS
+            .map(|component| format!("\"{}_{}{component}.D\"", region.location, region.channels))
+            .join(", "),
+    ))
+}
+
+fn grid(region: &Region) -> Value {
+    let [west, south, east, north] = region.extent;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a region extent over 0.2 degree spacing is a few dozen cells"
+    )]
+    let cells = |span: f64| ((span / GRID_SPACING_DEG).ceil() as u32) + 1;
+    json!({
+        "grid": {"grid_id": format!("{}.0p2deg", region.id), "crs": "EPSG:4326",
+            "rows": cells(north - south), "columns": cells(east - west),
+            "min_latitude_deg": south, "max_latitude_deg": north,
+            "min_longitude_deg": west, "max_longitude_deg": east},
+        "radius_km": 40.0, "decay_exponent": 1.0, "extrapolation_radius_km": 15.0,
+        "maximum_data_age_nanos": 10_000_000_000_i64
+    })
+}
+
+fn policy(region: &Region) -> Value {
+    let [west, south, east, north] = region.extent;
+    // A placeholder site; each run replaces it with the user's saved site.
+    let time = "2026-12-01T00:00:00Z";
+    json!({
+        "site": {"schema_version": eew_protocol::MONITORED_SITE_STATE_SCHEMA,
+            "site_id": format!("{}.placeholder", region.id), "revision": 1,
+            "label": "Region placeholder", "latitude_degrees": f64::midpoint(south, north),
+            "longitude_degrees": f64::midpoint(west, east), "horizontal_uncertainty_metres": 0.0,
+            "location_source": "manual", "acquired_utc": time, "persistence": "session_only",
+            "privacy": "private_local_exact", "active": true, "created_utc": time,
+            "updated_utc": time},
+        "policy": {"profiles": [{"policy_id": eew_backend::site::policy::current::INSTALLED_OBSERVED_PROFILE, "policy_class": "human",
+            "measure": "pga", "rule": {"kind": "observed_finite_window"},
+            "levels": [{"ordinal": 1, "issue_score": 0.39, "retain_score": 0.30}],
+            "maximum_lease_nanos": 10_000_000_000_u64}]},
+        "evidence_class": "component_only"
+    })
+}
+
+fn pin(path: &Path, bytes: &[u8], authority: &str) -> Result<Value> {
+    fs::write(path, bytes)?;
+    Ok(json!({"path": path, "sha256": sha256(bytes), "authority": authority}))
+}
+
+/// Writes the region's live setup under `root` from admitted StationXML.
+/// Nothing here contacts a provider.
+pub fn write(
+    region: &Region,
+    root: &Path,
+    stationxml: &[u8],
+    retrieved_unix_nanos: i64,
+    session: &str,
+    source_url: &str,
+) -> Result<Prepared> {
+    write_with_rolling_root(
+        region,
+        root,
+        &root.join("rolling"),
+        stationxml,
+        retrieved_unix_nanos,
+        session,
+        source_url,
+    )
+}
+
+fn write_with_rolling_root(
+    region: &Region,
+    root: &Path,
+    rolling_root: &Path,
+    stationxml: &[u8],
+    retrieved_unix_nanos: i64,
+    session: &str,
+    source_url: &str,
+) -> Result<Prepared> {
+    ensure!(root.is_absolute(), "the live root must be an absolute path");
+    let retrieved =
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(retrieved_unix_nanos)?);
+    let provenance = StationXmlSnapshotProvenance::new(
+        ProviderId::new("earthscope-station")?,
+        EndpointId::new("earthscope-fdsnws-station-1")?,
+        TransportSessionId::new(session)?,
+        retrieved,
+        source_url.to_owned(),
+    )?
+    .with_admission_profile(region.admission);
+    let parser_identity = provenance.parser_identity().to_owned();
+    let admitted = admit_stationxml(stationxml, provenance, StationXmlLimits::default())
+        .context("the region's station metadata was not admitted")?;
+    let now = retrieved.utc();
+    let (stations, skipped): (Vec<&str>, Vec<&str>) =
+        region.stations.iter().copied().partition(|station| {
+            COMPONENTS.iter().all(|component| {
+                admitted
+                    .catalog()
+                    .resolve(&canonical(region, station, component), now)
+                    .is_some()
+            })
+        });
+    ensure!(
+        !stations.is_empty(),
+        "no {} station has all three {} components in the fetched metadata",
+        region.id,
+        region.channels
+    );
+
+    let base = root.join("base");
+    fs::create_dir_all(&base)?;
+    fs::create_dir_all(root.join("data"))?;
+    let metadata_path = base.join("stations.xml");
+    fs::write(&metadata_path, stationxml)?;
+    let mut profiles = Vec::new();
+    for station in &stations {
+        let text = profile(region, station, &root.join("data").join(station))?;
+        let path = base.join(format!("profile-{station}.toml"));
+        fs::write(&path, &text)?;
+        profiles.push(json!({"path": path, "sha256": sha256(text.as_bytes())}));
+    }
+    let mut grid = pin(
+        &base.join("grid.json"),
+        &serde_json::to_vec_pretty(&grid(region))?,
+        &format!("shakemon.live.{}", region.id),
+    )?;
+    // Each projection compares every cell with each station's PGA and PGV
+    // inputs, twice.
+    grid["maximum_cell_comparisons"] = json!(
+        grid_cells(region)
+            .saturating_mul(u64::try_from(stations.len())?)
+            .saturating_mul(4)
+    );
+    let policy = pin(
+        &base.join("policy.json"),
+        &serde_json::to_vec_pretty(&policy(region))?,
+        &format!("shakemon.live.{}", region.id),
+    )?;
+    let descriptor = json!({
+        "schema_version": "eew.development-regional/1",
+        "format": "mini_seed2",
+        "connections": [{"id": "earthscope", "profiles": profiles}],
+        "stations": stations.iter().map(|station| json!({"network": region.network,
+            "station": station, "selected_connection": "earthscope"})).collect::<Vec<_>>(),
+        "metadata": [{"path": metadata_path, "sha256": sha256(stationxml),
+            "provider_id": "earthscope-station", "endpoint_id": "earthscope-fdsnws-station-1",
+            "session_id": session, "retrieved_at": retrieved_unix_nanos,
+            "source_url": source_url, "parser_identity": parser_identity}],
+        "metadata_rights_reference": region.rights_reference,
+        "station_queue_capacity": 48,
+        "verified_station_assembly": {"release": "complete_triplet_or_deadline",
+            "maximum_wait_nanos": 5_000_000_000_u64,
+            "triplets": stations.iter().map(|station| COMPONENTS.map(|component|
+                canonical(region, station, component))).collect::<Vec<_>>()},
+        "verified_station_response_preparation_utc_nanos": retrieved_unix_nanos,
+        "verified_station_diagnostics": false,
+        // Measured live on 2026-12-03: 44 stations write about 3 MB/s of
+        // journal, mostly repeated observation evidence. The compact gzip
+        // journal stores the repeats once and rotates sealed epochs, each
+        // with its own budget; a run needs `--regional-checkpoint` and
+        // `--regional-journal-segment-bytes`.
+        "verified_journal_encoding": "gzip_compact_epoch",
+        "verified_journal_maximum_epochs": JOURNAL_EPOCHS,
+        "verified_direct_motion_journal_maximum_epochs": JOURNAL_EPOCHS,
+        // One projection per batch fell behind with 44 stations; collect
+        // batches for half a second per projection instead.
+        "verified_direct_motion_interval_millis": 500,
+        // A policy cut was about 277 KB live, so 200 cuts keep each
+        // publication epoch under its 64 MiB limit.
+        "verified_observed_policy_publication_epochs": {"maximum_epochs": 16,
+            "cuts_per_epoch": 200},
+        "verified_direct_motion": grid,
+        "verified_observed_policy": policy,
+    });
+    let descriptor_path = base.join("regional.json");
+    fs::write(&descriptor_path, serde_json::to_vec_pretty(&descriptor)?)?;
+    let rolling_path = root.join("rolling.json");
+    fs::write(
+        &rolling_path,
+        serde_json::to_vec_pretty(&json!({"root": rolling_root,
+            "public_source_terms": [region.source_terms_id],
+            "retained_runs": RETAINED_RUNS, "failure_backoff_millis": 30_000,
+            "follow_saved_site": true, "minimum_site_rotation_millis": 60_000}))?,
+    )?;
+    Ok(Prepared {
+        descriptor: descriptor_path,
+        rolling: rolling_path,
+        stations: stations
+            .iter()
+            .map(|station| (*station).to_owned())
+            .collect(),
+        skipped: skipped
+            .iter()
+            .map(|station| (*station).to_owned())
+            .collect(),
+    })
+}
+
+fn grid_cells(region: &Region) -> u64 {
+    let grid = grid(region);
+    grid["grid"]["rows"].as_u64().unwrap_or(0) * grid["grid"]["columns"].as_u64().unwrap_or(0)
+}
+
+/// Fetches the region's station metadata once and writes its live setup.
+/// This is the only provider contact; it is a single bounded HTTPS request.
+pub fn prepare(region: &Region, root: &Path, now_unix_nanos: i64) -> Result<Prepared> {
+    prepare_for_rolling(region, root, &root.join("rolling"), now_unix_nanos)
+}
+
+fn prepare_for_rolling(
+    region: &Region,
+    root: &Path,
+    rolling_root: &Path,
+    now_unix_nanos: i64,
+) -> Result<Prepared> {
+    let start =
+        eew_protocol::ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(now_unix_nanos)?)
+            .to_string();
+    let request_target = metadata_target(region, start.get(..19).context("start time")?);
+    let request = BoundedHttpsRequest {
+        host: region.metadata_host.to_owned(),
+        url: format!("https://{}{request_target}", region.metadata_host),
+        request_target,
+        user_agent: format!("ShakeMon/{}", env!("CARGO_PKG_VERSION")),
+        accept: "application/xml".to_owned(),
+        accept_encoding: "identity".to_owned(),
+        limits: BoundedHttpsLimits {
+            maximum_header_bytes: 32 * 1024,
+            maximum_header_fields: 64,
+            maximum_body_bytes: MAX_STATIONXML_BYTES,
+            connect_timeout_ns: 10_000_000_000,
+            read_write_timeout_ns: 30_000_000_000,
+            request_deadline_ns: 60_000_000_000,
+            total_deadline_ns: 90_000_000_000,
+        },
+    };
+    let mut client = BoundedHttpsClient::new().context("TLS client")?;
+    let attempt = client.execute(&request);
+    let response = match attempt.result {
+        Ok(response) => response,
+        Err(failure) => bail!("station metadata request failed: {failure}"),
+    };
+    ensure!(
+        response.status == 200,
+        "station metadata request returned HTTP {}",
+        response.status
+    );
+    let session = format!("shakemon-live-{now_unix_nanos}");
+    write_with_rolling_root(
+        region,
+        root,
+        rolling_root,
+        &response.body,
+        now_unix_nanos,
+        &session,
+        &request.url,
+    )
+}

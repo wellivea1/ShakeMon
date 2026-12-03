@@ -9176,3 +9176,928 @@ async fn insufficient_raw_epoch_capacity_is_refused_before_reservation_and_conta
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn declared_vertical_only_station_journals_vertical_motion_and_counts_horizontals()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
+    let port = listener.local_addr()?.port();
+    let path = descriptor(root.path(), port, port)?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    config["connections"].as_array_mut().unwrap().truncate(1);
+    config["connections"][0]["profiles"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    config["stations"].as_array_mut().unwrap().truncate(1);
+    let source = "FDSN:XF_REG01_00_H_H_Z";
+    config["verified_vertical_motion"] = json!({"stations":[{"source":source,
+        "response":"compensated_anchor_v5","release":"complete_channel_or_deadline",
+        "maximum_wait_nanos":500_000_000u64}]});
+    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    let (stop, shutdown) = watch::channel(false);
+    let working = || eewd::development_regional::RegionalRunOptions {
+        working_retirement: true,
+        station_motion: true,
+        checkpoint: true,
+        ..Default::default()
+    };
+
+    // One station is either a declared triplet or declared vertical-only.
+    let mut both = config.clone();
+    let triplet = CHANNELS.map(|channel| format!("FDSN:XF_REG01_00_H_H_{}", &channel[2..]));
+    both["verified_station_assembly"] = json!({"maximum_wait_nanos":500_000_000u64,
+        "release":"complete_triplet_or_deadline", "triplets":[triplet]});
+    fs::write(&path, serde_json::to_vec(&both)?)?;
+    let refusal = eewd::development_regional::run_with_options(
+        &path,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown.clone(),
+        working(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refusal.to_string().contains("declared vertical-only"),
+        "{refusal}"
+    );
+    assert!(!root.path().join("runs/a").exists());
+
+    fs::write(&path, serde_json::to_vec(&config)?)?;
+    let journal = root.path().join("runs/a/regional.jsonl");
+    let observed = journal.clone();
+    let packets = frames(&STATIONS[..1], 2)?;
+    let delivered = packets.len();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        negotiate(&mut stream).await?;
+        for packet in &packets {
+            stream.write_all(packet).await?;
+        }
+        StationDeliveryProgress::default()
+            .wait(&observed, delivered)
+            .await?;
+        stop.send_replace(true);
+        Ok::<_, PeerError>(())
+    });
+    let result = eewd::development_regional::run_with_options(
+        &path,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown,
+        eewd::development_regional::RegionalRunOptions::default(),
+    )
+    .await?;
+    peer.await?.map_err(|e| e.to_string())?;
+    assert_eq!(result["status"], "stopped");
+    assert_eq!(
+        result["verified_vertical_motion"],
+        config["verified_vertical_motion"]
+    );
+    let lane = &result["stations"][0]["vertical_motion"];
+    assert_eq!(lane["canonical_source"], source);
+    assert_eq!(lane["component_basis"], "vertical_only");
+    assert_eq!(lane["warning_capability"], false);
+    assert!(lane["failure"].is_null(), "{lane}");
+    let per_channel = u64::try_from(delivered / CHANNELS.len())?;
+    assert_eq!(lane["counters"]["records_admitted"], per_channel);
+    assert_eq!(
+        lane["counters"]["records_other_source"],
+        per_channel * u64::try_from(CHANNELS.len() - 1)?
+    );
+
+    let rows: Vec<Value> = fs::read_to_string(journal)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let updates = rows
+        .iter()
+        .filter(|row| row["record_type"] == "vertical_motion_update")
+        .collect::<Vec<_>>();
+    assert!(!updates.is_empty(), "no vertical motion rows");
+    let mut windows = 0;
+    for row in &updates {
+        assert_eq!(row["canonical_source"], source);
+        assert_eq!(row["component_basis"], "vertical_only");
+        assert_eq!(row["warning_capability"], false);
+        for window in row["windows"].as_array().ok_or("windows")? {
+            windows += 1;
+            assert_eq!(window["motion"]["component_basis"], "vertical_only");
+            assert!(
+                window["reference_capture_record_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty())
+            );
+        }
+    }
+    assert_eq!(lane["counters"]["windows"], windows);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rolling_successors_pin_each_finished_run_and_keep_a_bounded_ring()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
+    let port = listener.local_addr()?.port();
+    let path = descriptor(root.path(), port, port)?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    config["connections"].as_array_mut().unwrap().truncate(1);
+    config["connections"][0]["profiles"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    config["stations"].as_array_mut().unwrap().truncate(1);
+    // Each run stops at its own record bound after one second of one station.
+    let packets = frames(&STATIONS[..1], 1)?;
+    let pin = &mut config["connections"][0]["profiles"][0];
+    let profile_path = std::path::PathBuf::from(pin["path"].as_str().ok_or("profile path")?);
+    let text = fs::read_to_string(&profile_path)?.replace(
+        "max_records = 18",
+        &format!("max_records = {}", packets.len()),
+    );
+    fs::write(&profile_path, &text)?;
+    pin["sha256"] = json!(format!("{:x}", Sha256::digest(text.as_bytes())));
+    fs::write(&path, serde_json::to_vec(&config)?)?;
+    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    let rolling_root = root.path().join("rolling");
+    let rolling = |terms: &str| eewd::development_regional::RollingConfig {
+        root: rolling_root.clone(),
+        public_source_terms: vec![terms.to_owned()],
+        retained_runs: 2,
+        failure_backoff_millis: 10,
+        maximum_runs: Some(3),
+        follow_saved_site: false,
+        minimum_site_rotation_millis: 60_000,
+    };
+    let options = eewd::development_regional::RollingRunOptions {
+        working_retirement: true,
+        ..Default::default()
+    };
+
+    // A profile whose recorded terms are not declared public never rolls.
+    let (_hold, shutdown) = watch::channel(false);
+    let refusal = eewd::development_regional::run_rolling(
+        &path,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown,
+        options,
+        &rolling("another-provider-public-terms"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("operator-declared public source terms"),
+        "{refusal}"
+    );
+    assert!(!rolling_root.exists());
+
+    let peer = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().await?;
+            negotiate(&mut stream).await?;
+            for packet in &packets {
+                stream.write_all(packet).await?;
+            }
+            // Hold the session until the run closes it at its bound.
+            let mut buffer = [0_u8; 256];
+            while tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await? > 0 {}
+        }
+        Ok::<_, PeerError>(())
+    });
+    let (_hold, shutdown) = watch::channel(false);
+    let summary = eewd::development_regional::run_rolling(
+        &path,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown,
+        options,
+        &rolling("example-only-not-provider-permission"),
+    )
+    .await?;
+    peer.await?.map_err(|e| e.to_string())?;
+    assert_eq!(summary["runs"], 3);
+    assert_eq!(summary["reason"], "maximum_runs");
+    assert_eq!(summary["warning_capability"], false);
+
+    let rows: Vec<Value> = fs::read_to_string(rolling_root.join("rolling-ledger.jsonl"))?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let events = rows
+        .iter()
+        .map(|row| row["event"].as_str().unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        events,
+        [
+            "supervisor_started",
+            "run_started",
+            "run_finished",
+            "run_started",
+            "run_finished",
+            "run_started",
+            "run_finished",
+            "run_pruned",
+            "supervisor_stopped",
+        ]
+    );
+    let finished = rows
+        .iter()
+        .filter(|row| row["event"] == "run_finished")
+        .collect::<Vec<_>>();
+    let started = rows
+        .iter()
+        .filter(|row| row["event"] == "run_started")
+        .collect::<Vec<_>>();
+    assert!(started[0]["predecessor"].is_null());
+    for (earlier, next) in finished.iter().zip(&started[1..]) {
+        assert_eq!(earlier["status"], "stopped");
+        // Each successor pins exactly the finished run before it.
+        assert_eq!(next["predecessor"]["result"], earlier["result"]);
+        assert_eq!(next["predecessor"]["sha256"], earlier["result_sha256"]);
+    }
+    let second = fs::read_to_string(finished[1]["result"].as_str().ok_or("result")?)?;
+    assert!(second.contains("cold_finalized_predecessor"), "{second}");
+
+    // The ring keeps two finished runs; the oldest is deleted and recorded.
+    let pruned = rows
+        .iter()
+        .find(|row| row["event"] == "run_pruned")
+        .ok_or("prune")?;
+    assert_eq!(pruned["pruned_sequence"], 0);
+    assert_eq!(pruned["result_sha256"], finished[0]["result_sha256"]);
+    assert!(pruned["bytes"].as_u64().is_some_and(|bytes| bytes > 0));
+    assert!(!rolling_root.join("runs/000000").exists());
+    for kept in &finished[1..] {
+        assert!(std::path::Path::new(kept["result"].as_str().ok_or("result")?).exists());
+    }
+    Ok(())
+}
+
+/// The default live setup (ADR-0115) is accepted end to end: `write` turns
+/// admitted StationXML into profiles, a descriptor with grid and policy, and a
+/// rolling configuration that a serving daemon runs with the saved site.
+#[tokio::test]
+async fn the_default_live_setup_runs_in_a_served_rolling_daemon() -> Result<(), Box<dyn Error>> {
+    struct Daemon(std::process::Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _killed = self.0.kill();
+            let _waited = self.0.wait();
+        }
+    }
+    let root = TempDir::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let region = eewd::live_region::Region {
+        id: "authored-live",
+        network: "XF",
+        stations: &["REG01", "REG02", "MISSING"],
+        extent: [-118.1, 33.95, -117.9, 34.1],
+        location: "00",
+        channels: "HH",
+        seedlink_host: "127.0.0.1",
+        seedlink_port: port,
+        security: "plaintext",
+        metadata_host: "metadata.invalid",
+        admission: eew_ingest::StationXmlAdmissionProfile::LegacyV2,
+        source_terms_id: "example-only-not-provider-permission",
+        rights_reference: "authored test metadata; no external retrieval",
+    };
+    let xml = metadata("2000", "Authored live region");
+    let live = root.path().join("live");
+    let prepared = eewd::live_region::write(
+        &region,
+        &live,
+        xml.as_bytes(),
+        1_800_000_000_000_000_000,
+        "authored-live-session",
+        "https://metadata.invalid/authored.xml",
+    )?;
+    // A station without all three components is left out, not refused.
+    assert_eq!(prepared.stations, ["REG01", "REG02"]);
+    assert_eq!(prepared.skipped, ["MISSING"]);
+    let descriptor: Value = serde_json::from_slice(&fs::read(&prepared.descriptor)?)?;
+    assert_eq!(descriptor["verified_station_diagnostics"], false);
+    assert_eq!(
+        descriptor["verified_journal_encoding"],
+        "gzip_compact_epoch"
+    );
+    assert_eq!(
+        descriptor["verified_station_assembly"]["triplets"][0][2],
+        "FDSN:XF_REG01_00_H_H_Z"
+    );
+    let profile = fs::read_to_string(
+        descriptor["connections"][0]["profiles"][0]["path"]
+            .as_str()
+            .ok_or("profile path")?,
+    )?;
+    assert!(profile.contains(r#"selectors = ["00_HHE.D", "00_HHN.D", "00_HHZ.D"]"#));
+    let mut rolling: Value = serde_json::from_slice(&fs::read(&prepared.rolling)?)?;
+    assert_eq!(rolling["follow_saved_site"], true);
+    rolling["maximum_runs"] = json!(1);
+    fs::write(&prepared.rolling, serde_json::to_vec(&rolling)?)?;
+
+    let time = "2017-01-01T00:00:00Z";
+    let registry = root.path().join("sites.json");
+    fs::write(
+        &registry,
+        serde_json::to_vec(
+            &json!({"schema_version": eew_backend::site::SITE_REGISTRY_SCHEMA,
+            "next_site_number": 2, "sites": [{
+                "schema_version": eew_protocol::MONITORED_SITE_STATE_SCHEMA,
+                "site_id": "site.local.00000000000000000001", "revision": 1,
+                "label": "Saved test place", "latitude_degrees": 34.0, "longitude_degrees": -118.0,
+                "horizontal_uncertainty_metres": 0.0, "location_source": "manual",
+                "acquired_utc": time, "persistence": "local_file",
+                "privacy": "private_local_exact", "active": true, "created_utc": time,
+                "updated_utc": time}]}),
+        )?,
+    )?;
+    #[cfg(windows)]
+    let endpoint = format!(r"\\.\pipe\eewd-live-default-{}", std::process::id());
+    #[cfg(not(windows))]
+    let endpoint = root
+        .path()
+        .join("ipc")
+        .join("l.sock")
+        .to_string_lossy()
+        .into_owned();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        negotiate(&mut stream).await?;
+        let mut buffer = [0_u8; 256];
+        while stream.read(&mut buffer).await? > 0 {}
+        Ok::<_, PeerError>(())
+    });
+    let daemon = Daemon(
+        std::process::Command::new(env!("CARGO_BIN_EXE_eewd"))
+            .arg("--serve")
+            .arg("--development-regional")
+            .arg(&prepared.descriptor)
+            .arg("--regional-rolling")
+            .arg(&prepared.rolling)
+            .args([
+                "--regional-station-monitor",
+                "--regional-working-state",
+                "--regional-station-motion",
+                "--regional-checkpoint",
+                "--regional-journal-segment-bytes",
+                &eewd::live_region::JOURNAL_SEGMENT_BYTES.to_string(),
+            ])
+            .args(["--endpoint", &endpoint])
+            .arg("--site-registry")
+            .arg(&registry)
+            .stdout(fs::File::create(root.path().join("daemon.log"))?)
+            .stderr(fs::File::create(root.path().join("daemon.err"))?)
+            .spawn()?,
+    );
+    let connected = station_view::connect_local_monitor(&endpoint).await;
+    let (_stream, initial, _) = connected.map_err(|error| {
+        let log = fs::read_to_string(root.path().join("daemon.err")).unwrap_or_default();
+        let ledger = fs::read_to_string(live.join("rolling").join("rolling-ledger.jsonl"))
+            .unwrap_or_default();
+        format!("{error}; daemon stderr: {log}; ledger: {ledger}")
+    })?;
+    assert!(
+        initial
+            .capabilities
+            .product_schema_versions
+            .iter()
+            .any(|schema| schema == eew_backend::site::policy::current::SCHEMA)
+    );
+    let ledger = fs::read_to_string(live.join("rolling").join("rolling-ledger.jsonl"))?;
+    assert!(ledger.contains(r#""site":"saved""#), "{ledger}");
+    drop(daemon);
+    peer.abort();
+    Ok(())
+}
+
+/// ADR-0117 end to end: a serving, rolling daemon pins the registry's saved
+/// site into its run's site policy, and the run admits that policy, so the
+/// console is offered the site-decision view.
+#[tokio::test]
+async fn a_rolling_served_daemon_pins_the_saved_registry_site_into_its_run()
+-> Result<(), Box<dyn Error>> {
+    use eew_backend::{DEFAULT_MAX_FRAME_BYTES, read_frame, write_frame};
+    use eew_core::Clock;
+    use eew_protocol::{
+        Command, CommandArguments, CommandStatus, CommandType, LogicalMessage, ProtocolTimestamp,
+        Revision,
+    };
+    use std::time::Duration;
+
+    struct Daemon(std::process::Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _killed = self.0.kill();
+            let _waited = self.0.wait();
+        }
+    }
+    let write_selection =
+        |root: &Path, name: &str, document: &Value| -> Result<Value, Box<dyn Error>> {
+            let path = root.join(format!("{name}.json"));
+            let bytes = serde_json::to_vec(document)?;
+            fs::write(&path, &bytes)?;
+            Ok(
+                json!({"path": path, "sha256": format!("{:x}", Sha256::digest(&bytes)),
+            "authority": format!("authored.regional.{name}")}),
+            )
+        };
+
+    let root = TempDir::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let path = pooled_descriptor(
+        root.path(),
+        port,
+        port,
+        &["REG01", "REG02"],
+        &metadata("2000", "Authored rolling saved site"),
+    )?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    config["stations"]
+        .as_array_mut()
+        .ok_or("stations")?
+        .truncate(1);
+    config["connections"]
+        .as_array_mut()
+        .ok_or("connections")?
+        .truncate(1);
+    config["station_queue_capacity"] = json!(32);
+    config["verified_station_assembly"] = json!({"maximum_wait_nanos": 2_000_000_000_u64,
+        "release": "complete_triplet_or_deadline",
+        "triplets": [["FDSN:XF_REG01_00_H_H_Z", "FDSN:XF_REG01_00_H_H_N", "FDSN:XF_REG01_00_H_H_E"]]});
+    let mut grid = write_selection(
+        root.path(),
+        "grid",
+        &json!({"grid": {"grid_id": "host.test", "crs": "EPSG:4326", "rows": 3, "columns": 3,
+                "min_latitude_deg": 33.95, "max_latitude_deg": 34.05,
+                "min_longitude_deg": -118.05, "max_longitude_deg": -117.95},
+            "radius_km": 25.0, "decay_exponent": 1.0, "extrapolation_radius_km": 12.0,
+            "maximum_data_age_nanos": 60_000_000_000_u64}),
+    )?;
+    grid["maximum_cell_comparisons"] = json!(100_000);
+    config["verified_direct_motion"] = grid;
+    // The base policy has a placeholder. An ordinary saved location lacks
+    // an explicit policy choice and uses the installed observed profile.
+    use eew_backend::site::policy::current::{
+        INSTALLED_OBSERVED_PROFILE, SCHEMA, WATCH_REGISTRY_LINEAGE,
+    };
+    host_policy::policy_selection(root.path())?;
+    let mut base_policy: Value =
+        serde_json::from_slice(&fs::read(root.path().join("policy.json"))?)?;
+    base_policy["policy"]["profiles"][0]["policy_id"] = json!(INSTALLED_OBSERVED_PROFILE);
+    base_policy["site"]["local_decision_profile_id"] = json!(INSTALLED_OBSERVED_PROFILE);
+    config["verified_observed_policy"] = write_selection(root.path(), "policy", &base_policy)?;
+    fs::write(&path, serde_json::to_vec(&config)?)?;
+
+    replace_profile_limits(
+        &path,
+        "max_duration_millis = 5000",
+        "max_duration_millis = 30000",
+    )?;
+    replace_profile_limits(&path, "frame_timeout_ms = 5000", "frame_timeout_ms = 20000")?;
+
+    let time = "2017-01-01T00:00:00Z";
+    let saved = json!({"schema_version": eew_protocol::MONITORED_SITE_STATE_SCHEMA,
+        "site_id": "site.local.00000000000000000001", "revision": 1, "label": "Saved test place",
+        "latitude_degrees": 34.0, "longitude_degrees": -118.0, "horizontal_uncertainty_metres": 0.0,
+        "location_source": "manual", "acquired_utc": time, "persistence": "local_file",
+        "privacy": "private_local_exact", "active": true, "created_utc": time, "updated_utc": time});
+    let registry = root.path().join("sites.json");
+    fs::write(
+        &registry,
+        serde_json::to_vec(&json!({"schema_version": "eew.monitored-site-registry/2",
+            "registry_identity": "a5".repeat(32),
+            "next_site_number": 2, "sites": [saved]}))?,
+    )?;
+    let rolling_root = root.path().join("rolling");
+    let rolling = root.path().join("rolling.json");
+    fs::write(
+        &rolling,
+        serde_json::to_vec(&json!({"root": rolling_root,
+            "public_source_terms": ["example-only-not-provider-permission"],
+            "retained_runs": 2, "minimum_site_rotation_millis": 8_000,
+            "follow_saved_site": true}))?,
+    )?;
+    #[cfg(windows)]
+    let endpoint = format!(r"\\.\pipe\eewd-rolling-site-{}", std::process::id());
+    #[cfg(not(windows))]
+    let endpoint = root
+        .path()
+        .join("ipc")
+        .join("s.sock")
+        .to_string_lossy()
+        .into_owned();
+
+    // Each authored connection stays open until the daemon drains that run.
+    let peer = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await?;
+            negotiate(&mut stream).await?;
+            let mut buffer = [0_u8; 256];
+            while stream.read(&mut buffer).await? > 0 {}
+        }
+        Ok::<_, PeerError>(())
+    });
+    let stop = root.path().join("stop");
+    let mut daemon = Daemon(
+        std::process::Command::new(env!("CARGO_BIN_EXE_eewd"))
+            .arg("--serve")
+            .arg("--development-regional")
+            .arg(&path)
+            .arg("--regional-rolling")
+            .arg(&rolling)
+            .args([
+                "--regional-station-monitor",
+                "--regional-working-state",
+                "--regional-station-motion",
+            ])
+            .args(["--endpoint", &endpoint])
+            .arg("--site-registry")
+            .arg(&registry)
+            .arg("--installed-stop-file")
+            .arg(&stop)
+            .stdout(fs::File::create(root.path().join("daemon.log"))?)
+            .stderr(fs::File::create(root.path().join("daemon.err"))?)
+            .spawn()?,
+    );
+    let connected = station_view::connect_local_monitor(&endpoint).await;
+    let (mut stream, initial, client_instance_id) = connected.map_err(|error| {
+        let log = fs::read_to_string(root.path().join("daemon.err")).unwrap_or_default();
+        format!(
+            "{error}; daemon stderr: {}",
+            log.chars()
+                .rev()
+                .take(1500)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect::<String>()
+        )
+    })?;
+    // The run admitted the pinned policy: the site-decision view is offered.
+    assert!(
+        initial
+            .capabilities
+            .product_schema_versions
+            .iter()
+            .any(|schema| schema == eew_backend::site::policy::current::SCHEMA),
+        "{:?}",
+        initial.capabilities.product_schema_versions
+    );
+
+    let rows: Vec<Value> = fs::read_to_string(rolling_root.join("rolling-ledger.jsonl"))?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let started = rows
+        .iter()
+        .find(|row| row["event"] == "run_started")
+        .ok_or("run started")?;
+    assert_eq!(started["site_policy"]["site"], "saved");
+    assert_eq!(
+        started["site_policy"]["site_id"],
+        "site.local.00000000000000000001"
+    );
+    assert_eq!(started["site_policy"]["revision"], 1);
+    let pinned: Value = serde_json::from_slice(&fs::read(
+        rolling_root
+            .join("runs")
+            .join("000000")
+            .join("observed-policy.json"),
+    )?)?;
+    assert_eq!(pinned["site"], saved);
+    let base: Value = serde_json::from_slice(&fs::read(root.path().join("policy.json"))?)?;
+    assert_eq!(pinned["policy"], base["policy"]);
+    let bound_default = |product: &eew_protocol::ProductEnvelope, revision: u64| {
+        product.payload_schema_version == SCHEMA
+            && product.payload["site_revision"] == revision
+            && product.payload["profile_id"] == INSTALLED_OBSERVED_PROFILE
+            && product.payload["status"]["reason"] != "registry_mismatch"
+            && product
+                .lineage
+                .iter()
+                .any(|item| item.id.as_str() == WATCH_REGISTRY_LINEAGE)
+    };
+    if !initial
+        .products
+        .iter()
+        .any(|product| bound_default(product, 1))
+    {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                match read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await? {
+                    LogicalMessage::Delta(delta)
+                        if delta
+                            .changes
+                            .iter()
+                            .any(|change| bound_default(&change.product, 1)) =>
+                    {
+                        break;
+                    }
+                    LogicalMessage::Snapshot(snapshot)
+                        if snapshot
+                            .products
+                            .iter()
+                            .any(|product| bound_default(product, 1)) =>
+                    {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await??;
+    }
+
+    let generated_utc = ProtocolTimestamp::from_utc(SystemClock::new().now()?.utc.utc());
+    let command = Command {
+        schema_version: eew_protocol::COMMAND_SCHEMA.to_owned(),
+        protocol_version: eew_protocol::PROTOCOL_VERSION.to_owned(),
+        message_id: OpaqueId::new("message_id", "message.rolling-site-edit")?,
+        command_id: OpaqueId::new("command_id", "command.rolling-site-edit")?,
+        generated_utc,
+        client_instance_id,
+        expected_service_instance_id: initial.service_instance_id.clone(),
+        expected_stream_epoch: initial.stream_epoch.clone(),
+        command_type: CommandType::ReplaceMonitoredSite,
+        arguments: CommandArguments {
+            replace_monitored_site: Some(eew_protocol::ReplaceMonitoredSite {
+                site_id: OpaqueId::new("site_id", "site.local.00000000000000000001")?,
+                expected_revision: Revision::FIRST,
+                replacement: eew_protocol::MonitoredSiteDraft {
+                    label: "Revised test place".to_owned(),
+                    latitude_degrees: 34.01,
+                    longitude_degrees: -118.01,
+                    elevation_metres: None,
+                    horizontal_uncertainty_metres: 0.0,
+                    location_source: eew_protocol::LocationSource::Manual,
+                    location_provider: None,
+                    acquired_utc: generated_utc,
+                    persistence: eew_protocol::SitePersistencePolicy::LocalFile,
+                    privacy: eew_protocol::SitePrivacyPolicy::PrivateLocalExact,
+                    active: true,
+                    local_decision_profile_id: None,
+                },
+            }),
+            ..CommandArguments::default()
+        },
+    };
+    let command_id = command.command_id.clone();
+    write_frame(
+        &mut stream,
+        &LogicalMessage::Command(Box::new(command)),
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .await?;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if let LogicalMessage::CommandResult(result) =
+                read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?
+                && result.command_id == command_id
+                && result.status != CommandStatus::Accepted
+            {
+                assert_eq!(result.status, CommandStatus::Completed, "{result:?}");
+                return Ok::<_, Box<dyn Error>>(());
+            }
+        }
+    })
+    .await??;
+    let registry_now: Value = serde_json::from_slice(&fs::read(&registry)?)?;
+    assert_eq!(registry_now["sites"][0]["revision"], 2);
+    let ledger = rolling_root.join("rolling-ledger.jsonl");
+    assert!(!fs::read_to_string(&ledger)?.contains(r#""event":"site_rotation""#));
+
+    let next = tokio::time::timeout(Duration::from_secs(24), async {
+        loop {
+            if let LogicalMessage::Snapshot(snapshot) =
+                read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?
+                && snapshot.stream_epoch != initial.stream_epoch
+            {
+                return Ok::<_, Box<dyn Error>>(snapshot);
+            }
+        }
+    })
+    .await??;
+    assert_eq!(next.service_instance_id, initial.service_instance_id);
+    if !next
+        .products
+        .iter()
+        .any(|product| bound_default(product, 2))
+    {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                match read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await? {
+                    LogicalMessage::Delta(delta)
+                        if delta
+                            .changes
+                            .iter()
+                            .any(|change| bound_default(&change.product, 2)) =>
+                    {
+                        break;
+                    }
+                    LogicalMessage::Snapshot(snapshot)
+                        if snapshot
+                            .products
+                            .iter()
+                            .any(|product| bound_default(product, 2)) =>
+                    {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await??;
+    }
+    let pinned_next: Value = serde_json::from_slice(&fs::read(
+        rolling_root.join("runs/000001/observed-policy.json"),
+    )?)?;
+    assert_eq!(pinned_next["site"], registry_now["sites"][0]);
+
+    fs::write(stop, [])?;
+    let exit = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(exit) = daemon.0.try_wait()? {
+                return Ok::<_, io::Error>(exit);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    assert!(exit.success(), "daemon exit {exit}");
+    peer.await?.map_err(|error| error.to_string())?;
+    let rows: Vec<Value> = fs::read_to_string(&ledger)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert!(rows.iter().any(|row| {
+        row["event"] == "site_rotation" && row["sequence"] == 0 && row["revision"] == 2
+    }));
+    let first_result = rows
+        .iter()
+        .find(|row| row["event"] == "run_finished" && row["sequence"] == 0)
+        .ok_or("first run result")?;
+    let next_start = rows
+        .iter()
+        .find(|row| row["event"] == "run_started" && row["sequence"] == 1)
+        .ok_or("successor start")?;
+    assert_ne!(first_result["result_sha256"], Value::Null);
+    assert_eq!(
+        next_start["predecessor"]["sha256"],
+        first_result["result_sha256"]
+    );
+    assert_eq!(rows.last().ok_or("shutdown record")?["reason"], "shutdown");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_served_console_follows_rolling_runs_to_a_fresh_epoch() -> Result<(), Box<dyn Error>> {
+    use eew_backend::{DEFAULT_MAX_FRAME_BYTES, read_frame};
+    use eew_protocol::LogicalMessage;
+
+    struct Daemon(std::process::Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _killed = self.0.kill();
+            let _waited = self.0.wait();
+        }
+    }
+
+    let root = TempDir::new()?;
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
+    let port = listener.local_addr()?.port();
+    let path = descriptor(root.path(), port, port)?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    config["connections"].as_array_mut().unwrap().truncate(1);
+    config["connections"][0]["profiles"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    config["stations"].as_array_mut().unwrap().truncate(1);
+    // Each run stops at its own record bound after one second of one station.
+    let packets = frames(&STATIONS[..1], 1)?;
+    let pin = &mut config["connections"][0]["profiles"][0];
+    let profile_path = std::path::PathBuf::from(pin["path"].as_str().ok_or("profile path")?);
+    let text = fs::read_to_string(&profile_path)?.replace(
+        "max_records = 18",
+        &format!("max_records = {}", packets.len()),
+    );
+    fs::write(&profile_path, &text)?;
+    pin["sha256"] = json!(format!("{:x}", Sha256::digest(text.as_bytes())));
+    fs::write(&path, serde_json::to_vec(&config)?)?;
+    let rolling_root = root.path().join("rolling");
+    let rolling = root.path().join("rolling.json");
+    fs::write(
+        &rolling,
+        serde_json::to_vec(&json!({"root": rolling_root,
+            "public_source_terms": ["example-only-not-provider-permission"],
+            "retained_runs": 2, "failure_backoff_millis": 10, "maximum_runs": 2}))?,
+    )?;
+    #[cfg(windows)]
+    let endpoint = format!(r"\\.\pipe\eewd-rolling-serve-{}", std::process::id());
+    #[cfg(not(windows))]
+    let endpoint = root
+        .path()
+        .join("ipc")
+        .join("r.sock")
+        .to_string_lossy()
+        .into_owned();
+
+    // The first run's data waits until the console holds its first snapshot.
+    let (go, released) = tokio::sync::oneshot::channel::<()>();
+    let peer = tokio::spawn(async move {
+        let mut released = Some(released);
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await?;
+            negotiate(&mut stream).await?;
+            if let Some(released) = released.take() {
+                released.await.map_err(|e| e.to_string())?;
+            }
+            for packet in &packets {
+                stream.write_all(packet).await?;
+            }
+            let mut buffer = [0_u8; 256];
+            while stream.read(&mut buffer).await? > 0 {}
+        }
+        Ok::<_, PeerError>(())
+    });
+    let _daemon = Daemon(
+        std::process::Command::new(env!("CARGO_BIN_EXE_eewd"))
+            .arg("--serve")
+            .arg("--development-regional")
+            .arg(&path)
+            .arg("--regional-rolling")
+            .arg(&rolling)
+            .args(["--regional-station-monitor", "--regional-working-state"])
+            .args(["--endpoint", &endpoint])
+            .stdout(fs::File::create(root.path().join("daemon.log"))?)
+            .stderr(std::process::Stdio::null())
+            .spawn()?,
+    );
+    let (mut stream, first, _) = station_view::connect_local_monitor(&endpoint)
+        .await
+        .map_err(|error| {
+            let log = fs::read_to_string(root.path().join("daemon.log")).unwrap_or_default();
+            format!(
+                "{error}; daemon log: {}",
+                log.chars()
+                    .rev()
+                    .take(1500)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>()
+            )
+        })?;
+    go.send(()).map_err(|()| "peer stopped early")?;
+    let next = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            if let LogicalMessage::Snapshot(snapshot) =
+                read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?
+                && snapshot.stream_epoch != first.stream_epoch
+            {
+                return Ok::<_, Box<dyn Error>>(snapshot);
+            }
+        }
+    })
+    .await??;
+    // The same service, a new stream epoch for the successor run.
+    assert_eq!(next.service_instance_id, first.service_instance_id);
+    assert_ne!(next.stream_epoch, first.stream_epoch);
+    peer.await?.map_err(|e| e.to_string())?;
+
+    let rows: Vec<Value> = fs::read_to_string(rolling_root.join("rolling-ledger.jsonl"))?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let finished = rows
+        .iter()
+        .filter(|row| row["event"] == "run_finished")
+        .collect::<Vec<_>>();
+    let started = rows
+        .iter()
+        .filter(|row| row["event"] == "run_started")
+        .collect::<Vec<_>>();
+    assert!(started.len() >= 2, "{rows:?}");
+    assert_eq!(finished[0]["status"], "stopped");
+    assert_eq!(
+        started[1]["predecessor"]["sha256"],
+        finished[0]["result_sha256"]
+    );
+    Ok(())
+}

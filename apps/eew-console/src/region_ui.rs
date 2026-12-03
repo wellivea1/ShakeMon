@@ -14,7 +14,10 @@ pub(super) struct RegionUi {
     open: bool,
     focus: bool,
     selected: usize,
-    load_saved: bool,
+    /// The region saved as the user's choice, which outlives its replay.
+    saved: Option<usize>,
+    restore_replay: bool,
+    restored_on: Option<String>,
     return_focus: Option<egui::Id>,
     error: Option<String>,
 }
@@ -53,9 +56,10 @@ impl RegionUi {
                     catalog: Some(catalog),
                     preference_path,
                     selected: selected.unwrap_or(0),
-                    open: begin_on_startup && selected.is_none(),
+                    saved: selected,
+                    open: false,
                     focus: true,
-                    load_saved: begin_on_startup && selected.is_some(),
+                    restore_replay: begin_on_startup,
                     ..Self::default()
                 }
             }
@@ -90,9 +94,47 @@ impl RegionUi {
         Some(&self.catalog.as_ref()?.regions[index].label)
     }
 
-    pub(super) fn open(&mut self, backend: &BackendView, return_focus: egui::Id) {
-        self.return_focus = Some(return_focus);
-        if let Some(current) = self.current(backend) {
+    /// A startup choice can differ from the recording currently open.
+    fn chosen(&self, backend: &BackendView) -> Option<usize> {
+        self.saved.or_else(|| self.current(backend))
+    }
+
+    pub(super) fn replay_matches_choice(&self, backend: &BackendView) -> bool {
+        self.saved.is_none() || self.current(backend) == self.saved
+    }
+
+    /// The chosen region's label and west, south, east, north extent.
+    pub(super) fn chosen_region(&self, backend: &BackendView) -> Option<(&str, [f64; 4])> {
+        let region = &self.catalog.as_ref()?.regions[self.chosen(backend)?];
+        Some((&region.label, region.extent))
+    }
+
+    /// Screenshots only: treat `id` as the saved choice, since a capture
+    /// never reads preferences.
+    pub(super) fn assume_saved(&mut self, id: &str) {
+        if let Some(index) = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.regions.iter().position(|region| region.id == id))
+        {
+            self.saved = Some(index);
+        }
+    }
+
+    /// The chosen region's catalog identity, which names its live feed.
+    pub(super) fn chosen_id(&self, backend: &BackendView) -> Option<&str> {
+        Some(&self.catalog.as_ref()?.regions[self.chosen(backend)?].id)
+    }
+
+    /// West, south, east, north of the admitted region, for ranking nearby places.
+    pub(super) fn current_extent(&self, backend: &BackendView) -> Option<[f64; 4]> {
+        let index = self.current(backend)?;
+        Some(self.catalog.as_ref()?.regions[index].extent)
+    }
+
+    pub(super) fn open(&mut self, backend: &BackendView, opener: Option<&egui::Response>) {
+        self.return_focus = opener.map(|response| response.id);
+        if let Some(current) = self.chosen(backend) {
             self.selected = current;
         }
         self.open = true;
@@ -100,39 +142,67 @@ impl RegionUi {
     }
 
     pub(super) fn reopen_saved(&mut self, backend: &BackendView, requests: &mut UiRequests) {
-        if !self.load_saved || !backend.connection.is_current() {
+        let (Some(saved), Some(catalog), Some(service)) = (
+            self.saved,
+            &self.catalog,
+            backend.service_instance_id.as_ref(),
+        ) else {
+            return;
+        };
+        if !self.restore_replay
+            || !backend.can_open_replay()
+            || self.restored_on.as_ref() == Some(service)
+            || requests.opening_session()
+            || requests.withholding_region_watch()
+        {
             return;
         }
-        self.load_saved = false;
-        if backend.can_open_replay() && self.current(backend) != Some(self.selected) {
-            self.open = true;
-            if let Some(catalog) = &self.catalog {
-                requests.begin_region_open(backend, &catalog.regions[self.selected]);
-            }
+        self.restored_on = Some(service.clone());
+        if self.current(backend) != Some(saved) {
+            requests.begin_region_open(backend, &catalog.regions[saved]);
         }
     }
 
     fn close(&mut self, ctx: &Context) {
-        self.open = false;
-        if let Some(id) = self.return_focus.take() {
-            ctx.memory_mut(|memory| memory.request_focus(id));
+        if !self.open {
+            return;
         }
+        self.open = false;
+        ctx.memory_mut(|memory| {
+            if let Some(id) = self.return_focus.take() {
+                memory.request_focus(id);
+            } else if let Some(id) = memory.focused() {
+                // The guide is hidden while the picker is open. Leave its focus
+                // unset when reopening it, rather than publish an absent node.
+                memory.surrender_focus(id);
+            }
+        });
         ctx.request_repaint();
     }
 
     pub(super) fn confirmed(&mut self, ctx: &Context, id: &str) {
-        if self
-            .preference_path
-            .as_deref()
-            .is_some_and(|path| setup::save_preference(path, &id).is_err())
-        {
-            self.error =
-                Some("The recording opened. The startup region could not be saved.".to_owned());
-            self.open = true;
-        } else {
-            self.error = None;
-            self.close(ctx);
+        let Some(index) = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.regions.iter().position(|region| region.id == id))
+        else {
+            return;
+        };
+        if self.saved != Some(index) {
+            if self
+                .preference_path
+                .as_deref()
+                .is_some_and(|path| setup::save_preference(path, &id).is_err())
+            {
+                self.error = Some("The startup region could not be saved.".to_owned());
+                self.open = true;
+                return;
+            }
+            self.saved = Some(index);
+            self.restored_on = None;
         }
+        self.error = None;
+        self.close(ctx);
     }
 
     pub(super) fn show(
@@ -155,6 +225,7 @@ impl RegionUi {
             .fixed_pos(bounds.min);
         let mut close = false;
         let mut submit = false;
+        let mut save = false;
         let mut next_focus = None;
         egui::Modal::new(id)
             .area(area)
@@ -244,9 +315,9 @@ impl RegionUi {
                                         "Checking the local replay session"
                                     });
                                 });
-                            } else if !backend.can_open_replay() {
-                                ui.label("Wait for a connected service that can open recordings.");
                             }
+                        } else if self.error.is_none() {
+                            ui.label("No bundled region catalog is available in this installation.");
                         }
                         if let Some(error) =
                             self.error.as_deref().or_else(|| requests.session_failure())
@@ -260,14 +331,23 @@ impl RegionUi {
                     && !requests.opening_session()
                     && !requests.withholding_region_watch()
                     && current != Some(self.selected);
-                submit = ui
-                    .add_enabled(can_open, egui::Button::new("Open offline replay"))
-                    .clicked();
+                ui.horizontal(|ui| {
+                    submit = ui.add_enabled(can_open, egui::Button::new("Open offline replay")).clicked();
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_enabled_ui(self.catalog.is_some() && !requests.opening_session(), |ui| {
+                            save = theme::primary_button(ui, "Use this region").clicked();
+                        });
+                    });
+                });
             });
         if let Some(index) = next_focus {
             self.selected = index;
             self.focus = true;
             ctx.request_repaint();
+        }
+        if save && let Some(catalog) = &self.catalog {
+            let id = catalog.regions[self.selected].id.clone();
+            self.confirmed(ctx, &id);
         }
         if submit && let Some(catalog) = &self.catalog {
             self.error = None;
@@ -286,13 +366,9 @@ mod tests {
     use crate::{client::Connection, regions::Region};
     use eew_protocol::BackendMode;
 
-    #[test]
-    fn region_sheet_exposes_named_choices_and_disables_open_until_the_service_can_open_replay()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let directory = tempfile::tempdir()?;
-        let preference = directory.path().join("startup-region.json");
-        let digest = Sha256Hex::parse(&"a".repeat(64))?;
-        let catalog = RegionCatalog {
+    fn catalog() -> RegionCatalog {
+        let digest = Sha256Hex::parse(&"a".repeat(64)).expect("digest");
+        RegionCatalog {
             regions: [
                 ("Southern California", "southern-california"),
                 ("Metropolitan France", "metropolitan-france"),
@@ -308,9 +384,16 @@ mod tests {
                 duration_s: 12,
                 sample_rate_hz: 100,
             }),
-        };
+        }
+    }
+
+    #[test]
+    fn region_sheet_exposes_named_choices_and_disables_open_until_the_service_can_open_replay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let preference = directory.path().join("startup-region.json");
         let mut picker = RegionUi {
-            catalog: Some(catalog),
+            catalog: Some(catalog()),
             preference_path: Some(preference.clone()),
             open: true,
             focus: true,
@@ -333,11 +416,75 @@ mod tests {
             })
         };
         assert_eq!(open_disabled(&waiting), Some(true));
+        assert!(
+            waiting.nodes.iter().any(|(_, node)| {
+                node.label() == Some("Use this region") && !node.is_disabled()
+            })
+        );
+
         backend.connection = Connection::Compatible;
         backend.mode = Some(BackendMode::OfflineDemo);
         backend.replay_open_supported = true;
         assert_eq!(open_disabled(&render(&backend)), Some(false));
         assert!(!preference.exists());
         Ok(())
+    }
+
+    #[test]
+    fn applying_a_region_from_the_guide_keeps_accessibility_focus_in_the_tree() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let backend = BackendView::default();
+        let mut picker = RegionUi {
+            catalog: Some(catalog()),
+            ..RegionUi::default()
+        };
+        picker.open(&backend, None);
+        let mut requests = UiRequests::default();
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 800.))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| picker.show(ctx, None, &backend, &mut requests))
+                .platform_output
+                .accesskit_update
+                .expect("accessibility tree")
+        };
+        frame(Vec::new());
+        let before = frame(Vec::new());
+        let apply = before
+            .nodes
+            .iter()
+            .find_map(|(id, node)| (node.label() == Some("Use this region")).then_some(*id))
+            .expect("region apply button");
+        let after = frame(vec![egui::Event::AccessKitActionRequest(
+            accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target: apply,
+                data: None,
+            },
+        )]);
+        assert!(after.nodes.iter().any(|(id, _)| *id == after.focus));
+        assert!(!picker.is_open());
+        assert_eq!(picker.chosen_id(&backend), Some("southern-california"));
+    }
+
+    #[test]
+    fn the_saved_region_stays_chosen_after_its_replay_ends() {
+        let mut picker = RegionUi {
+            catalog: Some(catalog()),
+            ..RegionUi::default()
+        };
+        let backend = BackendView::default();
+        assert_eq!(picker.current_label(&backend), None);
+        assert_eq!(picker.chosen_region(&backend), None);
+        picker.confirmed(&Context::default(), "metropolitan-france");
+        assert_eq!(picker.current_label(&backend), None);
+        assert_eq!(
+            picker.chosen_region(&backend).map(|(label, _)| label),
+            Some("Metropolitan France")
+        );
     }
 }

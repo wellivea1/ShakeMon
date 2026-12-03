@@ -39,7 +39,9 @@ Unix. This demo does not contact a waveform provider.
 
 ## Choose your starting layout
 
-For a map and local alerts, choose **Use map + alert now**. ShakeMon opens on that same map every time. The card’s **Details** button lets you check the connection, see which data source is running, or try **Preview alert card** without leaving the map. **End test** closes the example.
+For a map and local alerts, choose **Use map + alert now**. ShakeMon opens on that same map every time. The card’s **Details** button lets you check the connection, see which data source is running, or try **Preview an alert** without leaving the map. **End test** closes the example.
+
+Choose **Set up monitoring…** on first launch to review your regional feed and set a location before opening the selected layout. Later, **Setup and status…** opens from the card’s **Details** menu or an analytical workspace’s **Tools** menu.
 
 For a more detailed workspace, choose a layout, then **Continue** and **Save and open**.
 
@@ -55,7 +57,7 @@ The authored demo illustrates changing products and replay controls. In Station 
 
 ## Stop and reconnect
 
-To try the connection indicator with the local demo you just started, leave the console open, stop that demo service, and watch the card change to **Alert status unavailable**. Restart the demo service at the same endpoint. Once it reconnects, the card shows the state supplied by the new service. A labelled **Preview alert card** tests only the local display. [Watch-card states](console.md#watch-map)
+To try the connection indicator with the local demo you just started, leave the console open, stop that demo service, and watch the card change to **Alert status unavailable**. Restart the demo service at the same endpoint. Once it reconnects, the card shows the state supplied by the new service. A labelled **Preview an alert** tests only the local display. [Watch-card states](console.md#watch-map)
 
 Closing the console leaves the background service running. Reopen the console
 to reconnect. Your startup layout is saved separately from the data session. Set

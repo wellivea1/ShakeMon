@@ -7,6 +7,7 @@ use crate::{
     live_station::{
         count_window,
         monitor::{MAX_STATIONS, Monitor, PRODUCT_ID, SCHEMA, Station, Subscription},
+        vertical_motion,
         view::View,
     },
     waveform::LiveWaveformHistory,
@@ -100,6 +101,8 @@ impl Source {
         let mut stations = Vec::with_capacity(self.subscriptions.len());
         let mut lanes = Vec::new();
         let mut prefixes = Vec::new();
+        let mut vertical_lanes = Vec::new();
+        let mut any_vertical = false;
         for (subscription, (view, closed)) in self.subscriptions.iter().zip(&cut.inputs) {
             let mut health = view.health.clone();
             if observed.monotonic < health.observed.monotonic {
@@ -152,6 +155,13 @@ impl Source {
                     canonical_source: lane.canonical_source,
                     last_completed: lane.last_completed,
                 });
+            }
+            if let Some(lane) = &view.vertical_motion {
+                any_vertical = true;
+                // Withhold a disconnected station's windows instead of showing stale motion.
+                if active_transport_session.is_some() {
+                    vertical_lanes.push(lane.clone());
+                }
             }
             stations.push(Station {
                 network: subscription.station.network().to_owned(),
@@ -243,6 +253,30 @@ impl Source {
                 serde_json::to_value(intake).map_err(|error| invalid(&error.to_string()))?,
             )?;
             products.push((Operation::Upsert, intake_product));
+        }
+        if any_vertical {
+            vertical_lanes.sort_unstable_by(|a: &vertical_motion::Lane, b| {
+                a.canonical_source.cmp(&b.canonical_source)
+            });
+            let details = vertical_motion::Details {
+                schema_version: vertical_motion::SCHEMA.to_owned(),
+                lanes: vertical_lanes,
+            };
+            if !details.valid() {
+                return Err(invalid("invalid vertical-only motion observation"));
+            }
+            let product = crate::scenario::envelope(
+                producer,
+                ProtocolTimestamp::from_utc(observed.utc.utc()),
+                vertical_motion::PRODUCT_ID,
+                ProductKind::StationState,
+                vertical_motion::SCHEMA,
+                revision,
+                Lifecycle::Active,
+                Vec::new(),
+                serde_json::to_value(details).map_err(|error| invalid(&error.to_string()))?,
+            )?;
+            products.push((Operation::Upsert, product));
         }
         Ok(products)
     }

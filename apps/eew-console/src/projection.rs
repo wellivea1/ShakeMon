@@ -13,7 +13,7 @@
 use eew_backend::lifecycle::{LIFECYCLE_VIEW_SCHEMA, LifecycleView};
 use eew_backend::{
     WaveformViewport,
-    live_station::{count_window, motion::ResponseEligibility},
+    live_station::{count_window, motion::ResponseEligibility, vertical_motion},
 };
 
 mod decision;
@@ -234,6 +234,7 @@ pub struct Projected {
     regional_count_windows: Option<StationProduct<count_window::Windows>>,
     regional_count_details: Option<StationProduct<count_window::Details>>,
     regional_count_intake: Option<StationProduct<count_window::Intake>>,
+    regional_vertical_motion: Option<StationProduct<vertical_motion::Details>>,
     live_waveform_support: Option<StationProduct<eew_backend::waveform::LiveWaveformSupport>>,
     /// A reviewed catalogue entry the session supplied, never a detection.
     external: Option<SourceRevision>,
@@ -1027,6 +1028,19 @@ impl Projected {
                     return false;
                 }
                 self.regional_station_monitor = Some(StationProduct::of(envelope, monitor));
+            }
+            EnvelopeKind::StationState
+                if envelope.payload_schema_version == vertical_motion::SCHEMA =>
+            {
+                let details = decode!(vertical_motion::Details);
+                if envelope.product_id.as_str() != vertical_motion::PRODUCT_ID
+                    || details.schema_version != envelope.payload_schema_version
+                    || !details.valid()
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.regional_vertical_motion = Some(StationProduct::of(envelope, details));
             }
             EnvelopeKind::StationState
                 if envelope.payload_schema_version == count_window::SCHEMA
@@ -2490,6 +2504,20 @@ impl Projected {
         self.regional_station_monitor
             .as_ref()
             .map(|monitor| &monitor.payload)
+    }
+
+    /// A vertical-only lane from the same published cut as the station roster.
+    pub(crate) fn regional_vertical_motion(&self, source: &str) -> Option<&vertical_motion::Lane> {
+        let monitor = self.regional_station_monitor.as_ref()?;
+        let motion = self.regional_vertical_motion.as_ref()?;
+        if monitor.revision != motion.revision || monitor.created_utc != motion.created_utc {
+            return None;
+        }
+        motion
+            .payload
+            .lanes
+            .iter()
+            .find(|lane| lane.canonical_source == source)
     }
 
     pub(crate) fn regional_count_lane(&self, source: &str) -> Option<&count_window::Lane> {

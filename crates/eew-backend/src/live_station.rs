@@ -32,6 +32,7 @@ pub mod monitor;
 pub mod motion;
 pub mod nowcast;
 pub mod vertical_counts;
+pub mod vertical_motion;
 pub mod view;
 
 #[cfg(test)]
