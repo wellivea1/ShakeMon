@@ -16,8 +16,11 @@ Java or separate ShakeMon checkout. The package also opens offline.
 
    The unsigned tester shows an unknown publisher. Follow the installation
    rules for your device.
-2. Open the MSI, then open **ShakeMon** followed by its version in Start. The
-   default program folder is
+2. Open the MSI. The wizard shows the version and installation folder.
+   Select **Next**, review the installation, then select **Install**.
+   When setup is complete, leave **Open ShakeMon** selected and choose
+   **Finish**. You can also open the versioned **ShakeMon** entry in Start.
+   The default program folder is
    ~~~text
    %LOCALAPPDATA%\Programs\ShakeMon\Versions\<version>
    ~~~
@@ -58,9 +61,10 @@ $launcher = Join-Path $env:LOCALAPPDATA 'Programs\ShakeMon\Versions\0.1.11\Shake
 Start-Process -FilePath $launcher -ArgumentList '--stop' -Wait
 ~~~
 
-Rerun the same MSI to repair it, or remove that version through
-**Settings → Apps → Installed apps**. The installer leaves your preferences,
-private location and retained research data in `%LOCALAPPDATA%\ShakeMon`.
+Rerun the same MSI and choose **Repair** to restore this version or **Remove**
+to uninstall it. You can also remove it through **Settings → Apps →
+Installed apps**. Setup leaves your preferences, private location and retained
+research data in `%LOCALAPPDATA%\ShakeMon`.
 A newer tester installs beside the previous version. Stop the old version,
 open the new Start entry, and confirm the saved settings before removing the
 older version.

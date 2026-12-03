@@ -2,6 +2,11 @@
 
 [Install the Windows tester](windows-install.md) · [Windows developer rehearsal](windows-test-release.md) · [Desktop design language](design-language.md) · [Local service](reference/local-service.md)
 
+The Windows tester MSI opens a per-user setup wizard. It shows the version and
+folder, asks for confirmation before installing, and reports progress and
+completion. **Finish** can open ShakeMon. Rerunning the same MSI offers
+**Repair** and **Remove**. [Tester installation](windows-install.md)
+
 The proposed Windows x64 installer opens a branded, per-user wizard from `ShakeMon-Setup-x64.exe`. A clean installation includes the desktop console, its paired background daemon and two offline station replays. **Finish** can open ShakeMon, where the user chooses a region and can set up personal live test alerts. **Map + alert** is the default starting layout.
 
 ## Installer screens
@@ -145,9 +150,12 @@ exact candidate and its bundled authored replay.
 
 Use the staged launcher and its independently recorded receipt SHA-256.
 Use a new three-part Windows Installer version for each candidate.
-The Windows x64 build path has been exercised with WiX 5.0.2.
+Install the WixToolset.UI extension that matches the packaging host's WiX
+version. The wizard build has been exercised with WiX 7.0.1.
 
 ```powershell
+wix extension add -g WixToolset.UI.wixext/7.0.1
+
 python tools/build-windows-msi.py FRESH_STAGE FRESH_MSI_OUTPUT `
     --launcher-receipt-sha256 LAUNCHER_RECEIPT_SHA256 `
     --version 0.1.1 --wix PATH_TO_WIX_EXE
@@ -156,7 +164,8 @@ python tools/build-windows-msi.py FRESH_STAGE FRESH_MSI_OUTPUT `
 This builds the unsigned `ShakeMon-x64.msi` and its `msi-build-receipt.json`.
 The builder checks the pinned receipt chain and snapshots the verified files
 before WiX reads them. Standard Windows Installer validation runs before the
-output appears. WiX reports the current-user file locations.
+output appears. The receipt identifies the wizard authoring and WiX UI
+extension used for the build.
 
 The MSI installs the paired runtime, both offline replays and the icon under
 `Versions\VERSION` in the program directory. The default program directory
