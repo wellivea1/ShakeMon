@@ -1,67 +1,106 @@
-# ShakeMon
+<p align="center">
+  <img src="assets/brand/app-icon.svg" width="80" height="80" alt="">
+</p>
 
-ShakeMon is an experimental earthquake-monitoring application with a native desktop map and a Rust background service. The first product milestone is a map and one local alert card that a person can use throughout an earthquake. The first engineering priority is the station processing that makes that card and its shaking estimates trustworthy. [GlobalQuake parity, gaps and acceptance checks](guide/operator-parity.md)
+<h1 align="center">ShakeMon</h1>
+
+<p align="center">Watch earthquakes and shaking on a desktop map, explore station waveforms, and check whether ShakeMon can monitor for shaking at your location.</p>
+
+<p align="center">
+  <a href="#try-shakemon">Get started</a> ·
+  <a href="#where-to-see-the-improvements">See what’s improved</a> ·
+  <a href="#three-workspaces">Explore the workspaces</a>
+</p>
 
 > [!IMPORTANT]
-> ShakeMon shows experimental decisions inside the app. Public warning delivery and automated protective action are disabled. Use official earthquake alerts as your primary source where available.
-
-<a id="what-works"></a>
-
-## What you can explore
-
-| Starting layout | What you can do |
-| --- | --- |
-| **Map + alert** · Personal | Stay on the full-window map with one alert card. Open **Details** for the connection, data source or a labelled display test. Further layers and workspaces are optional. |
-| **Station explorer** · Citizen scientist | Compare original station components on one time axis, inspect gaps and units, and open a channel in **Waveforms**. |
-| **Network monitor** · Professional | Follow events on the analysis map with linked station traces. Inspect the original arrival or shaking field, monitored-site references and revisions. |
-
-The three choices set a starting layout. All use the same service, scientific products and delivery permissions. [First-run setup](guide/getting-started.md#choose-your-starting-layout) · [Console tour](guide/console.md)
+> ShakeMon is experimental. Alerts and sample previews appear inside the app window. Use official earthquake alerts as your primary source where available.
 
 <a id="quick-start"></a>
+
+## Try ShakeMon
+
+**Have a Windows x64 tester?** Check the MSI against the checksum supplied with your tester, then open it to install. Start the app from the versioned **ShakeMon** entry in Start. In the 0.1.14 tester, you can also leave **Open ShakeMon** selected on the Finish screen. The unsigned tester installs per user and includes the map, station service, and two recordings you can play offline. [Windows installation guide](guide/windows-install.md)
+
 <a id="historical-console"></a>
+<details>
+<summary><strong>Run the bundled demo from source</strong></summary>
 
-## Windows tester
-
-The Windows x64 tester packages the map and background service together.
-Southern California can connect to the public station feed for experimental
-in-app monitoring. Both bundled regions can open without a network connection.
-[Install and check the supported workflows](guide/windows-install.md)
-
-## Try the local demo
-
-From the repository root, run the service in one terminal and the console in another. The repository pins Rust 1.97.0. The console needs a desktop graphics session. [Toolchain](rust-toolchain.toml)
+From the repository root, start the background service in one terminal and leave it running.
 
 ```sh
 cargo run -p eewd -- --serve
 ```
 
+Open the console in a second terminal.
+
 ```sh
 cargo run -p eew-console
 ```
 
-Choose **Use map + alert now**. The card identifies the bundled scenario as **Authored demo**. **Policy unavailable** means the current view has no applicable site assessment. **Alert status unavailable** means the console cannot present a current decision state. Closing the console leaves the service running. [Getting started](guide/getting-started.md)
+Select **Use map + alert now**. The card identifies the local recording as **Authored demo**. Closing the map leaves the service running. The first build may download dependencies. [Build requirements and first run](guide/getting-started.md) · [Pinned toolchain](rust-toolchain.toml)
+
+</details>
+
+### Set up regional monitoring
+
+In the Windows tester, open **Monitoring setup**, choose **Southern California**, select **Use this region**, and leave **Connect to live data** enabled to receive selected stations through EarthScope. Turn live data off to switch to offline replay. **Metropolitan France** opens as an offline recording in this tester. [Supported regions and setup](guide/windows-install.md#install-and-start-monitoring)
+
+Open **Your location** and search for a place, pick a point on the map, or enter coordinates. Select **Save location** to store it privately on this computer. [Set your location](guide/console.md#set-your-location)
+
+### Preview a sample alert
+
+In **Map + alert**, open **Details → Preview an alert**. Select **End test** to close the sample.
+
+![ShakeMon sample alert above the map with an illustrative timing range, an intensity range, and the End test button](guide/images/watch-alert-preview.png)
+
+*The sample shows how an alert looks on the map. Its timing estimate is uncalibrated.*
+
+<a id="live-acquisition-status"></a>
+
+## Where to see the improvements
+
+| What changed | Where to look |
+| --- | --- |
+| **Stations, events, and shaking are on by default** | Open **Map + alert**. The layers show the data available in this session. Change them under **Details → Workspaces and map layers**. [Map and alert guide](guide/console.md#watch-map) |
+| **Live feed startup shows progress** | Open **Details → Setup and status → Seismic data**. ShakeMon prepares station responses, connects, and waits for data automatically while the map is open. Preparation can take a minute or more. **Receiving** counts stations with current verified data. **Station data delayed** appears when those readings age out. Use **Retry live data** after a reported startup failure. [Seismic data status](guide/console.md#set-up-shakemon) |
+| **Your saved location is easier to see at night** | Turn on **Night palette** under **Details → Workspaces and map layers**. The **Your location** label has more space beside the marker and stays legible on the dark map. [Set your location](guide/console.md#set-your-location) |
+| **Clearer alert status in Windows tester 0.1.14** | The lower-left card says **No shaking alert** while ShakeMon is monitoring your location and there is no active alert. Open **Details → Setup and status → Alerts** for **On in this window**, **Waiting for usable measurements**, or the reason alerts are paused. [Map and alert guide](guide/console.md#watch-map) |
+| **Setup wizard in Windows tester 0.1.14** | Open the MSI to see the installation folder, review, progress, and Finish screens. Reopen the same version’s MSI for **Repair** or **Remove**. [Install and maintain ShakeMon](guide/windows-install.md#restart-repair-and-removal) |
+
+<a id="what-works"></a>
+<a id="workspace"></a>
+
+## Three workspaces
+
+Choose what opens first. From **Map + alert**, use **Details → Workspaces and map layers** to visit the other workspaces. [Choose your starting layout](guide/getting-started.md#choose-your-starting-layout)
+
+| Workspace | What you can do |
+| --- | --- |
+| **Map + alert** | Follow the map with one card for your location. When the service has a current below-threshold assessment, the card explains that recent measurements are below the alert level. A supported active alert appears above the map and can update, be cancelled, or expire. [Map and alert](guide/console.md#watch-map) |
+| **Station explorer** | Compare original waveform components on the same time axis and inspect measurement units and gaps. [Station explorer](guide/console.md#station-explorer) |
+| **Network monitor** | Follow events on the analysis map alongside linked station traces, available shaking and arrival estimates, and event revisions. [Network monitor](guide/console.md#network-monitor) |
 
 <a id="dataflow-and-timing"></a>
 <a id="built-for-inspection"></a>
 <a id="read-the-screen-with-confidence"></a>
-<a id="workspace"></a>
 
-## From stations to the map
+## Trust and project status
 
-The service retains original station and channel identities, response metadata and sample times. Capture and processing keep separate records of receipt and availability. A qualifying station window can produce observed motion before an earthquake has an associated source. Event-based arrivals and shaking forecasts use their own source revision, model and geographic support. The map shows the published values at their native resolution. An unsupported cell has no numeric estimate. [Reading the data](guide/reading-the-data.md) · [Architecture](guide/architecture.md)
+ShakeMon has received live Southern California station data. Controlled and retained sessions exercise in-app alert updates and expiry. Alert accuracy, warning lead time, and long-term service availability are still being evaluated. Desktop notifications, sound, public delivery, and automated protective action are disabled. [GlobalQuake workflow comparison and remaining work](guide/operator-parity.md)
 
-<a id="live-acquisition-status"></a>
+ShakeMon distinguishes station readings, shaking measured nearby, and estimates based on an earthquake source. When the data cannot support an estimate for an area, the map leaves it blank. [Reading the data](guide/reading-the-data.md) · [Historical replay](guide/historical-replay.md)
+
 <a id="find-your-next-step"></a>
 <a id="development-checks"></a>
 
-## Project status
+## Guides and development
 
-Historical replay and bounded development capture support testing of the native client and processing chain. The GlobalQuake comparison covers desktop workflows and a separately pinned scientific baseline. Calibrated detection accuracy, warning lead time, continuous service availability and public alert delivery remain unqualified. [Parity assessment](guide/operator-parity.md) · [Replay](guide/historical-replay.md) · [Bounded live development](guide/live-development.md)
-
-The console uses egui/wgpu with Windows, Linux and macOS graphics backends. Device, platform and accessibility qualification is ongoing. [Desktop design](guide/design-language.md) · [All guides](guide/README.md)
+- Explore all the app guides and the supported workflows. [Guide index](guide/README.md)
+- See how the Rust background service and native desktop app fit together. [Architecture](guide/architecture.md) · [Desktop design](guide/design-language.md)
+- Build, test, or contribute to the project. [Development guide](guide/development.md)
 
 <a id="license-contributions-and-publication"></a>
 
-## License and contributions
+## License and notices
 
-Project-authored code, documentation, tooling and synthetic fixtures use GNU GPL v3.0 only. Provider data and other third-party material keep their own terms. Source and binary releases require their outstanding reviews. [License](LICENSE) · [Notices](NOTICE) · [Development guide](guide/development.md)
+Project-authored code, documentation, tooling, and synthetic fixtures use GNU GPL v3.0 only. Provider data and other third-party materials retain their own terms. Source and binary releases require their outstanding reviews. [License](LICENSE) · [Notices](NOTICE)
