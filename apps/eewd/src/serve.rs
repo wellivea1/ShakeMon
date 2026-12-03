@@ -52,6 +52,26 @@ pub fn default_endpoint() -> io::Result<String> {
     eew_backend::local_endpoint::default_endpoint()
 }
 
+/// The launcher creates the unique marker before waiting for the daemon to
+/// finish its existing capture and backend drains. Terminal runs also accept Ctrl+C.
+async fn operator_stop(marker: Option<&std::path::Path>) -> Result<()> {
+    let file_stop = async {
+        let Some(path) = marker else {
+            return std::future::pending::<Result<()>>().await;
+        };
+        loop {
+            if path.try_exists().context("read installed stop request")? {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    };
+    tokio::select! {
+        result = file_stop => result,
+        result = tokio::signal::ctrl_c() => result.context("wait for operator stop"),
+    }
+}
+
 /// Runs the backend until the process is asked to stop.
 ///
 /// # Errors
@@ -74,6 +94,7 @@ pub(super) async fn run(
     development_station_motion: bool,
     development_direct_nowcast: Option<ScientificJsonInput>,
     development_source: Option<ScientificJsonInput>,
+    installed_stop_file: Option<PathBuf>,
 ) -> Result<()> {
     anyhow::ensure!(
         !development_station_motion || development_live_shadow.is_some(),
@@ -296,7 +317,7 @@ pub(super) async fn run(
     let mut owner_finished = false;
     let outcome = tokio::select! {
         result = serve_clients(&mut listener, &execution, signer) => result,
-        result = tokio::signal::ctrl_c() => result.context("wait for operator stop"),
+        result = operator_stop(installed_stop_file.as_deref()) => result,
         result = &mut owner => {
             owner_finished = true;
             match result {
@@ -608,6 +629,7 @@ pub(crate) async fn run_rolling_regional_monitor(
     service_instance_id: Option<String>,
     site_registry_path: Option<PathBuf>,
     signing_key: Option<PathBuf>,
+    installed_stop_file: Option<PathBuf>,
 ) -> Result<()> {
     use eewd::development_regional::RegionalRunAdmission;
     anyhow::ensure!(
@@ -681,55 +703,68 @@ pub(crate) async fn run_rolling_regional_monitor(
             .await
         }
     });
+    let stop_requested = operator_stop(installed_stop_file.as_deref());
+    tokio::pin!(stop_requested);
     let first = tokio::select! {
-        ready = successors.recv() => ready,
-        _ = tokio::signal::ctrl_c() => None,
+        ready = async {
+            let Some(ready) = successors.recv().await else {
+                return Ok::<_, anyhow::Error>(None);
+            };
+            ready.ready().await.map(Some)
+        } => ready,
+        stopped = &mut stop_requested => stopped.map(|()| None),
     };
     let outcome = match first {
-        Some(ready) => {
-            ready.ready().await?.attach(&mut service, false)?;
+        Ok(Some(ready)) => {
+            ready.attach(&mut service, false)?;
             let (execution, mut owner) = ExecutionHandle::spawn(service);
-            let replacer = execution.clone();
             let follower = site_sender.map(|sender| follow_saved_site(execution.clone(), sender));
             let mut owner_finished = false;
             let outcome = {
                 let clients = serve_clients(&mut listener, &execution, signer);
-                tokio::pin!(clients);
+                let follow_runs = async {
+                    // Admit successors in producer order, even when an older
+                    // run's views take longer to become ready.
+                    while let Some(ready) = successors.recv().await {
+                        match ready.ready().await {
+                            Ok(views) => {
+                                if let Err(error) = execution
+                                    .change(move |service| views.attach(service, true))
+                                    .await
+                                {
+                                    tracing::warn!(%error, "rolling successor views were not attached");
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "a rolling successor did not start its views")
+                            }
+                        }
+                    }
+                };
+                tokio::pin!(clients, follow_runs);
                 let mut rolling_open = true;
                 loop {
                     tokio::select! {
                         result = &mut clients => break result,
-                        result = tokio::signal::ctrl_c() => break result.context("wait for operator stop"),
+                        result = &mut stop_requested => break result,
                         result = &mut owner => {
                             owner_finished = true;
                             result.context("join rolling regional backend owner")?;
                             break Err(anyhow::anyhow!("rolling regional backend owner stopped unexpectedly"));
                         }
-                        next = successors.recv(), if rolling_open => match next {
-                            Some(ready) => {
-                                let execution = replacer.clone();
-                                tokio::spawn(async move {
-                                    match ready.ready().await {
-                                        Ok(views) => {
-                                            if let Err(error) = execution
-                                                .change(move |service| views.attach(service, true))
-                                                .await
-                                            {
-                                                tracing::warn!(%error, "rolling successor views were not attached");
-                                            }
-                                        }
-                                        Err(error) => tracing::warn!(%error, "a rolling successor did not start its views"),
-                                    }
-                                });
+                        () = &mut follow_runs, if rolling_open => {
+                            // Installed owners can reopen the offline feed on
+                            // terminal failure. Standalone runs retain their
+                            // last view for inspection.
+                            if installed_stop_file.is_some() {
+                                break Ok(());
                             }
-                            // The supervisor stopped; keep serving its last state.
-                            None => rolling_open = false,
+                            rolling_open = false;
                         },
                     }
                 }
             };
             stop.send_replace(true);
-            drop(replacer);
             if let Some(follower) = follower {
                 follower.abort();
                 drop(follower.await);
@@ -740,7 +775,8 @@ pub(crate) async fn run_rolling_regional_monitor(
                 outcome.and(drain_execution_owner(execution, owner).await)
             }
         }
-        None => Ok(()),
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
     };
     stop.send_replace(true);
     let report =

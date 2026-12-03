@@ -1,6 +1,6 @@
 # ShakeMon GUI installer and personal test setup
 
-[Windows developer rehearsal](windows-test-release.md) · [Desktop design language](design-language.md) · [Local service](reference/local-service.md)
+[Install the Windows tester](windows-install.md) · [Windows developer rehearsal](windows-test-release.md) · [Desktop design language](design-language.md) · [Local service](reference/local-service.md)
 
 The proposed Windows x64 installer opens a branded, per-user wizard from `ShakeMon-Setup-x64.exe`. A clean installation includes the desktop console, its paired background daemon and two offline station replays. **Finish** can open ShakeMon, where the user chooses a region and can set up personal live test alerts. **Map + alert** is the default starting layout.
 
@@ -88,8 +88,14 @@ daemon available. Opening `ShakeMon.exe` again uses the same owner for that
 Windows user, session and version directory. `ShakeMon.exe --stop`
 terminates that owner's offline process group.
 
-This launch path is limited to the authored, session-only offline runtime.
-A durable live runtime requires its own drain and maintenance protocol.
+An offline rehearsal stage compiles an offline-only launcher. A bounded
+regional development tester stage also starts the offline service and opens
+the map immediately. The paired daemon checks the saved live preference and
+prepares the supported station metadata in a separate process. An eligible
+live service replaces the offline service at the same local endpoint with a
+fresh service identity. Stop requests drain the service before a switch.
+If live preparation or startup fails, the map explains the offline state
+and offers a retry.
 
 Include the original `payload/package-manifest.json` and the separately
 receipted `payload/ShakeMon.exe` alongside the manifest's 28 listed members.
@@ -160,7 +166,9 @@ files, Windows Installer identity and registration under
 `HKCU\Software\ShakeMon\Installer\Versions\VERSION`. A second package
 with the same version is refused. Repair and removal use that version's
 registered directory. Settings and user recordings live outside the installer
-inventory. The runtime MSI leaves the current Start menu shortcut alone.
+inventory. A bounded regional development tester registers one versioned
+Start menu entry. The offline rehearsal MSI leaves Start menu shortcuts to
+the separate activation tool.
 
 The Windows rehearsal stages two versions and uses the native shortcut
 helper to switch a test link with one move in the same directory. It

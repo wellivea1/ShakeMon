@@ -1434,6 +1434,7 @@ impl eframe::App for Console {
         }
         self.map_context.poll();
         self.atlas.poll();
+        self.setup.poll_feed_startup(ctx, std::time::Instant::now());
 
         // The backend's answer for this frame, taken once so every panel in it
         // draws the same state. Reading it twice could show a status strip and

@@ -1402,6 +1402,12 @@ impl Console {
                 "Checking the local replay session"
             });
         }
+        if self.backend.mode != Some(BackendMode::LiveShadow)
+            && self.backend.connection.is_current()
+            && let Some((title, reason)) = self.setup.feed_startup().status()
+        {
+            return Summary::inactive(title, reason);
+        }
         let shareable = self.capture_omits_private_sites();
         let site = self.watch_publication_time(now, wall);
         let summary = summary(
@@ -1600,6 +1606,7 @@ impl Console {
                 .chosen_id(&self.backend)
                 .and_then(crate::feeds::for_region),
             live_wanted: false,
+            feed_startup: self.setup.feed_startup(),
             demo_available: self.backend.connection.is_current()
                 && self.regions.replay_matches_choice(&self.backend)
                 && self.backend.position_s().is_some()

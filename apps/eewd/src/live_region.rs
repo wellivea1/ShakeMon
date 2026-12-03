@@ -11,8 +11,11 @@
 //! The defaults are experimental and unselected: no accuracy is claimed. The
 //! site policy issues at a PGA of 0.39 m/s² (about the onset of MMI V in the
 //! Wald et al. 1999 PGA ranges) and retains above 0.30 m/s². Station
-//! diagnostics are off so the journal stays small; runs last five minutes,
-//! the development capture cap, and the last twelve are kept.
+//! diagnostics are off and the journal is compact; runs last five minutes,
+//! the development capture cap, and the last six are kept.
+
+mod installed;
+pub use installed::{open_installed, prepare_installed};
 
 use std::{
     fs,
@@ -91,7 +94,10 @@ const COMPONENTS: [&str; 3] = ["E", "N", "Z"];
 const GRID_SPACING_DEG: f64 = 0.2;
 // Development capture caps a run at 300 s, 4096 records and 8192 files.
 const RUN_MILLIS: u64 = 300_000;
-const RETAINED_RUNS: u64 = 12;
+// A five-minute run of 44 stations keeps about 160-300 MB on disk.
+const RETAINED_RUNS: u64 = 6;
+/// Sealed journal epochs a run may use; each holds about three minutes.
+const JOURNAL_EPOCHS: u64 = 8;
 /// The journal segment size the daemon is started with (`--regional-journal-segment-bytes`).
 pub const JOURNAL_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
 const POLICY_ID: &str = "shakemon.experimental.pga-mmi5";
@@ -281,6 +287,26 @@ pub fn write(
     session: &str,
     source_url: &str,
 ) -> Result<Prepared> {
+    write_with_rolling_root(
+        region,
+        root,
+        &root.join("rolling"),
+        stationxml,
+        retrieved_unix_nanos,
+        session,
+        source_url,
+    )
+}
+
+fn write_with_rolling_root(
+    region: &Region,
+    root: &Path,
+    rolling_root: &Path,
+    stationxml: &[u8],
+    retrieved_unix_nanos: i64,
+    session: &str,
+    source_url: &str,
+) -> Result<Prepared> {
     ensure!(root.is_absolute(), "the live root must be an absolute path");
     let retrieved =
         ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(retrieved_unix_nanos)?);
@@ -360,11 +386,20 @@ pub fn write(
         "verified_station_response_preparation_utc_nanos": retrieved_unix_nanos,
         "verified_station_diagnostics": false,
         // Measured live on 2026-12-03: 44 stations write about 3 MB/s of
-        // journal, so a plain 64 MiB journal lasts about 22 s. Gzip segments
-        // are the most a serving daemon accepts today (epoch rotation needs a
-        // checkpoint, which serving refuses); they still bound a run at
-        // 256 MiB of decoded events.
-        "verified_journal_encoding": "gzip",
+        // journal, mostly repeated observation evidence. The compact gzip
+        // journal stores the repeats once and rotates sealed epochs, each
+        // with its own budget; a run needs `--regional-checkpoint` and
+        // `--regional-journal-segment-bytes`.
+        "verified_journal_encoding": "gzip_compact_epoch",
+        "verified_journal_maximum_epochs": JOURNAL_EPOCHS,
+        "verified_direct_motion_journal_maximum_epochs": JOURNAL_EPOCHS,
+        // One projection per batch fell behind with 44 stations; collect
+        // batches for half a second per projection instead.
+        "verified_direct_motion_interval_millis": 500,
+        // A policy cut was about 277 KB live, so 200 cuts keep each
+        // publication epoch under its 64 MiB limit.
+        "verified_observed_policy_publication_epochs": {"maximum_epochs": 16,
+            "cuts_per_epoch": 200},
         "verified_direct_motion": grid,
         "verified_observed_policy": policy,
     });
@@ -373,7 +408,7 @@ pub fn write(
     let rolling_path = root.join("rolling.json");
     fs::write(
         &rolling_path,
-        serde_json::to_vec_pretty(&json!({"root": root.join("rolling"),
+        serde_json::to_vec_pretty(&json!({"root": rolling_root,
             "public_source_terms": [region.source_terms_id],
             "retained_runs": RETAINED_RUNS, "failure_backoff_millis": 30_000,
             "follow_saved_site": true, "minimum_site_rotation_millis": 60_000}))?,
@@ -400,6 +435,15 @@ fn grid_cells(region: &Region) -> u64 {
 /// Fetches the region's station metadata once and writes its live setup.
 /// This is the only provider contact; it is a single bounded HTTPS request.
 pub fn prepare(region: &Region, root: &Path, now_unix_nanos: i64) -> Result<Prepared> {
+    prepare_for_rolling(region, root, &root.join("rolling"), now_unix_nanos)
+}
+
+fn prepare_for_rolling(
+    region: &Region,
+    root: &Path,
+    rolling_root: &Path,
+    now_unix_nanos: i64,
+) -> Result<Prepared> {
     let start =
         eew_protocol::ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(now_unix_nanos)?)
             .to_string();
@@ -433,9 +477,10 @@ pub fn prepare(region: &Region, root: &Path, now_unix_nanos: i64) -> Result<Prep
         response.status
     );
     let session = format!("shakemon-live-{now_unix_nanos}");
-    write(
+    write_with_rolling_root(
         region,
         root,
+        rolling_root,
         &response.body,
         now_unix_nanos,
         &session,

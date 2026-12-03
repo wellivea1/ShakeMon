@@ -413,18 +413,29 @@ impl Ledger {
 
 /// Where a restarted supervisor continues: the next sequence and the last
 /// cleanly finished run, when the run after it never started or finished.
-fn resume(ledger: &Ledger) -> Result<(u64, Option<PredecessorInput>)> {
+fn resume(ledger: &Ledger, base_sha256: &str) -> Result<(u64, Option<PredecessorInput>, bool)> {
     let rows = ledger.rows()?;
-    let Some(last) = rows.iter().rev().find(|row| row["sequence"].is_u64()) else {
-        return Ok((0, None));
+    let Some((row, last)) = rows
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, row)| row["sequence"].is_u64())
+    else {
+        return Ok((0, None, false));
     };
     let sequence = last["sequence"].as_u64().context("rolling sequence")?;
     let next = sequence
         .checked_add(1)
         .context("rolling sequence overflow")?;
+    let base_changed = rows[..row]
+        .iter()
+        .rev()
+        .find(|row| row["event"] == "supervisor_started")
+        .and_then(|row| row["base_descriptor_sha256"].as_str())
+        .is_some_and(|previous| previous != base_sha256);
     if last["event"] != "run_finished" || last["status"] != "stopped" {
         // An interrupted or failed run is never pinned; the successor starts cold.
-        return Ok((next, None));
+        return Ok((next, None, base_changed));
     }
     let result = PathBuf::from(last["result"].as_str().context("rolling result path")?);
     let expected = last["result_sha256"]
@@ -435,13 +446,13 @@ fn resume(ledger: &Ledger) -> Result<(u64, Option<PredecessorInput>)> {
     if sha256(&bytes) != expected {
         bail!("rolling predecessor result changed after it was recorded");
     }
-    Ok((
-        next,
-        Some(PredecessorInput {
-            result,
-            sha256: expected,
-        }),
-    ))
+    // A new preparation can change even an otherwise identical station
+    // response's receipt provenance. The predecessor requires exact pins.
+    let predecessor = (!base_changed).then_some(PredecessorInput {
+        result,
+        sha256: expected,
+    });
+    Ok((next, predecessor, base_changed))
 }
 
 fn folder_bytes(path: &Path) -> u64 {
@@ -571,14 +582,15 @@ where
     let ledger = Ledger {
         path: rolling.root.join(LEDGER_FILE),
     };
-    let (mut sequence, mut predecessor) = resume(&ledger)?;
+    let base_sha256 = sha256(&base_bytes);
+    let (mut sequence, mut predecessor, base_changed) = resume(&ledger, &base_sha256)?;
     if !options.working_retirement {
         // Without native working state every run starts cold by design.
         predecessor = None;
     }
     ledger.append(json!({"event":"supervisor_started","base_descriptor":base,
-        "base_descriptor_sha256":sha256(&base_bytes),"first_sequence":sequence,
-        "public_source_terms":rolling.public_source_terms,"retained_runs":rolling.retained_runs,
+        "base_descriptor_sha256":base_sha256,"first_sequence":sequence,
+        "base_descriptor_changed":base_changed,"public_source_terms":rolling.public_source_terms,"retained_runs":rolling.retained_runs,
         "working_state":options.working_retirement,"continuation":"local_public_terms"}))?;
     let mut runs = 0_u64;
     let mut stop_reason = "shutdown";
@@ -998,23 +1010,27 @@ mod tests {
         let ledger = Ledger {
             path: root.path().join("ledger.jsonl"),
         };
-        assert_eq!(resume(&ledger)?.0, 0);
+        assert_eq!(resume(&ledger, "old-base")?.0, 0);
 
         let result = root.path().join("rolling-result.json");
         std::fs::write(&result, b"{\"status\":\"stopped\"}")?;
         let digest = sha256(b"{\"status\":\"stopped\"}");
+        ledger.append(json!({"event":"supervisor_started","base_descriptor_sha256":"old-base"}))?;
         ledger.append(json!({"event":"run_started","sequence":4}))?;
         ledger.append(
             json!({"event":"run_finished","sequence":4,"status":"stopped",
             "result":result,"result_sha256":digest}),
         )?;
-        let (next, predecessor) = resume(&ledger)?;
+        let (next, predecessor, _) = resume(&ledger, "old-base")?;
         assert_eq!(next, 5);
         assert_eq!(predecessor.map(|p| p.sha256), Some(digest.clone()));
+        let (next, predecessor, base_changed) = resume(&ledger, "fresh-base")?;
+        assert_eq!(next, 5);
+        assert!(predecessor.is_none() && base_changed);
 
         // A run that started but never finished is never pinned.
         ledger.append(json!({"event":"run_started","sequence":5}))?;
-        let (next, predecessor) = resume(&ledger)?;
+        let (next, predecessor, _) = resume(&ledger, "old-base")?;
         assert_eq!(next, 6);
         assert!(predecessor.is_none());
 
@@ -1023,7 +1039,7 @@ mod tests {
             json!({"event":"run_finished","sequence":6,"status":"failed",
             "result":result,"result_sha256":digest}),
         )?;
-        assert!(resume(&ledger)?.1.is_none());
+        assert!(resume(&ledger, "old-base")?.1.is_none());
 
         // A pinned result that changed on disk stops the restart.
         ledger.append(
@@ -1031,7 +1047,7 @@ mod tests {
             "result":result,"result_sha256":digest}),
         )?;
         std::fs::write(&result, b"{\"status\":\"changed\"}")?;
-        assert!(resume(&ledger).is_err());
+        assert!(resume(&ledger, "old-base").is_err());
         Ok(())
     }
 }

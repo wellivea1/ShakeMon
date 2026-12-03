@@ -16,7 +16,8 @@ pub(super) struct RegionUi {
     selected: usize,
     /// The region saved as the user's choice, which outlives its replay.
     saved: Option<usize>,
-    load_saved: bool,
+    restore_replay: bool,
+    restored_on: Option<String>,
     return_focus: Option<egui::Id>,
     error: Option<String>,
 }
@@ -58,7 +59,7 @@ impl RegionUi {
                     saved: selected,
                     open: false,
                     focus: true,
-                    load_saved: begin_on_startup && selected.is_some(),
+                    restore_replay: begin_on_startup,
                     ..Self::default()
                 }
             }
@@ -141,15 +142,24 @@ impl RegionUi {
     }
 
     pub(super) fn reopen_saved(&mut self, backend: &BackendView, requests: &mut UiRequests) {
-        if !self.load_saved || !backend.connection.is_current() {
+        let (Some(saved), Some(catalog), Some(service)) = (
+            self.saved,
+            &self.catalog,
+            backend.service_instance_id.as_ref(),
+        ) else {
+            return;
+        };
+        if !self.restore_replay
+            || !backend.can_open_replay()
+            || self.restored_on.as_ref() == Some(service)
+            || requests.opening_session()
+            || requests.withholding_region_watch()
+        {
             return;
         }
-        self.load_saved = false;
-        if backend.can_open_replay()
-            && self.current(backend) != Some(self.selected)
-            && let Some(catalog) = &self.catalog
-        {
-            requests.begin_region_open(backend, &catalog.regions[self.selected]);
+        self.restored_on = Some(service.clone());
+        if self.current(backend) != Some(saved) {
+            requests.begin_region_open(backend, &catalog.regions[saved]);
         }
     }
 
@@ -162,24 +172,28 @@ impl RegionUi {
     }
 
     pub(super) fn confirmed(&mut self, ctx: &Context, id: &str) {
-        if let Some(index) = self
+        let Some(index) = self
             .catalog
             .as_ref()
             .and_then(|catalog| catalog.regions.iter().position(|region| region.id == id))
-        {
+        else {
+            return;
+        };
+        if self.saved != Some(index) {
+            if self
+                .preference_path
+                .as_deref()
+                .is_some_and(|path| setup::save_preference(path, &id).is_err())
+            {
+                self.error = Some("The startup region could not be saved.".to_owned());
+                self.open = true;
+                return;
+            }
             self.saved = Some(index);
+            self.restored_on = None;
         }
-        if self
-            .preference_path
-            .as_deref()
-            .is_some_and(|path| setup::save_preference(path, &id).is_err())
-        {
-            self.error = Some("The startup region could not be saved.".to_owned());
-            self.open = true;
-        } else {
-            self.error = None;
-            self.close(ctx);
-        }
+        self.error = None;
+        self.close(ctx);
     }
 
     pub(super) fn show(
@@ -312,7 +326,7 @@ impl RegionUi {
                     submit = ui.add_enabled(can_open, egui::Button::new("Open offline replay")).clicked();
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_enabled_ui(self.catalog.is_some() && !requests.opening_session(), |ui| {
-                            save = theme::primary_button(ui, "Use region at startup").clicked();
+                            save = theme::primary_button(ui, "Use this region").clicked();
                         });
                     });
                 });
@@ -390,9 +404,11 @@ mod tests {
             })
         };
         assert_eq!(open_disabled(&waiting), Some(true));
-        assert!(waiting.nodes.iter().any(|(_, node)| {
-            node.label() == Some("Use region at startup") && !node.is_disabled()
-        }));
+        assert!(
+            waiting.nodes.iter().any(|(_, node)| {
+                node.label() == Some("Use this region") && !node.is_disabled()
+            })
+        );
 
         backend.connection = Connection::Compatible;
         backend.mode = Some(BackendMode::OfflineDemo);

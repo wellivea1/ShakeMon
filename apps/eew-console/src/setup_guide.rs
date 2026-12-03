@@ -79,6 +79,7 @@ pub(crate) struct Inputs {
     pub(crate) feed: Option<&'static crate::feeds::Feed>,
     /// The user's answer to "Connect to live data"; the guide holds it.
     pub(crate) live_wanted: bool,
+    pub(crate) feed_startup: crate::setup::FeedStartup,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -136,6 +137,8 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
             "Service unavailable".to_owned(),
             "Waiting for a connection to the local service.".to_owned(),
         )
+    } else if !live_mode && let Some((title, reason)) = inputs.feed_startup.status() {
+        (Overall::Inactive, title.to_owned(), reason.to_owned())
     } else if !live_mode {
         (
             Overall::Inactive,
@@ -210,6 +213,8 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
                 "Receiving station data".to_owned()
             } else if live_mode {
                 "Awaiting station receipts".to_owned()
+            } else if let Some((title, _)) = inputs.feed_startup.status() {
+                title.to_owned()
             } else if !inputs.live_wanted {
                 "Recorded · live off".to_owned()
             } else if inputs.feed.is_some() {
@@ -332,8 +337,7 @@ impl Guide {
     }
 
     pub(crate) fn set_preference_saved(&mut self, saved: bool) {
-        self.preference_error = (!saved)
-            .then_some("Could not save the startup preference. Check it before restarting.");
+        self.preference_error = (!saved).then_some("Could not save the live-data preference.");
     }
 
     pub(crate) fn open_first_run(&mut self) {
@@ -621,19 +625,26 @@ fn live(ui: &mut Ui, inputs: &Inputs, wanted: &mut bool, action: &mut Option<Act
         }
     });
     theme::rule(ui);
-    if ui
-        .checkbox(wanted, "Request live data at startup")
-        .changed()
-    {
+    if ui.checkbox(wanted, "Connect to live data").changed() {
         *action = Some(Action::LiveData(*wanted));
     }
     let session = match (inputs.connected, inputs.mode, inputs.receiving) {
         (false, _, _) => "Service unavailable.",
         (_, Some(BackendMode::LiveShadow), true) => "This session is receiving station data.",
         (_, Some(BackendMode::LiveShadow), false) => "Waiting for current station receipts.",
-        _ => "This session uses recorded or demonstration data.",
+        _ => inputs.feed_startup.status().map_or(
+            "This session uses recorded or demonstration data.",
+            |(_, reason)| reason,
+        ),
     };
     ui.label(session);
+    if inputs.feed_startup.can_retry()
+        && feed.region_id == "southern-california"
+        && *wanted
+        && ui.button("Retry live data").clicked()
+    {
+        *action = Some(Action::LiveData(true));
+    }
     if feed.region_id == "metropolitan-france" {
         muted(
             ui,
@@ -827,7 +838,35 @@ mod tests {
             demo_available: true,
             feed: crate::feeds::for_region("southern-california"),
             live_wanted: true,
+            feed_startup: crate::setup::FeedStartup::Unmanaged,
         }
+    }
+
+    #[test]
+    fn installed_fallback_explains_why_live_data_is_unavailable() {
+        use crate::setup::FeedStartup;
+        let mut inputs = inputs(
+            BackendMode::OfflineDemo,
+            Some(("Pasadena", Some(true))),
+            true,
+        );
+        for (state, title) in [
+            (FeedStartup::Preparing, "Preparing live data"),
+            (FeedStartup::MetadataFailed, "Station metadata unavailable"),
+            (FeedStartup::ServiceFailed, "Live service unavailable"),
+            (FeedStartup::PreferencesFailed, "Live settings unreadable"),
+            (FeedStartup::Unsupported, "Offline region"),
+            (FeedStartup::Disabled, "Live data off"),
+        ] {
+            inputs.feed_startup = state;
+            let result = status(&inputs);
+            assert_eq!(result.pill, title);
+            assert_eq!(result.rows[1].value, title);
+            assert!(!result.alerts_active && !result.live);
+        }
+        inputs.mode = Some(BackendMode::LiveShadow);
+        inputs.receiving = true;
+        assert!(status(&inputs).alerts_active);
     }
 
     #[test]

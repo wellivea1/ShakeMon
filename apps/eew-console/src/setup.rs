@@ -8,7 +8,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 
@@ -295,8 +295,111 @@ pub(super) enum Applied {
     Monitoring,
 }
 
+/// Launch progress comes from the matching Windows owner. Station receipts
+/// and decisions still come only from the backend's validated snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FeedStartup {
+    #[default]
+    Unmanaged,
+    Preparing,
+    Starting,
+    ChooseRegion,
+    Disabled,
+    Unsupported,
+    PreferencesFailed,
+    MetadataFailed,
+    ServiceFailed,
+    OfflineRecovered,
+    Live,
+    Unavailable,
+}
+
+impl FeedStartup {
+    fn read(path: &Path) -> Self {
+        let mut bytes = Vec::new();
+        if fs::File::open(path)
+            .and_then(|file| file.take(32).read_to_end(&mut bytes))
+            .is_err()
+        {
+            return Self::Unavailable;
+        }
+        match bytes.as_slice() {
+            b"checking" => Self::Preparing,
+            b"starting" => Self::Starting,
+            b"choose-region" => Self::ChooseRegion,
+            b"disabled" => Self::Disabled,
+            b"unsupported" => Self::Unsupported,
+            b"preferences-failed" => Self::PreferencesFailed,
+            b"metadata-failed" => Self::MetadataFailed,
+            b"service-failed" => Self::ServiceFailed,
+            b"offline-recovered" => Self::OfflineRecovered,
+            b"live" => Self::Live,
+            _ => Self::Unavailable,
+        }
+    }
+
+    pub(crate) const fn status(self) -> Option<(&'static str, &'static str)> {
+        Some(match self {
+            Self::Preparing => (
+                "Preparing live data",
+                "The map is available while ShakeMon checks the feed and station metadata.",
+            ),
+            Self::Starting => (
+                "Starting live monitoring",
+                "Connecting the local station service.",
+            ),
+            Self::ChooseRegion => (
+                "Choose a monitoring region",
+                "Select the region for your station feed.",
+            ),
+            Self::Disabled => (
+                "Live data off",
+                "The selected recording is available offline.",
+            ),
+            Self::Unsupported => (
+                "Offline region",
+                "Live monitoring is available in Southern California. The selected region has a bundled recording.",
+            ),
+            Self::PreferencesFailed => (
+                "Live settings unreadable",
+                "Review the live-data choice or choose a region again.",
+            ),
+            Self::MetadataFailed => (
+                "Station metadata unavailable",
+                "The map is offline. Retry from the Live data setup.",
+            ),
+            Self::ServiceFailed => (
+                "Live service unavailable",
+                "The map is offline. Retry from the Live data setup.",
+            ),
+            Self::OfflineRecovered => (
+                "Offline service restored",
+                "The recording is available. Review Live data to resume monitoring.",
+            ),
+            Self::Unavailable => (
+                "Live setup status unavailable",
+                "The local launcher did not provide current setup status.",
+            ),
+            Self::Live | Self::Unmanaged => return None,
+        })
+    }
+
+    pub(crate) const fn can_retry(self) -> bool {
+        matches!(
+            self,
+            Self::PreferencesFailed
+                | Self::MetadataFailed
+                | Self::ServiceFailed
+                | Self::OfflineRecovered
+        )
+    }
+}
+
 pub(super) struct Setup {
     path: Option<PathBuf>,
+    feed_startup_path: Option<PathBuf>,
+    feed_startup: FeedStartup,
+    poll_feed_after: Option<Instant>,
     current: StartupLayout,
     completed: bool,
     draft: Option<Draft>,
@@ -308,11 +411,18 @@ impl Setup {
         if !interactive {
             return Self::isolated();
         }
-        Self::from_path(preference_path(), show_first_run)
+        let mut setup = Self::from_path(preference_path(), show_first_run);
+        setup.feed_startup_path = std::env::var_os("SHAKEMON_INSTALL_RUNTIME_STATUS")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+        setup
     }
     fn isolated() -> Self {
         Self {
             path: None,
+            feed_startup_path: None,
+            feed_startup: FeedStartup::Unmanaged,
+            poll_feed_after: None,
             current: StartupLayout::default(),
             completed: false,
             draft: None,
@@ -341,6 +451,23 @@ impl Setup {
         }
         state
     }
+    pub(super) fn poll_feed_startup(&mut self, ctx: &egui::Context, now: Instant) {
+        let Some(path) = &self.feed_startup_path else {
+            return;
+        };
+        if self.poll_feed_after.is_none_or(|after| now >= after) {
+            self.feed_startup = FeedStartup::read(path);
+            self.poll_feed_after = Some(now + Duration::from_millis(500));
+        }
+        if let Some(after) = self.poll_feed_after {
+            ctx.request_repaint_after(after.saturating_duration_since(now));
+        }
+    }
+
+    pub(super) const fn feed_startup(&self) -> FeedStartup {
+        self.feed_startup
+    }
+
     pub(super) fn current(&self) -> StartupLayout {
         self.current
     }

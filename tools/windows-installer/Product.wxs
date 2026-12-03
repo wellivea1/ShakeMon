@@ -54,8 +54,23 @@
         </Component>
       </Directory>
     </StandardDirectory>
+    <?if $(var.LiveTester) = 1 ?>
+      <StandardDirectory Id="ProgramMenuFolder">
+        <Component Id="TesterShortcut" Guid="$(var.ShortcutGuid)">
+          <Shortcut Id="OpenShakeMon" Name="ShakeMon $(var.Version)"
+                    Description="Open the ShakeMon monitoring map"
+                    Target="[#ShakeMonLauncher]" WorkingDirectory="INSTALLFOLDER"
+                    Icon="ShakeMonIcon" />
+          <RegistryValue Root="HKCU" Key="$(var.VersionRegistryKey)"
+                         Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </StandardDirectory>
+    <?endif?>
     <Feature Id="ShakeMon" Title="ShakeMon">
       <ComponentRef Id="VersionRegistration" />
+      <?if $(var.LiveTester) = 1 ?>
+        <ComponentRef Id="TesterShortcut" />
+      <?endif?>
       <ComponentGroupRef Id="VerifiedRuntime" />
     </Feature>
   </Package>

@@ -75,8 +75,8 @@ def snapshot_stage(stage, launcher_pin, destination):
     REQUIRE(
         all(receipt[key] == manifest[key] for key in ("commit", "tree", "target", "release_stage"))
         and manifest["target"] == STAGER["TARGET"]
-        and manifest["release_stage"] == "R0 local offline development",
-        "expected a pinned Windows x64 offline stage",
+        and manifest["release_stage"] in STAGER["RELEASE_STAGES"],
+        "expected a pinned Windows x64 development stage",
     )
     members = STAGER["read_inventory"](manifest["files"], "path")
     root_files = STAGER["ROOT_FILES"] | {STAGER["BUILD_PROVENANCE"]}
@@ -190,6 +190,8 @@ def build_msi(stage, launcher_pin, version, wix, output):
         upgrade_code = str(uuid5(COMPONENT_NAMESPACE, f"runtime/{version}"))
         registration_guid = str(uuid5(COMPONENT_NAMESPACE, f"registration/{version}"))
         registry_key = rf"{VERSION_REGISTRY}\{version}"
+        live_tester = int(inputs["release_stage"] == STAGER["LIVE_TESTER_STAGE"])
+        shortcut_guid = str(uuid5(COMPONENT_NAMESPACE, f"tester-shortcut/{version}"))
         artifact = work / "artifact"
         artifact.mkdir()
         msi_name = "ShakeMon-x64.msi"
@@ -198,7 +200,8 @@ def build_msi(stage, launcher_pin, version, wix, output):
             wix, "build", "-arch", "x64", "-d", f"Version={version}",
             "-d", f"VersionUpgradeCode={upgrade_code}",
             "-d", f"VersionRegistrationGuid={registration_guid}",
-            "-d", f"VersionRegistryKey={registry_key}", "-b", str(work),
+            "-d", f"VersionRegistryKey={registry_key}",
+            "-d", f"LiveTester={live_tester}", "-d", f"ShortcutGuid={shortcut_guid}", "-b", str(work),
             "-intermediateFolder", str(work / "build"), "-out", str(msi),
             str(product), str(work / "Payload.wxs"),
         ], cwd=work, check=True, stdout=sys.stderr)

@@ -1,0 +1,78 @@
+# ShakeMon on Windows x64
+
+The per-user tester MSI installs the ShakeMon launcher, map console, station
+service and two authored recordings. Install it with Windows Installer and open
+the versioned **ShakeMon** entry in Start. The runtime requires no Rust, Python,
+Java or separate ShakeMon checkout. The package also opens offline.
+
+## Install and start monitoring
+
+1. Compare the downloaded MSI’s SHA-256 with the build checksum. Use this
+   PowerShell command.
+
+   ~~~powershell
+   Get-FileHash .\ShakeMon-x64.msi -Algorithm SHA256
+   ~~~
+
+   The unsigned tester shows an unknown publisher. Follow the installation
+   rules for your device.
+2. Open the MSI, then open **ShakeMon** followed by its version in Start. The
+   default program folder is
+   ~~~text
+   %LOCALAPPDATA%\Programs\ShakeMon\Versions\<version>
+   ~~~
+3. In **Monitoring setup**, choose **Southern California** and **Use this
+   region**. In **Live data**, leave **Connect to live data** enabled. The map
+   opens while ShakeMon checks station metadata and connects to EarthScope.
+   **Setup and status** shows whether the app has current station receipts.
+   Turn that checkbox off to stop live acquisition and return to the recording.
+   **Metropolitan France** has a bundled offline recording.
+4. Open **Your location**. Search for a place, choose a point on the map or enter
+   coordinates, then save the location on this computer. Start with
+   **Map + alert**. A location edit can take up to the next eligible rolling
+   boundary before evaluation begins at the revised site.
+5. Open **Details → Setup and status** to check the feed, saved location and
+   assessment. A recorded session, unavailable source or stale station data has
+   its own status. Use **Retry live data** after a preparation or startup
+   failure. The location, starting layout and feed choice survive relaunch.
+
+ShakeMon shows experimental, uncalibrated alerts in its window. Use official
+earthquake alerts as your primary source. Sound, system notifications, public
+distribution and automated protective action are disabled.
+
+## Restart, repair and removal
+
+Closing the map keeps the measurement service running. Opening the same
+version from Start reopens the map. For a full restart or before maintenance,
+ask that version's launcher to stop the background service. From PowerShell
+use the installed folder, replacing the example version with yours:
+
+~~~powershell
+$launcher = Join-Path $env:LOCALAPPDATA 'Programs\ShakeMon\Versions\0.1.7\ShakeMon.exe'
+Start-Process -FilePath $launcher -ArgumentList '--stop' -Wait
+~~~
+
+Rerun the same MSI to repair it, or remove that version through
+**Settings → Apps → Installed apps**. The installer leaves your preferences,
+private location and retained research data in `%LOCALAPPDATA%\ShakeMon`.
+A newer tester installs beside the previous version. Stop the old version,
+open the new Start entry, and confirm the saved settings before removing the
+older version.
+
+## Workflows and scientific coverage
+
+| GlobalQuake workflow | ShakeMon Windows tester |
+| --- | --- |
+| Start live monitoring for a region | Southern California receives selected CI accelerometer components over EarthScope SeedLink 4/TLS. The station roster distinguishes configured channels from those with usable current receipts. Metropolitan France is offline while its live transport is unsupported. |
+| Set a home location and check shaking | A private saved location can receive an assessment from supported nearby measured motion. The product identifies the motion basis and coverage. A source-based home forecast, reliable countdown and global station coverage are still open. |
+| Follow a changing local alert | Map + alert shows experimental site decisions, their revisions and the withdrawal of current evidence. Playback and display previews carry separate labels. |
+| Inspect a station or the monitoring network | Station explorer shows original component waveforms, units and gaps. Network monitor links station traces, provenance and any available event and shaking products. |
+| Listen for alerts or receive them outside the map | The tester presents alerts inside ShakeMon. |
+
+The desktop comparison follows the [GlobalQuake operator guide](https://globalquake.net/guide/features/earthquake-alerts).
+The scientific comparison uses the [archived 0.11.0 source](https://raw.githubusercontent.com/xspanger3770/GlobalQuake/c96985c86d5fb10c05d46054b0efc27d9cab7f53/pom.xml)
+and shared retained station records. See [GlobalQuake parity and acceptance](operator-parity.md)
+for the evidence boundaries and remaining gaps. See the [EarthScope streaming
+service](https://docs.earthscope.org/service/seedlink/) for availability and
+connection limits and the [CI network DOI](https://doi.org/10.7914/SN/CI) for
+waveform attribution.

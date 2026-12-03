@@ -18,6 +18,9 @@ namespace {
 using namespace std::literals;
 constexpr DWORD ready_ms = 10'000;
 constexpr DWORD stop_ms = 5'000;
+constexpr DWORD drain_ms = 20'000;
+constexpr DWORD prepare_ms = 120'000;
+constexpr DWORD live_ready_ms = 45'000;
 struct Close { void operator()(HANDLE value) const { CloseHandle(value); } };
 using Handle = std::unique_ptr<void, Close>;
 struct LocalFreePtr { void operator()(void* value) const { LocalFree(value); } };
@@ -233,44 +236,160 @@ Child start(JobStartup& job, const std::wstring& executable, const std::wstring&
     return {Handle(created.hProcess), created.dwProcessId};
 }
 
+bool pipe_owned_by(const std::wstring& pipe, const Child& daemon) {
+    const auto raw = CreateFileW(pipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+        OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr);
+    if (raw != INVALID_HANDLE_VALUE) {
+        const Handle connection(raw);
+        ULONG owner{};
+        if (!GetNamedPipeServerProcessId(connection.get(), &owner)) win(L"Verify ShakeMon pipe server");
+        if (owner != daemon.pid) fail(L"The ShakeMon pipe belongs to a different process.");
+        return true;
+    }
+    const DWORD error = GetLastError();
+    if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PIPE_BUSY) win(L"Open ShakeMon pipe", error);
+    return false;
+}
+
 void wait_for_peer(const std::wstring& pipe, const Child& daemon) {
     const ULONGLONG start = GetTickCount64();
     while (GetTickCount64() - start < ready_ms) {
         if (WaitForSingleObject(daemon.process.get(), 0) != WAIT_TIMEOUT)
-            fail(L"The offline daemon exited before its pipe was ready.");
-        const auto raw = CreateFileW(pipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-            OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr);
-        if (raw != INVALID_HANDLE_VALUE) {
-            const Handle connection(raw);
-            ULONG owner{};
-            if (!GetNamedPipeServerProcessId(connection.get(), &owner)) win(L"Verify offline pipe server");
-            if (owner != daemon.pid) fail(L"The offline pipe belongs to a different process.");
-            return;
-        }
-        const DWORD error = GetLastError();
-        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PIPE_BUSY) win(L"Open offline pipe", error);
+            fail(L"The ShakeMon service exited before its pipe was ready.");
+        if (pipe_owned_by(pipe, daemon)) return;
         Sleep(25);
     }
-    fail(L"The offline daemon did not open its local pipe within ten seconds.");
+    fail(L"The ShakeMon service did not open its local pipe within ten seconds.");
 }
 
-// The offline daemon keeps the user's saved location beside the console's
-// settings, so a chosen location survives restarts. Without LOCALAPPDATA the
-// daemon runs session-only and the console says so.
-std::wstring site_registry_path() {
+std::wstring settings_folder() {
     const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
     if (length < 2) return {};
     std::wstring base(length, wchar_t{});
     const DWORD written = GetEnvironmentVariableW(L"LOCALAPPDATA", base.data(), length);
     if (written == 0 || written >= length) return {};
     base.resize(written);
-    return base + LR"(\ShakeMon\monitored-sites.json)";
+    const auto folder = base + LR"(\ShakeMon)";
+    if (!CreateDirectoryW(folder.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+        return {};
+    return folder;
+}
+
+bool write_small_file(const std::wstring& path, std::string_view contents) {
+    auto raw = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (raw == INVALID_HANDLE_VALUE) return false;
+    const Handle file(raw);
+    const auto length = static_cast<DWORD>(contents.size());
+    DWORD written{};
+    return WriteFile(file.get(), contents.data(), length, &written, nullptr) && written == length;
+}
+
+// The console reads only this owner's transient status. The stop marker is
+// unique to the same owner and is removed before a successor starts.
+struct OwnerFiles {
+    std::wstring folder = settings_folder();
+    std::wstring sites;
+    std::wstring status;
+    std::wstring pending_status;
+    std::wstring stop;
+
+    explicit OwnerFiles(const std::wstring& nonce) {
+        if (folder.empty()) return;
+        sites = folder + LR"(\monitored-sites.json)";
+        if (!pins::allow_installed_live) return;
+        const auto base = folder + LR"(\runtime-)" + nonce;
+        status = base + L".status";
+        pending_status = status + L".new";
+        stop = base + L".stop";
+        if (!publish("checking")) {
+            DeleteFileW(pending_status.c_str());
+            status.clear();
+            stop.clear();
+        }
+    }
+    OwnerFiles(const OwnerFiles&) = delete;
+    OwnerFiles& operator=(const OwnerFiles&) = delete;
+    ~OwnerFiles() {
+        if (!status.empty()) {
+            DeleteFileW(stop.c_str());
+            DeleteFileW(status.c_str());
+            DeleteFileW(pending_status.c_str());
+        }
+    }
+    bool publish(std::string_view value) const {
+        return !status.empty() && write_small_file(pending_status, value) &&
+            MoveFileExW(pending_status.c_str(), status.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+};
+
+struct PreferenceStamp {
+    std::uint64_t written{};
+    std::uint64_t created{};
+    std::uint64_t size{};
+    DWORD attributes{};
+    DWORD error{};
+    bool operator==(const PreferenceStamp&) const = default;
+};
+
+std::uint64_t words(DWORD high, DWORD low) {
+    return (static_cast<std::uint64_t>(high) << 32) | low;
+}
+
+PreferenceStamp preference_stamp(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data))
+        return {.error = GetLastError()};
+    return {
+        .written = words(data.ftLastWriteTime.dwHighDateTime, data.ftLastWriteTime.dwLowDateTime),
+        .created = words(data.ftCreationTime.dwHighDateTime, data.ftCreationTime.dwLowDateTime),
+        .size = words(data.nFileSizeHigh, data.nFileSizeLow),
+        .attributes = data.dwFileAttributes,
+    };
+}
+
+std::array<PreferenceStamp, 2> preferences(const OwnerFiles& files) {
+    return {preference_stamp(files.folder + LR"(\startup-region.json)"),
+            preference_stamp(files.folder + LR"(\live-data.json)")};
+}
+
+void terminate_child(const Child& child) {
+    if (WaitForSingleObject(child.process.get(), 0) == WAIT_OBJECT_0) return;
+    if (!TerminateProcess(child.process.get(), 1) &&
+        WaitForSingleObject(child.process.get(), 0) != WAIT_OBJECT_0)
+        win(L"Stop the owned ShakeMon process");
+    if (WaitForSingleObject(child.process.get(), stop_ms) != WAIT_OBJECT_0)
+        fail(L"Timed out waiting for the owned ShakeMon process to exit.");
+}
+
+void stop_daemon(const OwnerFiles& files, const Child& daemon) {
+    if (WaitForSingleObject(daemon.process.get(), 0) == WAIT_OBJECT_0) return;
+    if (!files.stop.empty()) {
+        if (!write_small_file(files.stop, "")) win(L"Request ShakeMon service shutdown");
+        if (WaitForSingleObject(daemon.process.get(), drain_ms) != WAIT_OBJECT_0)
+            fail(L"ShakeMon did not finish saving in time. Reopen ShakeMon before retrying maintenance.");
+        if (!DeleteFileW(files.stop.c_str())) win(L"Remove the handled stop request");
+    } else {
+        terminate_child(daemon);
+    }
+}
+
+// The pinned Rust daemon strictly reads and versions the preferences. These
+// are its installed preparation outcomes, not matches on untrusted JSON text.
+std::string_view offline_status(DWORD code) {
+    switch (code) {
+    case 10: return "choose-region";
+    case 11: return "disabled";
+    case 12: return "unsupported";
+    case 13: return "preferences-failed";
+    default: return "metadata-failed";
+    }
 }
 
 int own(Signals& signals, const Payload& payload) {
     const auto opening = signals.event(false);
     const auto stopping = signals.event(true);
-    const auto job = open_handle(CreateJobObjectW(nullptr, nullptr), L"Create offline application job");
+    const auto job = open_handle(CreateJobObjectW(nullptr, nullptr), L"Create ShakeMon application job");
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if (!SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits, sizeof limits))
@@ -279,41 +398,157 @@ int own(Signals& signals, const Payload& payload) {
     nt(BCryptGenRandom(nullptr, random.data(), static_cast<ULONG>(random.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG),
        L"Choose a private local endpoint");
     const auto nonce = hex(random);
-    const auto pipe = LR"(\\.\pipe\shakemon.offline.)"s + nonce;
+    const auto pipe = LR"(\\.\pipe\shakemon.)"s + nonce;
     JobStartup startup(job.get());
-    const auto instance = L"service.offline."s + nonce;
-    const auto sites = site_registry_path();
-    const auto daemon =
-        sites.empty()
-            ? start(startup, payload.daemon, payload.root,
-                    {L"--serve", L"--endpoint", pipe, L"--service-instance-id", instance}, CREATE_NO_WINDOW)
-            : start(startup, payload.daemon, payload.root,
-                    {L"--serve", L"--endpoint", pipe, L"--service-instance-id", instance, L"--site-registry", sites},
-                    CREATE_NO_WINDOW);
-    if (!SetEnvironmentVariableW(L"EEW_BACKEND_ENDPOINT", pipe.c_str())) win(L"Set console local endpoint");
-    Child console;
-    auto open_console = [&] {
-        wait_for_peer(pipe, daemon);
-        console = start(startup, payload.console, payload.root, {L"--bundled-regions", payload.catalog, pins::catalog_sha}, 0);
+    const OwnerFiles files(nonce);
+    unsigned generation{};
+    const auto launch_daemon = [&](bool live) {
+        const auto instance = L"service.installed."s + nonce + L"." + std::to_wstring(++generation);
+        if (live) {
+            return start(startup, payload.daemon, payload.root,
+                         {L"--serve", L"--endpoint", pipe, L"--service-instance-id", instance,
+                          L"--site-registry", files.sites, L"--installed-stop-file", files.stop,
+                          L"--installed-live", files.folder}, CREATE_NO_WINDOW);
+        }
+        if (!files.stop.empty()) {
+            return start(startup, payload.daemon, payload.root,
+                         {L"--serve", L"--endpoint", pipe, L"--service-instance-id", instance,
+                          L"--site-registry", files.sites, L"--installed-stop-file", files.stop}, CREATE_NO_WINDOW);
+        }
+        if (!files.sites.empty()) {
+            return start(startup, payload.daemon, payload.root,
+                         {L"--serve", L"--endpoint", pipe, L"--service-instance-id", instance,
+                          L"--site-registry", files.sites}, CREATE_NO_WINDOW);
+        }
+        return start(startup, payload.daemon, payload.root,
+                     {L"--serve", L"--endpoint", pipe, L"--service-instance-id", instance}, CREATE_NO_WINDOW);
     };
-    open_console();
+    auto daemon = launch_daemon(false);
+    wait_for_peer(pipe, daemon);
+    if (!SetEnvironmentVariableW(L"EEW_BACKEND_ENDPOINT", pipe.c_str()) ||
+        !SetEnvironmentVariableW(L"SHAKEMON_INSTALL_RUNTIME_STATUS",
+                                 files.status.empty() ? nullptr : files.status.c_str()) ||
+        (!files.folder.empty() && !SetEnvironmentVariableW(L"SHAKEMON_CONFIG_DIR", files.folder.c_str())))
+        win(L"Set the installed console environment");
+    const auto open_console = [&] {
+        return start(startup, payload.console, payload.root,
+                     {L"--bundled-regions", payload.catalog, pins::catalog_sha}, 0);
+    };
+    auto console = open_console();
+    Child preparing;
+    ULONGLONG prepare_deadline{};
+    ULONGLONG live_deadline{};
+    bool live = false;
+    bool restarted_offline = false;
+    auto observed = preferences(files);
+    const auto begin_preparation = [&] {
+        if (files.status.empty()) return;
+        if (!files.publish("checking")) return;
+        try {
+            preparing = start(startup, payload.daemon, payload.root,
+                              {L"--prepare-installed-live", files.folder}, CREATE_NO_WINDOW);
+            prepare_deadline = GetTickCount64() + prepare_ms;
+        } catch (const std::wstring&) {
+            files.publish("metadata-failed");
+        }
+    };
+    const auto restore_offline = [&](std::string_view reason) {
+        daemon = launch_daemon(false);
+        wait_for_peer(pipe, daemon);
+        files.publish(reason);
+    };
+    begin_preparation();
     for (;;) {
-        const HANDLE handles[]{stopping.get(), daemon.process.get(), opening.get(), console.process.get()};
-        switch (WaitForMultipleObjects(console.process ? 4 : 3, handles, FALSE, INFINITE)) {
+        const HANDLE handles[]{stopping.get(), opening.get(), daemon.process.get(), console.process.get()};
+        switch (WaitForMultipleObjects(console.process ? 4 : 3, handles, FALSE, 250)) {
         case WAIT_OBJECT_0:
-            if (!TerminateJobObject(job.get(), 0)) win(L"Stop the offline application job");
-            if (WaitForSingleObject(daemon.process.get(), stop_ms) != WAIT_OBJECT_0 ||
-                (console.process && WaitForSingleObject(console.process.get(), stop_ms) != WAIT_OBJECT_0))
-                fail(L"Timed out waiting for the owned offline processes to exit.");
+            if (preparing.process) terminate_child(preparing);
+            stop_daemon(files, daemon);
+            if (!TerminateJobObject(job.get(), 0)) win(L"Close the ShakeMon application job");
+            if (console.process && WaitForSingleObject(console.process.get(), stop_ms) != WAIT_OBJECT_0)
+                fail(L"Timed out waiting for the ShakeMon window to close.");
             return 0;
-        case WAIT_OBJECT_0 + 1: fail(L"The offline daemon exited while the launcher owned it.");
-        case WAIT_OBJECT_0 + 2:
+        case WAIT_OBJECT_0 + 1:
             if (console.process && WaitForSingleObject(console.process.get(), 0) == WAIT_OBJECT_0)
                 console.process.reset();
-            if (!console.process) open_console();
+            if (!console.process) console = open_console();
+            break;
+        case WAIT_OBJECT_0 + 2:
+            if (live) {
+                live = false;
+                live_deadline = 0;
+                restore_offline("service-failed");
+                restarted_offline = false;
+            } else if (!restarted_offline) {
+                restore_offline("offline-recovered");
+                restarted_offline = true;
+            } else {
+                fail(L"The offline service exited again after it restarted.");
+            }
             break;
         case WAIT_OBJECT_0 + 3: console.process.reset(); break;
-        default: win(L"Wait for offline application state");
+        case WAIT_TIMEOUT: break;
+        default: win(L"Wait for ShakeMon application state");
+        }
+
+        if (files.status.empty()) continue;
+        const auto current = preferences(files);
+        if (current != observed) {
+            observed = current;
+            if (preparing.process) {
+                terminate_child(preparing);
+                preparing.process.reset();
+            }
+            if (live) {
+                files.publish("checking");
+                stop_daemon(files, daemon);
+                live = false;
+                live_deadline = 0;
+                restore_offline("checking");
+            }
+            begin_preparation();
+        }
+        if (preparing.process) {
+            const auto waited = WaitForSingleObject(preparing.process.get(), 0);
+            if (waited == WAIT_OBJECT_0) {
+                DWORD code = 1;
+                if (!GetExitCodeProcess(preparing.process.get(), &code)) code = 1;
+                preparing.process.reset();
+                if (code == 0) {
+                    files.publish("starting");
+                    stop_daemon(files, daemon);
+                    try {
+                        daemon = launch_daemon(true);
+                        live = true;
+                        live_deadline = GetTickCount64() + live_ready_ms;
+                    } catch (const std::wstring&) {
+                        restore_offline("service-failed");
+                    }
+                } else {
+                    files.publish(offline_status(code));
+                }
+            } else if (waited == WAIT_FAILED || GetTickCount64() >= prepare_deadline) {
+                terminate_child(preparing);
+                preparing.process.reset();
+                files.publish("metadata-failed");
+            }
+        }
+        if (live_deadline != 0) {
+            bool ready = false;
+            try {
+                ready = pipe_owned_by(pipe, daemon);
+            } catch (const std::wstring&) {
+                live_deadline = GetTickCount64();
+            }
+            if (ready) {
+                live_deadline = 0;
+                files.publish("live");
+            } else if (GetTickCount64() >= live_deadline) {
+                stop_daemon(files, daemon);
+                live = false;
+                live_deadline = 0;
+                restore_offline("service-failed");
+            }
         }
     }
 }
@@ -333,7 +568,7 @@ int run(Action action) {
             win(L"Locate the offline launcher owner", error);
         }
         signals.signal(true);
-        const DWORD waited = WaitForSingleObject(owner.get(), ready_ms + stop_ms * 2);
+        const DWORD waited = WaitForSingleObject(owner.get(), ready_ms + drain_ms + stop_ms * 2);
         if (waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED)
             fail(L"The offline launcher did not release ownership in time.");
         if (!ReleaseMutex(owner.get())) win(L"Release observed launcher ownership");
@@ -377,7 +612,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     } catch (const std::wstring& error) {
         OutputDebugStringW(error.c_str());
         if (action != Action::Check)
-            MessageBoxW(nullptr, error.c_str(), L"ShakeMon offline launcher", MB_OK | MB_ICONERROR);
+            MessageBoxW(nullptr, error.c_str(), L"ShakeMon launcher", MB_OK | MB_ICONERROR);
         return 1;
     }
 }
