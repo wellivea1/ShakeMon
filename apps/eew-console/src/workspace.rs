@@ -218,7 +218,7 @@ impl Console {
                     if field.is_some() || self.operator.intensity {
                         self.field_key(ui);
                     } else {
-                        theme::note(ui, "No scalar field is available for this measure.");
+                        theme::note(ui, "There is no map layer for this measurement.");
                     }
                 }
                 let mut key = legend::map_legend(self.surface(), field, &self.layers);
@@ -772,10 +772,7 @@ impl Console {
                 theme::stacked_field(ui, "Original product", id);
             });
         } else {
-            theme::note(
-                ui,
-                "No field with this measure and supported units is available.",
-            );
+            theme::note(ui, "No map layer has usable values for this measurement.");
         }
         if self.projected.catalogue_map_origin().is_some() {
             panels::external_reference(ui, &self.projected);

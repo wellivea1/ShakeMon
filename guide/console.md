@@ -7,7 +7,7 @@ Choose a home in setup. All three layouts follow the same data source and backen
 
 ## Map + alert
 
-The personal view opens on a map. One lower-left card names the current source and site assessment. An active site alert or a labelled display test replaces the card with a band at the top. The map remains available when the local service disconnects.
+The personal view opens on a map. One lower-left card shows the current source and whether ShakeMon is monitoring, needs more data, or has an alert. An active site alert or a labelled display test replaces the card with a band at the top. The map remains available when the local service disconnects.
 
 ### Set up ShakeMon
 
@@ -17,18 +17,20 @@ In monitoring setup, choose the region, review its public feed, set your locatio
 
 In the Windows tester, **Connect to live data** enables EarthScope’s SeedLink 4 feed for Southern California. The map opens while ShakeMon checks station responses. Turn the setting off to return to offline replay or use **Retry live data** after a startup failure. Metropolitan France supports offline playback and lists Résif’s SeedLink 3.1 feed for reference. [Windows tester installation](windows-install.md)
 
-Use **Details → Setup and status…** on the map or **Tools → Setup and status…** in an analytical workspace. Each row pairs a setting with its current value and action. **Seismic data** tracks station metadata and response preparation, connection, and receipt of station data. Response preparation can take a minute or more. ShakeMon continues automatically through **Connecting to station feed** and **Waiting for station data**. **Receiving** shows the number of configured stations with current verified receipts. If all receipts on the current stream go stale, the status shows **Station data delayed**. **Site monitoring active** requires current station receipts and an unexpired assessment for the location followed by Watch. During replay, **Play recorded demo** restarts the open region recording. **Keep this window on top** applies for the current session.
+Use **Details → Setup and status…** on the map or **Tools → Setup and status…** in an analytical workspace. Each row pairs a setting with its current value and action. **Seismic data** tracks station metadata and response preparation, connection, and receipt of station data. Response preparation can take a minute or more. ShakeMon continues automatically through **Connecting to station feed** and **Waiting for station data**. **Receiving** shows the number of configured stations with current verified receipts. If all receipts on the current stream go stale, the status shows **Station data delayed**. Read the **Alerts** row separately. **On in this window** means the alert service is current and monitoring the saved location. **Waiting for usable measurements** means stations are reporting and ShakeMon needs usable shaking data near the location. A display test checks how the alert looks. During replay, **Play recorded demo** restarts the open region recording. **Keep this window on top** applies for the current session.
 
 | What the card shows | How to read it |
 | --- | --- |
 | **Preparing station responses**, **Connecting to station feed**, or **Waiting for station data** | Live startup or reconnection is underway. Watch names the current step. |
-| **Receiving station data** | Current verified station receipts are available. Read the second line for the station count and the site assessment status. |
+| **Receiving station data** | Stations are sending current readings. Check the second line for alert availability. |
 | **Station data delayed** | The feed is connected and earlier receipts have gone stale. |
-| **Site evaluated below threshold** | An applicable development policy scored the selected site below its issue threshold. The card identifies the recorded replay cut or the currently supported live-shadow assessment. |
-| **Local decision preview** | The service supplied a development presentation. Check its revision in Details. |
-| **Active site decision** | In an explicitly configured regional development session, the selected site has an admitted observed-motion decision. Time spent in local IPC counts against the original decision and measurement leases. The card requires a fresh publication from the service. |
-| **Site decision · Expired** or **Cancelled** | The regional policy producer published a terminal revision for the selected site. |
-| **Recorded decision** | The card shows the last recorded state and revision. Current alert status is unknown. The recorded expiry uses the producer's clock. Open Details to inspect the decision. |
+| **No shaking alert** | ShakeMon is monitoring your location. When a current assessment is available, the card says that recent measurements are below the alert level. |
+| **Waiting for usable shaking data** | Stations are reporting. ShakeMon needs usable measurements near your location to check for shaking. |
+| **Shaking below alert level in replay** | The recorded measurements scored below the alert level for the selected location. |
+| **Local alert preview** | The service supplied a test presentation. Check its revision in Details. |
+| **Shaking alert** | In an explicitly configured regional development session, the selected site has an admitted observed-motion decision. Time spent in local IPC counts against the original decision and measurement leases. The card requires a fresh publication from the service. |
+| **Last shaking alert · Expired** or **Cancelled** | The regional policy producer published a terminal revision for the selected site. |
+| **Recorded alert** | The card shows the last recorded state and revision. Current alert status is unknown. Open Details for the timing and original record. |
 | **Alert status unavailable** | The console cannot present current decision state. Examples include disconnection, stalled regional publications, a stale replay clock, or an ambiguous or faulted decision owner. Read the reason beneath the headline. The map itself can still be explored. |
 | **Sample alert** | You chose **Preview an alert** in setup or Details. A band across the top is labelled **Sample alert** and **Sample · not a real earthquake** and shows every part a full alert can carry. **End test** closes it. The current card remains visible. |
 
@@ -58,9 +60,9 @@ The installed launcher keeps the location in `%LOCALAPPDATA%\ShakeMon\monitored-
 
 ### Review personal test alerts
 
-Open **Personal testing setup…** from Watch **Details** or the analytical **Tools** menu. The review reads the currently configured local regional session. It shows whether station receipts and publication timing are current, and whether an observed-motion policy applies to the recorded private site. Host UTC can remain unqualified while the local publication timing is available. A policy can be bound to a site while it awaits its first evaluation.
+Open **Review alert setup…** from Watch **Details** or the analytical **Tools** menu. The review reads the currently configured local regional session. It shows whether station receipts and publication timing are current, and whether an observed-motion policy applies to the recorded private site. Host UTC can remain unqualified while the local publication timing is available. A policy can be bound to a site while it awaits its first evaluation.
 
-When the local inputs, publication timing and applicable saved site are available, **Remember this site and open Watch** stores the exact site and policy choice on this machine and opens the personal map for this window. **Save and open** separately saves the starting layout. If the remembered site or policy differs, review it in **Sites**. The Watch card continues to follow the current backend assessment. [Regional development setup](live-development.md)
+When the local inputs, publication timing and applicable saved site are available, **Use this location for alerts** stores the exact site and policy choice on this machine and opens the personal map for this window. **Save and open** separately saves the starting layout. If the remembered site or policy differs, review it in **Sites**. The Watch card continues to follow the current backend assessment. [Regional development setup](live-development.md)
 
 <a id="find-your-workspace"></a>
 

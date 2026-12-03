@@ -23,6 +23,7 @@ VERSION_REGISTRY = r"Software\ShakeMon\Installer\Versions"
 MANIFEST = "package-manifest.json"
 LAUNCHER = "ShakeMon.exe"
 APP_ICON = "app-icon.ico"
+WIX_UI = "WixToolset.UI.wixext"
 MAX_PAYLOAD_BYTES = STAGER["MAXIMUM_ARCHIVE_BYTES"]
 REGION_FILE = re.compile(
     r"sessions/(southern-california|metropolitan-france)/"
@@ -187,6 +188,9 @@ def build_msi(stage, launcher_pin, version, wix, output):
         write_payload_authoring(files, work / "Payload.wxs", version)
         product = work / "Product.wxs"
         shutil.copyfile(TOOLS / "windows-installer/Product.wxs", product)
+        setup_ui = work / "SetupUI.wxs"
+        shutil.copyfile(TOOLS / "windows-installer/SetupUI.wxs", setup_ui)
+        ui_extension = f"{WIX_UI}/{wix_version.split('+', 1)[0]}"
         upgrade_code = str(uuid5(COMPONENT_NAMESPACE, f"runtime/{version}"))
         registration_guid = str(uuid5(COMPONENT_NAMESPACE, f"registration/{version}"))
         registry_key = rf"{VERSION_REGISTRY}\{version}"
@@ -197,13 +201,13 @@ def build_msi(stage, launcher_pin, version, wix, output):
         msi_name = "ShakeMon-x64.msi"
         msi = artifact / msi_name
         subprocess.run([
-            wix, "build", "-arch", "x64", "-d", f"Version={version}",
+            wix, "build", "-ext", ui_extension, "-arch", "x64", "-d", f"Version={version}",
             "-d", f"VersionUpgradeCode={upgrade_code}",
             "-d", f"VersionRegistrationGuid={registration_guid}",
             "-d", f"VersionRegistryKey={registry_key}",
             "-d", f"LiveTester={live_tester}", "-d", f"ShortcutGuid={shortcut_guid}", "-b", str(work),
             "-intermediateFolder", str(work / "build"), "-out", str(msi),
-            str(product), str(work / "Payload.wxs"),
+            str(product), str(setup_ui), str(work / "Payload.wxs"),
         ], cwd=work, check=True, stdout=sys.stderr)
         subprocess.run([
             wix, "msi", "validate", "-intermediateFolder", str(work / "validate"), str(msi),
@@ -215,6 +219,8 @@ def build_msi(stage, launcher_pin, version, wix, output):
             "files": files, "version_upgrade_code": upgrade_code,
             "relative_install_directory": f"Versions/{version}",
             "product_authoring_sha256": STAGER["digest_bytes"](product.read_bytes()),
+            "installer_ui_authoring_sha256": STAGER["digest_bytes"](setup_ui.read_bytes()),
+            "wix_ui_extension": ui_extension,
             "brand_icon_sha256": STAGER["digest_bytes"](icon.read_bytes()),
             "msi": {"path": msi_name, "bytes": msi.stat().st_size, "sha256": msi_digest},
             "signed": False, "scope": "per-user", "stock_ice_validated": True,

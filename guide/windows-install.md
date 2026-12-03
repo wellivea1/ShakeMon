@@ -16,8 +16,11 @@ Java or separate ShakeMon checkout. The package also opens offline.
 
    The unsigned tester shows an unknown publisher. Follow the installation
    rules for your device.
-2. Open the MSI, then open **ShakeMon** followed by its version in Start. The
-   default program folder is
+2. Open the MSI. The wizard shows the version and installation folder.
+   Select **Next**, review the installation, then select **Install**.
+   When setup is complete, leave **Open ShakeMon** selected and choose
+   **Finish**. You can also open the versioned **ShakeMon** entry in Start.
+   The default program folder is
    ~~~text
    %LOCALAPPDATA%\Programs\ShakeMon\Versions\<version>
    ~~~
@@ -34,10 +37,13 @@ Java or separate ShakeMon checkout. The package also opens offline.
    Start with **Map + alert**, which shows stations, events and shaking by
    default. A location edit can take up to the next eligible rolling boundary
    before evaluation begins at the revised site.
-5. Open **Details → Setup and status** to check the feed, saved location and
-   assessment. A recorded session, unavailable source or stale station data has
-   its own status. Use **Retry live data** after a preparation or startup
-   failure. The location, starting layout and feed choice survive relaunch.
+5. Open **Details → Setup and status**. **Seismic data** shows whether
+   stations are reporting. **Alerts** shows whether ShakeMon is monitoring
+   your location, waiting for usable shaking data, or unable to alert.
+   **No shaking alert** appears on the map while monitoring is ready and
+   there is no active alert. Use **Retry live data** after a preparation or
+   startup failure. The location, starting layout and live data choice survive
+   relaunch.
 
 ShakeMon shows experimental, uncalibrated alerts in its window. Use official
 earthquake alerts as your primary source. Sound, system notifications, public
@@ -55,9 +61,10 @@ $launcher = Join-Path $env:LOCALAPPDATA 'Programs\ShakeMon\Versions\0.1.11\Shake
 Start-Process -FilePath $launcher -ArgumentList '--stop' -Wait
 ~~~
 
-Rerun the same MSI to repair it, or remove that version through
-**Settings → Apps → Installed apps**. The installer leaves your preferences,
-private location and retained research data in `%LOCALAPPDATA%\ShakeMon`.
+Rerun the same MSI and choose **Repair** to restore this version or **Remove**
+to uninstall it. You can also remove it through **Settings → Apps →
+Installed apps**. Setup leaves your preferences, private location and retained
+research data in `%LOCALAPPDATA%\ShakeMon`.
 A newer tester installs beside the previous version. Stop the old version,
 open the new Start entry, and confirm the saved settings before removing the
 older version.

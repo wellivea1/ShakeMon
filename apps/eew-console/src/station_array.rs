@@ -659,7 +659,7 @@ pub(super) fn trace(
                 }
             }
         } else {
-            message("No samples in window");
+            message("No samples in this time window");
         }
     } else {
         message(if viewport.is_some() {

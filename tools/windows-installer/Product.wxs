@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="ShakeMon $(var.Version) Runtime"
+  <Package Name="ShakeMon $(var.Version)"
            Manufacturer="ShakeMon"
            Language="1033"
            Scope="perUser"
@@ -14,6 +14,7 @@
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="ShakeMonIcon" SourceFile="payload/app-icon.ico" />
     <Property Id="ARPPRODUCTICON" Value="ShakeMonIcon" />
+    <UIRef Id="ShakeMonSetup" />
     <Property Id="SHAKEMON_TARGET_FOLDER" Secure="yes" />
     <Property Id="SAVEDINSTALLFOLDER" Secure="yes">
       <RegistrySearch Id="ReadInstallFolder" Root="HKCU" Key="$(var.VersionRegistryKey)"

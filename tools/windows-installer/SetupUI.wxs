@@ -1,0 +1,125 @@
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Fragment>
+    <Binary Id="ShakeMonSetupIcon" SourceFile="payload/app-icon.ico" />
+    <?if $(var.LiveTester) = 1 ?>
+      <!-- Finish only starts the installed, versioned launcher for this user. -->
+      <CustomAction Id="OpenInstalledShakeMon" FileRef="ShakeMonLauncher"
+                    ExeCommand="" Execute="immediate" Return="asyncNoWait" />
+    <?endif?>
+    <UI Id="ShakeMonSetup">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Segoe UI" Size="9" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Segoe UI" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Segoe UI" Size="10" Bold="yes" />
+      <TextStyle Id="ShakeMonHeading" FaceName="Segoe UI" Size="16" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <Property Id="ARPNOMODIFY" Value="1" />
+
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="UserExit" />
+
+      <Dialog Id="ShakeMonWelcome" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Mark" Type="Icon" X="18" Y="19" Width="36" Height="36"
+                 FixedSize="yes" IconSize="48" Text="ShakeMonSetupIcon" />
+        <Control Id="Heading" Type="Text" X="66" Y="25" Width="282" Height="25"
+                 NoPrefix="yes" Text="{\ShakeMonHeading}Welcome to ShakeMon" />
+        <Control Id="Summary" Type="Text" X="22" Y="84" Width="326" Height="40"
+                 Text="Setup installs the monitoring map, its background service, and two sample recordings for your Windows account." />
+        <Control Id="FolderLabel" Type="Text" X="22" Y="132" Width="326" Height="14"
+                 Text="{\WixUI_Font_Title}Installation folder" />
+        <Control Id="Folder" Type="Text" X="22" Y="150" Width="326" Height="30"
+                 NoPrefix="yes" Text="[INSTALLFOLDER]" />
+        <?if $(var.LiveTester) = 1 ?>
+          <Control Id="StartMenu" Type="Text" X="22" Y="190" Width="326" Height="28"
+                   Text="Setup adds [ProductName] to the Start menu. Choose your monitoring region after opening ShakeMon." />
+        <?endif?>
+        <Control Id="Divider" Type="Line" X="0" Y="231" Width="370" Height="0" />
+        <Control Id="Next" Type="PushButton" X="227" Y="242" Width="60" Height="18"
+                 Default="yes" Text="&amp;Next">
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="300" Y="242" Width="60" Height="18"
+                 Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="ShakeMonMaintenance" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Heading" Type="Text" X="22" Y="25" Width="326" Height="26"
+                 NoPrefix="yes" Text="{\ShakeMonHeading}Manage [ProductName]" />
+        <Control Id="Folder" Type="Text" X="22" Y="72" Width="326" Height="30"
+                 NoPrefix="yes" Text="[INSTALLFOLDER]" />
+        <Control Id="RepairText" Type="Text" X="116" Y="114" Width="232" Height="28"
+                 Text="Restore the program files and bundled recordings." />
+        <Control Id="Repair" Type="PushButton" X="22" Y="111" Width="82" Height="18"
+                 Text="&amp;Repair" Default="yes">
+          <Publish Property="WixUI_InstallMode" Value="Repair" />
+          <Publish Event="NewDialog" Value="ShakeMonRepair" />
+        </Control>
+        <Control Id="RemoveText" Type="Text" X="116" Y="157" Width="232" Height="32"
+                 Text="Remove this version. Your settings, saved locations and recordings stay on this computer." />
+        <Control Id="Remove" Type="PushButton" X="22" Y="154" Width="82" Height="18" Text="Re&amp;move">
+          <Publish Property="WixUI_InstallMode" Value="Remove" />
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" />
+        </Control>
+        <Control Id="Divider" Type="Line" X="0" Y="231" Width="370" Height="0" />
+        <Control Id="Cancel" Type="PushButton" X="300" Y="242" Width="60" Height="18"
+                 Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="ShakeMonRepair" Width="370" Height="270" Title="[ProductName] Setup"
+              TrackDiskSpace="yes">
+        <Control Id="Heading" Type="Text" X="22" Y="25" Width="326" Height="26"
+                 NoPrefix="yes" Text="{\ShakeMonHeading}Repair [ProductName]" />
+        <Control Id="Description" Type="Text" X="22" Y="75" Width="326" Height="38"
+                 Text="Setup will restore this version's program files and sample recordings. Your saved locations and settings stay on this computer." />
+        <Control Id="Folder" Type="Text" X="22" Y="130" Width="326" Height="35"
+                 NoPrefix="yes" Text="[INSTALLFOLDER]" />
+        <Control Id="Divider" Type="Line" X="0" Y="231" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="156" Y="242" Width="60" Height="18" Text="&amp;Back">
+          <Publish Event="NewDialog" Value="ShakeMonMaintenance" />
+        </Control>
+        <Control Id="Repair" Type="PushButton" X="227" Y="242" Width="60" Height="18"
+                 Default="yes" Text="&amp;Repair">
+          <Publish Event="SpawnDialog" Value="OutOfDiskDlg" Condition="OutOfDiskSpace = 1" />
+          <Publish Event="ReinstallMode" Value="amus" Condition="OutOfDiskSpace &lt;&gt; 1" />
+          <Publish Event="Reinstall" Value="All" Condition="OutOfDiskSpace &lt;&gt; 1" />
+          <Publish Event="EndDialog" Value="Return" Condition="OutOfDiskSpace &lt;&gt; 1" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="300" Y="242" Width="60" Height="18"
+                 Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog"
+               Value="ShakeMonWelcome" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog"
+               Value="ShakeMonMaintenance" Condition="Installed" />
+      <?if $(var.LiveTester) = 1 ?>
+        <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+        <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Open ShakeMon" />
+        <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction"
+                 Value="OpenInstalledShakeMon"
+                 Condition="NOT Installed AND WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1" />
+      <?endif?>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+
+      <InstallUISequence>
+        <Show Dialog="ShakeMonWelcome" Before="ProgressDlg" Condition="NOT Installed" />
+        <Show Dialog="ShakeMonMaintenance" Before="ProgressDlg"
+              Condition="Installed AND NOT RESUME AND NOT Preselected" />
+      </InstallUISequence>
+    </UI>
+    <UIRef Id="WixUI_Common" />
+    <UIRef Id="WixUI_ErrorProgressText" />
+  </Fragment>
+</Wix>

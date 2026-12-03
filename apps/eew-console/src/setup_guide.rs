@@ -59,6 +59,16 @@ impl Step {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum AlertReadiness {
+    #[default]
+    Unavailable,
+    WaitingForMeasurements,
+    Monitoring,
+    Active,
+    PreviousAlert,
+}
+
 /// What the status is computed from; the console supplies it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Inputs {
@@ -68,8 +78,8 @@ pub(crate) struct Inputs {
     /// Saved location label and whether it lies inside the region, when the
     /// region's extent is known. Unknown is never reported as outside.
     pub(crate) location: Option<(String, Option<bool>)>,
-    /// An alert policy is evaluating the saved location.
-    pub(crate) policy_active: bool,
+    pub(crate) alert_readiness: AlertReadiness,
+    pub(crate) alert_detail: Cow<'static, str>,
     pub(crate) feed_activity: FeedActivity,
     /// The window is kept above others; the guide holds this setting.
     pub(crate) on_top: bool,
@@ -116,7 +126,6 @@ pub(crate) struct Status {
     pub(crate) pill: String,
     /// One sentence naming the first reason alerts are not active, if any.
     pub(crate) line: String,
-    pub(crate) alerts_active: bool,
     /// Live data: a done item may show green only then.
     pub(crate) live: bool,
     /// Offer "Play the recorded demo": a demo build with a replay open.
@@ -204,61 +213,99 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
     let live_mode = inputs.connected && inputs.mode == Some(BackendMode::LiveShadow);
     let feed = feed_status(inputs);
     let live = live_mode && feed.state == State::Done;
-    let pending = feed.state == State::Pending;
-    let (overall, pill, line) = if pending {
-        (
+    let (overall, pill, line, alert_value, alert_state) = match inputs.alert_readiness {
+        AlertReadiness::Active if live_mode && place.is_some() => (
+            Overall::Active,
+            "Shaking alert active",
+            "The current alert is shown in this window.".into(),
+            "Alert active in this window",
+            State::Done,
+        ),
+        AlertReadiness::Monitoring if live && place.is_some() => (
+            Overall::Active,
+            "Monitoring for shaking",
+            "ShakeMon will show alerts in this window if shaking near you reaches the alert level."
+                .into(),
+            if inputs.on_top {
+                "On · window kept on top"
+            } else {
+                "On in this window"
+            },
+            State::Done,
+        ),
+        AlertReadiness::WaitingForMeasurements if live && place.is_some() => (
+            Overall::Receiving,
+            "Waiting for usable shaking data",
+            inputs.alert_detail.clone(),
+            "Waiting for usable measurements",
+            State::Pending,
+        ),
+        AlertReadiness::PreviousAlert if live && place.is_some() => (
+            Overall::Receiving,
+            "Last shaking alert ended",
+            "ShakeMon is waiting for new measurements it can use to check for shaking near you."
+                .into(),
+            "Last alert ended",
+            State::Optional,
+        ),
+        _ if feed.state == State::Pending => (
             Overall::Pending,
-            feed.title.to_owned(),
-            feed.detail.as_ref().to_owned(),
-        )
-    } else if !inputs.connected {
-        (
+            feed.title,
+            feed.detail.clone(),
+            "Waiting for seismic data",
+            State::Pending,
+        ),
+        _ if !inputs.connected => (
             Overall::Stopped,
-            feed.title.to_owned(),
-            feed.detail.as_ref().to_owned(),
-        )
-    } else if !live {
-        (
+            feed.title,
+            feed.detail.clone(),
+            "Unavailable · service disconnected",
+            State::Unavailable,
+        ),
+        _ if !live => (
             Overall::Inactive,
             if !live_mode && inputs.feed_startup == FeedStartup::Unmanaged {
-                "No live alerts".to_owned()
+                "No live alerts"
             } else {
-                feed.title.to_owned()
+                feed.title
             },
-            feed.detail.as_ref().to_owned(),
-        )
-    } else if inputs.region.is_none() && !inputs.policy_active {
-        (
+            feed.detail.clone(),
+            if live_mode {
+                "Paused · seismic data unavailable"
+            } else {
+                "Test display only"
+            },
+            State::Unavailable,
+        ),
+        _ if inputs.region.is_none() => (
             Overall::Inactive,
-            "Choose a monitoring region".to_owned(),
-            "Select the region for your station feed.".to_owned(),
-        )
-    } else if place.is_none() {
-        (
+            "Choose a monitoring region",
+            "Choose the region you want ShakeMon to monitor.".into(),
+            "Choose a monitoring region",
+            State::Missing,
+        ),
+        _ if place.is_none() => (
             Overall::Inactive,
-            "Set your location".to_owned(),
-            "Site alerts require a saved location.".to_owned(),
-        )
-    } else if outside && !inputs.policy_active {
-        (
+            "Set your location",
+            "Save a location so ShakeMon knows where to check for shaking.".into(),
+            "Save a location",
+            State::Missing,
+        ),
+        _ if outside => (
             Overall::Inactive,
-            "Location outside region".to_owned(),
-            format!("{} is outside {region}.", place.unwrap_or_default()),
-        )
-    } else if !inputs.policy_active {
-        (
+            "Location outside monitoring region",
+            format!("{} is outside {region}.", place.unwrap_or_default()).into(),
+            "Outside monitoring region",
+            State::Missing,
+        ),
+        _ => (
             Overall::Receiving,
-            feed.title.to_owned(),
-            "A current site assessment is unavailable.".to_owned(),
-        )
-    } else {
-        (
-            Overall::Active,
-            "Site monitoring active".to_owned(),
-            "Experimental alerts appear in this window.".to_owned(),
-        )
+            "Shaking alerts unavailable",
+            inputs.alert_detail.clone(),
+            "Unavailable for this location",
+            State::Unavailable,
+        ),
     };
-    let alerts_active = overall == Overall::Active;
     let rows = vec![
         Row {
             label: "Region",
@@ -316,31 +363,15 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
         },
         Row {
             label: "Alerts",
-            value: match (alerts_active, live_mode) {
-                (true, _) if inputs.on_top => "In this window · kept on top".to_owned(),
-                (true, _) => "In this window".to_owned(),
-                (false, _) if pending => "Awaiting station data".to_owned(),
-                (false, _) if !inputs.connected => "Unavailable".to_owned(),
-                (false, true) => "Awaiting assessment".to_owned(),
-                (false, false) => "Preview only".to_owned(),
-            },
-            state: if alerts_active {
-                State::Done
-            } else if pending {
-                State::Optional
-            } else if live_mode {
-                State::Missing
-            } else {
-                State::Unavailable
-            },
-            action: Some(("Preview", Action::PreviewAlert)),
+            value: alert_value.to_owned(),
+            state: alert_state,
+            action: Some(("Test display", Action::PreviewAlert)),
         },
     ];
     Status {
         overall,
-        pill,
-        line,
-        alerts_active,
+        pill: pill.to_owned(),
+        line: line.into_owned(),
         live,
         demo: (inputs.connected && !live_mode).then_some(inputs.demo_available),
         rows,
@@ -625,18 +656,18 @@ fn notice(ui: &mut Ui, inputs: &Inputs) {
     let source = if !inputs.connected {
         "Waiting for the local service."
     } else if inputs.mode == Some(BackendMode::LiveShadow) {
-        "This service runs experimental station monitoring."
+        "This session is set up for experimental live station monitoring."
     } else {
         "This session uses recorded or demonstration data. Live alerts are unavailable."
     };
     ui.label(source);
     muted(
         ui,
-        "Estimates can miss shaking or raise a false alert. Keep official alerts enabled.",
+        "Keep official earthquake alerts enabled. ShakeMon can miss shaking or show a false alert.",
     );
     muted(
         ui,
-        "ShakeMon displays alerts in this window. Sound and external delivery are disabled.",
+        "ShakeMon shows alerts in this window, without sound or system notifications.",
     );
 }
 
@@ -715,7 +746,7 @@ fn live(ui: &mut Ui, inputs: &Inputs, wanted: &mut bool, action: &mut Option<Act
     if feed.region_id == "metropolitan-france" {
         muted(
             ui,
-            "The bundled live monitor does not yet support this feed’s SeedLink 3.1 transport.",
+            "Live monitoring is unavailable for this region. You can open the sample recording.",
         );
     }
     egui::CollapsingHeader::new("Provider details").show(ui, |ui| {
@@ -745,12 +776,12 @@ fn location(ui: &mut Ui, inputs: &Inputs, action: &mut Option<Action>) {
     }
     muted(
         ui,
-        "Search a town, pick a point on the map, or enter coordinates.",
+        "Search for a town, pick a point on the map, or enter coordinates.",
     );
 }
 
 fn alerts(ui: &mut Ui, keep_on_top: &mut bool, action: &mut Option<Action>) {
-    ui.label("An active alert appears across the top of the map.");
+    ui.label("The preview shows how an alert will look across the top of the map.");
     if ui.button("Preview alert").clicked() {
         *action = Some(Action::PreviewAlert);
     }
@@ -761,7 +792,10 @@ fn alerts(ui: &mut Ui, keep_on_top: &mut bool, action: &mut Option<Action>) {
     {
         *action = Some(Action::KeepOnTop(*keep_on_top));
     }
-    muted(ui, "Window only. Sound and notifications are disabled.");
+    muted(
+        ui,
+        "Alerts appear here without sound or system notifications.",
+    );
 }
 
 /// A circle carrying a tick, an exclamation mark or a dash; an optional item
@@ -897,7 +931,7 @@ fn status_row(ui: &mut Ui, row: &Row, live: bool, action: &mut Option<Action>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{FeedActivity, Guide, Inputs, Overall, State, Step, status};
+    use super::{AlertReadiness, FeedActivity, Guide, Inputs, Overall, State, Step, status};
     use eew_protocol::BackendMode;
     use std::time::Duration;
 
@@ -915,7 +949,12 @@ mod tests {
             mode: Some(mode),
             region: Some("Southern California".to_owned()),
             location: location.map(|(place, inside)| (place.to_owned(), inside)),
-            policy_active: policy,
+            alert_readiness: if policy {
+                AlertReadiness::Monitoring
+            } else {
+                AlertReadiness::Unavailable
+            },
+            alert_detail: "The alert service hasn’t confirmed coverage for this location.".into(),
             feed_activity: if mode == BackendMode::LiveShadow {
                 receiving()
             } else {
@@ -950,7 +989,7 @@ mod tests {
             let result = status(&inputs);
             assert_eq!(result.pill, title);
             assert_eq!(result.rows[1].value, title);
-            assert!(!result.alerts_active && !result.live);
+            assert!(result.rows[3].state != State::Done && !result.live);
         }
         inputs.connected = false;
         inputs.feed_startup = FeedStartup::Live;
@@ -958,11 +997,11 @@ mod tests {
         assert_eq!(preparing.pill, "Preparing station responses");
         assert_eq!(preparing.overall, Overall::Pending);
         assert_eq!(preparing.rows[1].value, preparing.pill);
-        assert!(!preparing.alerts_active);
+        assert_ne!(preparing.rows[3].state, State::Done);
         inputs.connected = true;
         inputs.mode = Some(BackendMode::LiveShadow);
         inputs.feed_activity = receiving();
-        assert!(status(&inputs).alerts_active);
+        assert_eq!(status(&inputs).rows[3].value, "On in this window");
     }
 
     #[test]
@@ -971,12 +1010,12 @@ mod tests {
             let shown = status(&inputs(BackendMode::OfflineDemo, location, true));
             assert_eq!(shown.pill, "No live alerts");
             assert_eq!(shown.overall, Overall::Inactive);
-            assert!(!shown.alerts_active);
+            assert_ne!(shown.rows[3].state, State::Done);
             assert!(!shown.live);
             assert!(shown.line.contains("recorded or demonstration"));
             assert_eq!(shown.rows[1].state, State::Unavailable);
             assert_eq!(shown.rows[3].state, State::Unavailable);
-            assert_eq!(shown.rows[3].value, "Preview only");
+            assert_eq!(shown.rows[3].value, "Test display only");
         }
         let replay = status(&inputs(BackendMode::ArchiveReplay, None, false));
         assert_eq!(replay.pill, "No live alerts");
@@ -1027,10 +1066,7 @@ mod tests {
             true,
         );
         on_top.on_top = true;
-        assert_eq!(
-            status(&on_top).rows[3].value,
-            "In this window · kept on top"
-        );
+        assert_eq!(status(&on_top).rows[3].value, "On · window kept on top");
     }
 
     #[test]
@@ -1040,23 +1076,26 @@ mod tests {
             (
                 Some(("Paris", Some(false))),
                 false,
-                "Location outside region",
+                "Location outside monitoring region",
             ),
             (
                 Some(("Pasadena", Some(true))),
                 false,
-                "Receiving station data",
+                "Shaking alerts unavailable",
             ),
             (
                 Some(("Pasadena", Some(true))),
                 true,
-                "Site monitoring active",
+                "Monitoring for shaking",
             ),
         ];
         for (location, policy, pill) in cases {
             let shown = status(&inputs(BackendMode::LiveShadow, location, policy));
             assert_eq!(shown.pill, pill);
-            assert_eq!(shown.alerts_active, pill == "Site monitoring active");
+            assert_eq!(
+                shown.rows[3].state == State::Done,
+                pill == "Monitoring for shaking"
+            );
         }
         let stopped = status(&Inputs::default());
         assert_eq!(stopped.overall, Overall::Stopped);
@@ -1066,7 +1105,11 @@ mod tests {
             Some(("Pasadena", Some(true))),
             true,
         ));
-        assert!(active.line.starts_with("Experimental"));
+        assert!(
+            active
+                .line
+                .contains("if shaking near you reaches the alert level")
+        );
         assert!(active.line.contains("in this window"));
         assert!(active.rows.iter().all(|row| row.state == State::Done));
         assert_eq!(
@@ -1088,13 +1131,40 @@ mod tests {
         );
         input.feed_activity = FeedActivity::Delayed;
         let stale = status(&input);
-        assert!(!stale.alerts_active && !stale.live);
+        assert!(stale.rows[3].state != State::Done && !stale.live);
         assert_eq!(stale.rows[1].value, "Station data delayed");
         input.connected = false;
         let offline = status(&input);
         assert_eq!(offline.overall, Overall::Stopped);
         assert_eq!(offline.rows[1].value, "Service unavailable");
-        assert_eq!(offline.rows[3].value, "Unavailable");
+        assert_eq!(offline.rows[3].value, "Unavailable · service disconnected");
+    }
+
+    #[test]
+    fn alerts_row_distinguishes_coverage_from_an_alert_that_is_already_showing() {
+        let mut input = inputs(
+            BackendMode::LiveShadow,
+            Some(("Pasadena", Some(true))),
+            false,
+        );
+        input.alert_readiness = AlertReadiness::WaitingForMeasurements;
+        input.alert_detail = "ShakeMon needs usable measurements near your location.".into();
+        let limited = status(&input);
+        assert_eq!(limited.rows[1].value, "Receiving · 3/4 stations");
+        assert_eq!(limited.rows[3].value, "Waiting for usable measurements");
+        assert_eq!(limited.pill, "Waiting for usable shaking data");
+        assert_eq!(limited.line, input.alert_detail);
+
+        input.alert_readiness = AlertReadiness::Active;
+        input.feed_activity = FeedActivity::Delayed;
+        let active = status(&input);
+        assert_eq!(active.rows[1].value, "Station data delayed");
+        assert_eq!(active.rows[3].value, "Alert active in this window");
+        assert_eq!(active.pill, "Shaking alert active");
+
+        input.alert_readiness = AlertReadiness::PreviousAlert;
+        input.feed_activity = receiving();
+        assert_eq!(status(&input).rows[3].value, "Last alert ended");
     }
 
     #[test]
@@ -1177,14 +1247,14 @@ mod tests {
             let pending = status(&input);
             assert_eq!(pending.pill, title);
             assert_eq!(pending.rows[1].state, State::Pending);
-            assert_eq!(pending.rows[3].value, "Awaiting station data");
-            assert!(!pending.alerts_active && !has_retry(show(&input)));
+            assert_eq!(pending.rows[3].value, "Waiting for seismic data");
+            assert!(pending.rows[3].state != State::Done && !has_retry(show(&input)));
         }
         input.feed_activity = receiving();
         let received = status(&input);
         assert_eq!(received.overall, Overall::Receiving);
         assert_eq!(received.rows[1].value, "Receiving · 3/4 stations");
-        assert!(!received.alerts_active && !has_retry(show(&input)));
+        assert!(received.rows[3].state != State::Done && !has_retry(show(&input)));
 
         input.mode = Some(BackendMode::OfflineDemo);
         input.feed_startup = FeedStartup::ServiceFailed;

@@ -8,6 +8,7 @@ use crate::{
     projection::Projected,
     scene,
     setup::{Applied, PersonalWatchReview},
+    setup_guide::AlertReadiness,
     station_array::{self, Coverage, Station},
     station_monitor::{FeedActivity, feed_activity},
     theme, views, waveform_view,
@@ -121,7 +122,7 @@ pub(super) fn mode(mode: Option<BackendMode>) -> &'static str {
     match mode {
         Some(BackendMode::ArchiveReplay) => "Historical replay",
         Some(BackendMode::OfflineDemo) => "Authored demo",
-        Some(BackendMode::LiveShadow) => "Live shadow · clock unqualified",
+        Some(BackendMode::LiveShadow) => "Live monitoring · UTC unverified",
         None => "Service offline",
     }
 }
@@ -276,7 +277,10 @@ struct Summary {
     level: Option<crate::alerts::Level>,
     repaint_after: Option<Duration>,
     show_site_evidence: bool,
+    readiness: AlertReadiness,
 }
+
+const NO_SHAKING_ALERT: &str = "No shaking alert";
 
 impl Summary {
     fn inactive(title: &'static str, detail: impl Into<Cow<'static, str>>) -> Self {
@@ -286,6 +290,7 @@ impl Summary {
             level: None,
             repaint_after: None,
             show_site_evidence: false,
+            readiness: AlertReadiness::Unavailable,
         }
     }
 
@@ -317,8 +322,21 @@ fn summary(
     if shareable_capture {
         return Summary::unavailable("Decision data omitted from shareable capture");
     }
-    if !backend.connection.is_current() || backend.replay_clock_stale_at(now) {
-        return Summary::unavailable("Waiting for current backend state");
+    if !backend.connection.is_current() {
+        use crate::client::Connection;
+        return Summary::unavailable(match &backend.connection {
+            Connection::Incompatible { .. } => {
+                "The service is incompatible with this version of ShakeMon."
+            }
+            Connection::BackendFailed { .. } => "ShakeMon could not reach the alert service.",
+            Connection::CatchingUp | Connection::Resnapshotting => {
+                "Refreshing alert status from the ShakeMon service."
+            }
+            _ => "Waiting to connect to the ShakeMon service.",
+        });
+    }
+    if backend.replay_clock_stale_at(now) {
+        return Summary::unavailable("Playback timing is out of date.");
     }
     if backend.mode == Some(BackendMode::LiveShadow)
         && let Some(current) = current_site_summary(backend, projected, selected_site, time)
@@ -332,7 +350,7 @@ fn summary(
                 || view.storage_faulted
                 || view.lease_clock_faulted
             {
-                return Summary::unavailable("See recorded decision details");
+                return Summary::unavailable("See Details for the last recorded alert.");
             }
             // Within one admitted owner, show its newest recorded active identity.
             // If none are active, the latest terminal record names its own state.
@@ -344,17 +362,17 @@ fn summary(
                 )
             }) {
                 return Summary {
-                    title: format!("Recorded decision · {:?}", record.state).into(),
+                    title: format!("Recorded alert · {:?}", record.state).into(),
                     detail: format!(
-                        "Revision {} · current alert status unknown · recorded expiry {} ns",
+                        "Revision {} · Current alert status is unknown.",
                         record.identity.revision,
-                        record.expires_at_monotonic.nanos(),
                     )
                     .into(),
                     // A recorded checkpoint does not establish a current site lease.
                     level: None,
                     repaint_after: None,
                     show_site_evidence: false,
+                    readiness: AlertReadiness::Unavailable,
                 };
             }
         }
@@ -364,10 +382,14 @@ fn summary(
                 .iter()
                 .any(|product| product.payload_schema_version == DECISION_VIEW_SCHEMA)
             {
-                return Summary::unavailable("See recorded decision details");
+                return Summary::unavailable("See Details for the last recorded alert.");
             }
         }
-        _ => return Summary::unavailable("Multiple decision owners. See Details."),
+        _ => {
+            return Summary::unavailable(
+                "ShakeMon received conflicting alert records. See Details.",
+            );
+        }
     }
     if let Some(presentation) = presentations
         .iter()
@@ -379,7 +401,7 @@ fn summary(
             .find(|p| p.product_id == presentation.id && p.revision == presentation.revision)
             .and_then(|p| p.expiry_utc);
         return Summary {
-            title: "Local decision preview".into(),
+            title: "Local alert preview".into(),
             detail: match expiry {
                 Some(time) => format!(
                     "Revision {} · {} · expiry {time}",
@@ -396,6 +418,7 @@ fn summary(
             level: Some(presentation.level),
             repaint_after: None,
             show_site_evidence: false,
+            readiness: AlertReadiness::Unavailable,
         };
     }
     if let Some(terminal) = legacy_terminal(backend) {
@@ -409,6 +432,7 @@ fn summary(
             level: None,
             repaint_after: None,
             show_site_evidence: false,
+            readiness: AlertReadiness::Unavailable,
         };
     }
     if backend.products.iter().any(|p| {
@@ -418,22 +442,23 @@ fn summary(
                 PREVIEW_SCHEMA | EVALUATIONS_SCHEMA
             )
     }) {
-        return Summary::unavailable("Decision preview unavailable");
+        return Summary::unavailable("The alert preview could not be loaded.");
     }
     if let Some(detail) = fallback_detail {
-        return Summary::inactive("Policy unavailable", detail.to_owned());
+        return Summary::inactive("Shaking alerts unavailable", detail.to_owned());
     }
     match backend.mode {
         Some(BackendMode::ArchiveReplay) => {
             recorded_site_summary(backend, projected, selected_site)
         }
-        Some(BackendMode::LiveShadow) => {
-            live_summary(backend, projected, now, "No current site assessment")
-        }
+        Some(BackendMode::LiveShadow) => live_feed_summary(feed_activity(backend, projected, now)),
         Some(BackendMode::OfflineDemo) => {
             Summary::inactive("No live alerts", "Showing demonstration data")
         }
-        None => Summary::inactive("Policy unavailable", "No current site policy result"),
+        None => Summary::inactive(
+            "Shaking alerts unavailable",
+            "There is no current alert status for your location.",
+        ),
     }
 }
 
@@ -448,18 +473,18 @@ fn current_site_summary(
             .products
             .iter()
             .any(|product| product.payload_schema_version == current::SCHEMA)
-            .then(|| Summary::unavailable("Site decision evidence unavailable"));
+            .then(|| Summary::unavailable("ShakeMon could not verify the latest alert data."));
     };
     if backend.site_registry_recovery_required() {
         return Some(Summary::unavailable(
-            "Monitored-site storage outcome is uncertain",
+            "ShakeMon could not verify the saved monitoring location.",
         ));
     }
     if !matches!(&view.status, CurrentSiteDecisionStatus::Unavailable { .. })
         && selected_site != Some(&view.site_id)
     {
         return Some(Summary::unavailable(
-            "Select the monitored site for this policy",
+            "Select the location this alert service is monitoring.",
         ));
     }
     Some(match &view.status {
@@ -480,11 +505,12 @@ fn current_site_summary(
                 Err(reason) => return Some(Summary::unavailable(reason)),
             };
             Summary {
-                title: "Active site decision".into(),
+                title: "Shaking alert active".into(),
                 detail: format!("Revision {} · observed motion", record.identity.revision).into(),
                 level: Some(crate::alerts::Level::Watch),
                 repaint_after: Some(remaining),
                 show_site_evidence: true,
+                readiness: AlertReadiness::Active,
             }
         }
         CurrentSiteDecisionStatus::EvaluatedBelowThreshold {
@@ -503,42 +529,53 @@ fn current_site_summary(
                 Ok(remaining) => remaining,
                 Err(reason) => return Some(Summary::unavailable(reason)),
             };
-            Summary {
-                title: "Site evaluated below threshold".into(),
-                detail: "Selected site · observed motion".into(),
-                level: None,
-                repaint_after: Some(remaining),
-                show_site_evidence: true,
-            }
+            let activity = feed_activity(backend, projected, time.now);
+            let mut summary = if activity.refresh_after().is_some() {
+                let mut quiet = Summary::inactive(
+                    NO_SHAKING_ALERT,
+                    "Recent measurements near you are below the alert level.",
+                );
+                quiet.readiness = AlertReadiness::Monitoring;
+                quiet
+            } else {
+                live_feed_summary(activity)
+            };
+            // The original decision lease still bounds inspection. The feed can
+            // age out earlier and remove the quiet headline from the map.
+            summary.repaint_after =
+                Some(remaining.min(activity.refresh_after().unwrap_or(remaining)));
+            summary.show_site_evidence = true;
+            summary
         }
         CurrentSiteDecisionStatus::Terminal { record, .. } => Summary {
-            title: format!("Site decision · {:?}", record.state).into(),
-            detail: format!("Revision {} · observed motion", record.identity.revision).into(),
+            title: format!("Last shaking alert · {:?}", record.state).into(),
+            detail: format!(
+                "Revision {} · based on measured shaking",
+                record.identity.revision
+            )
+            .into(),
             level: None,
             repaint_after: None,
             show_site_evidence: true,
+            readiness: AlertReadiness::PreviousAlert,
         },
         CurrentSiteDecisionStatus::Unavailable { reason } => Summary::unavailable(match reason {
-            UnavailableReason::AwaitingDecision => {
-                return Some(live_summary(
-                    backend,
-                    projected,
-                    time.now,
-                    "No current site assessment",
+            UnavailableReason::AwaitingDecision | UnavailableReason::ParentUnavailable => {
+                return Some(waiting_for_site_alert(
+                    feed_activity(backend, projected, time.now),
+                    selected_site == Some(&view.site_id),
+                    time.site,
+                    *reason,
                 ));
             }
-            UnavailableReason::RegistryMismatch => "Monitored site or policy changed",
-            UnavailableReason::ParentUnavailable => {
-                return Some(live_summary(
-                    backend,
-                    projected,
-                    time.now,
-                    "Current motion evidence unavailable",
-                ));
+            UnavailableReason::RegistryMismatch => {
+                "The alert service has not picked up your saved location or alert settings yet."
             }
-            UnavailableReason::LeaseElapsed => "Site decision lease elapsed",
-            UnavailableReason::WorkerUnavailable => "Site policy processing unavailable",
-            UnavailableReason::ClockUnavailable => "Site decision clock unavailable",
+            UnavailableReason::LeaseElapsed => "The last shaking assessment has expired.",
+            UnavailableReason::WorkerUnavailable => {
+                "The alert service is unable to check for shaking."
+            }
+            UnavailableReason::ClockUnavailable => "ShakeMon could not verify the alert timing.",
         }),
     })
 }
@@ -563,30 +600,67 @@ fn site_decision_remaining(
     backend
         .site_publication_remaining(time.site, began, deadline, utc_deadline)
         .map_err(|error| match error {
-            SitePublicationError::ClockUnavailable => "Site decision clock unavailable",
-            SitePublicationError::Elapsed => "Site decision lease elapsed",
-            SitePublicationError::WriterSilent => "Waiting for a current site decision publication",
+            SitePublicationError::ClockUnavailable => "ShakeMon could not verify the alert timing.",
+            SitePublicationError::Elapsed => "The last shaking assessment has expired.",
+            SitePublicationError::WriterSilent => {
+                "Waiting for a current update from the alert service."
+            }
         })
 }
 
-fn live_summary(
-    backend: &BackendView,
-    projected: &Projected,
-    now: Instant,
-    assessment: &'static str,
-) -> Summary {
-    let activity = feed_activity(backend, projected, now);
+fn live_feed_summary(activity: FeedActivity) -> Summary {
     let (title, detail) = activity.readout();
     let detail = match activity {
         FeedActivity::Receiving {
             stations,
             configured,
             ..
-        } => format!("{stations}/{configured} stations · {assessment}").into(),
+        } => format!(
+            "{stations}/{configured} stations · Alert setup is unconfirmed for this location."
+        )
+        .into(),
         _ => detail,
     };
     let mut summary = Summary::inactive(title, detail);
     summary.repaint_after = activity.refresh_after();
+    summary
+}
+
+fn waiting_for_site_alert(
+    activity: FeedActivity,
+    matches_site: bool,
+    publication: Option<crate::client::SitePublicationTime>,
+    reason: UnavailableReason,
+) -> Summary {
+    let Some(receipt_remaining) = activity.refresh_after() else {
+        return live_feed_summary(activity);
+    };
+    if !matches_site {
+        return Summary::unavailable("Review which location ShakeMon monitors for alerts.");
+    }
+    let Some(writer_remaining) = publication.and_then(|clock| {
+        current::PUBLICATION_TIMEOUT
+            .checked_sub(clock.writer_age)
+            .filter(|delay| !delay.is_zero())
+    }) else {
+        return Summary::unavailable("Waiting for a current update from the alert service.");
+    };
+    let mut summary = if reason == UnavailableReason::ParentUnavailable {
+        let mut waiting = Summary::inactive(
+            "Waiting for usable shaking data",
+            "Stations are sending data. ShakeMon needs usable measurements near you to check for shaking.",
+        );
+        waiting.readiness = AlertReadiness::WaitingForMeasurements;
+        waiting
+    } else {
+        let mut monitoring = Summary::inactive(
+            NO_SHAKING_ALERT,
+            "Monitoring for shaking near you. Alerts appear in this window.",
+        );
+        monitoring.readiness = AlertReadiness::Monitoring;
+        monitoring
+    };
+    summary.repaint_after = Some(receipt_remaining.min(writer_remaining));
     summary
 }
 
@@ -599,19 +673,19 @@ fn personal_watch_review<'a>(
 ) -> PersonalWatchReview<'a> {
     let mut review = PersonalWatchReview {
         feed: "Regional live feed unavailable",
-        clock: "No current regional publication clock",
-        policy: "No current live site policy".to_owned(),
+        clock: "No current timing from the alert service",
+        policy: "Alerts are unavailable for this location".to_owned(),
         site: None,
         ready: false,
         repaint_after: None,
         preference_error: None,
     };
     if !backend.connection.is_current() {
-        review.feed = "Waiting for a coherent local connection";
+        review.feed = "Connecting to the ShakeMon service";
         return review;
     }
     if backend.mode != Some(BackendMode::LiveShadow) {
-        review.feed = "A configured regional live feed is required";
+        review.feed = "Connect to live station data to check alerts";
         return review;
     }
     if projected.regional_station_monitor().is_none() {
@@ -630,16 +704,16 @@ fn personal_watch_review<'a>(
             .filter(|delay| !delay.is_zero())
     });
     review.clock = match (publication, writer_remaining) {
-        (None, _) => "Local publication timing unavailable",
-        (_, None) => "Waiting for a fresh site policy publication",
-        _ => "Host UTC unqualified · local timing available",
+        (None, _) => "Alert timing is unavailable",
+        (_, None) => "Waiting for an update from the alert service",
+        _ => "Local timing available · system UTC unverified",
     };
     review.repaint_after = [receipt_remaining, writer_remaining]
         .into_iter()
         .flatten()
         .min();
     if backend.site_registry_recovery_required() {
-        review.policy = "Monitored-site storage outcome is uncertain".to_owned();
+        review.policy = "ShakeMon could not verify the saved monitoring location.".to_owned();
         return review;
     }
     let site = match state.configured_watch_site(projected, backend) {
@@ -663,16 +737,17 @@ fn personal_watch_review<'a>(
             .as_ref()
             .is_some_and(|summary| summary.show_site_evidence);
     review.policy = match status {
-        _ if awaiting => "Observed motion · awaiting a current site evaluation".to_owned(),
+        _ if awaiting => "Alert settings are in place for this location".to_owned(),
         Some(CurrentSiteDecisionStatus::Terminal { record, .. }) if policy_usable => {
             format!("Observed motion · recorded {:?} decision", record.state)
         }
-        _ if policy_usable => "Observed motion · current site evaluation".to_owned(),
+        _ if policy_usable => "Current shaking assessment from station measurements".to_owned(),
         _ => summary
             .as_ref()
-            .map_or("Site policy evidence unavailable", |summary| {
-                summary.detail.as_ref()
-            })
+            .map_or(
+                "ShakeMon could not confirm alert readiness for this location.",
+                |summary| summary.detail.as_ref(),
+            )
             .to_owned(),
     };
     review.repaint_after = [
@@ -697,22 +772,22 @@ fn recorded_site_summary(
     projected: &Projected,
     selected_site: Option<&OpaqueId>,
 ) -> Summary {
-    let unavailable = |reason| Summary::inactive("Policy unavailable", reason);
+    let unavailable = |reason| Summary::inactive("Shaking alerts unavailable", reason);
     let preview = match projected.site_policy_previews() {
-        [] => return unavailable("No recorded site policy preview"),
+        [] => return unavailable("This recording has no site alert assessment."),
         [preview] => preview,
-        _ => return unavailable("Multiple recorded site policy previews"),
+        _ => return unavailable("This recording has conflicting alert assessments."),
     };
     let policy = &preview.product.payload;
     if preview.product.lifecycle != Lifecycle::Active || policy.scope != PreviewScope::Evaluated {
-        return unavailable("The recorded policy preview could not evaluate this cut");
+        return unavailable("Shaking could not be assessed at this point in the recording.");
     }
     let Some(site) = selected_site
         .and_then(|id| projected.site(id))
         .map(|site| &site.payload)
         .filter(|site| site.active)
     else {
-        return unavailable("No active monitored site selected");
+        return unavailable("Select a location to see its recorded shaking assessment.");
     };
     let Some(profile) = site.local_decision_profile_id.as_ref().and_then(|id| {
         policy
@@ -721,7 +796,7 @@ fn recorded_site_summary(
             .iter()
             .find(|profile| profile.policy_id == id.as_str())
     }) else {
-        return unavailable("No applicable policy profile for the selected site");
+        return unavailable("The recording has no alert settings for the selected location.");
     };
     if !backend.clock.is_some_and(|clock| {
         clock.replay_position_ns == Some(policy.evaluated_replay_nanos)
@@ -729,7 +804,7 @@ fn recorded_site_summary(
                 .data_time_utc
                 .is_some_and(|time| time.unix_nanos() == policy.evaluated_unix_nanos)
     }) {
-        return unavailable("Policy preview is outside the current replay cut");
+        return unavailable("The alert assessment is from a different point in the recording.");
     }
     let mut rows = policy.rows.iter().enumerate().filter(|(_, row)| {
         let evaluation = &row.evaluation;
@@ -738,7 +813,9 @@ fn recorded_site_summary(
             && evaluation.policy_id == profile.policy_id
     });
     let Some(first) = rows.next() else {
-        return unavailable("No below-threshold result for the selected site");
+        return unavailable(
+            "There is no below-alert-level assessment for this location in the recording.",
+        );
     };
     let Ok(target) = site_identity(site.site_id.as_str()) else {
         return unavailable("Selected site identity unavailable");
@@ -759,7 +836,7 @@ fn recorded_site_summary(
                         && row.evaluation.policy_sha256 == record.basis.policy_sha256
                 }))
     }) {
-        return unavailable("Active record for the selected site");
+        return unavailable("An alert was active for this location in the recording.");
     }
     let evaluated_below_threshold = |(index, row): (usize, &PreviewRow)| {
         preview.bound_rows.get(index) == Some(&true)
@@ -774,11 +851,11 @@ fn recorded_site_summary(
     };
     if evaluated_below_threshold(first) && rows.all(evaluated_below_threshold) {
         Summary::inactive(
-            "Site evaluated below threshold",
-            "Selected site · recorded policy preview",
+            "Shaking below alert level in replay",
+            "The recorded assessment for this location is below the alert level.",
         )
     } else {
-        unavailable("No below-threshold result for the selected site")
+        unavailable("There is no below-alert-level assessment for this location in the recording.")
     }
 }
 
@@ -1173,7 +1250,7 @@ impl Console {
                                 ui.close();
                             }
                             if !self.capture_omits_private_sites()
-                                && ui.button("Personal testing setup…").clicked()
+                                && ui.button("Review alert setup…").clicked()
                             {
                                 self.setup.open_personal_review();
                                 ui.close();
@@ -1572,8 +1649,8 @@ impl Console {
             mode: self.backend.mode,
             region: region.map(|(label, _)| label.to_owned()),
             location,
-            // Only an active or below-threshold assessment has a running lease.
-            policy_active: alert.show_site_evidence && alert.repaint_after.is_some(),
+            alert_readiness: alert.readiness,
+            alert_detail: alert.detail,
             feed_activity,
             on_top: false,
             feed: self
@@ -2000,7 +2077,7 @@ impl Console {
             }
         });
         ui.separator();
-        ui.strong("Alert monitor");
+        ui.strong("Monitoring details");
         crate::setup::service_facts(
             ui,
             mode(self.backend.mode),
@@ -2034,7 +2111,7 @@ impl Console {
                 }
             });
         }
-        if ui.button("Personal testing setup…").clicked() {
+        if ui.button("Review alert setup…").clicked() {
             self.operator.dismiss();
             self.setup.open_personal_review();
         }
@@ -2841,6 +2918,68 @@ mod tests {
     }
 
     #[test]
+    fn waiting_for_the_first_result_is_monitoring_only_with_fresh_bound_inputs() {
+        let receipt = Duration::from_secs(2);
+        let activity = FeedActivity::Receiving {
+            stations: 3,
+            configured: 4,
+            refresh_after: receipt,
+        };
+        let publication = crate::client::SitePublicationTime {
+            monotonic_nanos: 100,
+            utc_nanos: 100,
+            writer_age: Duration::from_millis(100),
+        };
+        let first = waiting_for_site_alert(
+            activity,
+            true,
+            Some(publication),
+            UnavailableReason::AwaitingDecision,
+        );
+        assert_eq!(first.title, "No shaking alert");
+        assert!(first.detail.starts_with("Monitoring for shaking"));
+        assert_eq!(first.readiness, AlertReadiness::Monitoring);
+        assert_eq!(
+            first.repaint_after,
+            Some(current::PUBLICATION_TIMEOUT - publication.writer_age)
+        );
+        assert!(!first.show_site_evidence && first.level.is_none());
+
+        let limited = waiting_for_site_alert(
+            activity,
+            true,
+            Some(publication),
+            UnavailableReason::ParentUnavailable,
+        );
+        assert_eq!(limited.title, "Waiting for usable shaking data");
+        assert_eq!(limited.readiness, AlertReadiness::WaitingForMeasurements);
+        assert!(!limited.show_site_evidence && limited.level.is_none());
+
+        for (activity, selected, publication) in [
+            (FeedActivity::Delayed, true, Some(publication)),
+            (activity, false, Some(publication)),
+            (activity, true, None),
+            (
+                activity,
+                true,
+                Some(crate::client::SitePublicationTime {
+                    writer_age: current::PUBLICATION_TIMEOUT,
+                    ..publication
+                }),
+            ),
+        ] {
+            let unknown = waiting_for_site_alert(
+                activity,
+                selected,
+                publication,
+                UnavailableReason::AwaitingDecision,
+            );
+            assert_eq!(unknown.readiness, AlertReadiness::Unavailable);
+            assert_ne!(unknown.title, "No shaking alert");
+        }
+    }
+
+    #[test]
     fn saved_location_badge_has_contrast_and_clear_space_in_both_palettes()
     -> Result<(), Box<dyn std::error::Error>> {
         use eew_viz::color::{Rgb, contrast_ratio};
@@ -2908,13 +3047,12 @@ mod tests {
         let now = backend.publication_received_at;
         let time = WatchTime { now, site: None };
         let card = summary(&backend, &projected, &[], None, false, None, time);
-        assert_eq!(card.title, "Recorded decision · Active");
+        assert_eq!(card.title, "Recorded alert · Active");
         assert_eq!(
             card.detail,
             format!(
-                "Revision {} · current alert status unknown · recorded expiry {} ns",
-                record.identity.revision,
-                record.expires_at_monotonic.nanos()
+                "Revision {} · Current alert status is unknown.",
+                record.identity.revision
             )
         );
         assert!(card.level.is_none());
@@ -2985,12 +3123,12 @@ mod tests {
                 None,
                 WatchTime { now, site: None },
             );
-            assert_eq!(card.title, format!("Recorded decision · {state}"));
+            assert_eq!(card.title, format!("Recorded alert · {state}"));
             assert!(card.level.is_none());
             let text = watch_card_text(root.path(), backend.clone(), None, Duration::ZERO);
             assert!(text.contains(&*card.title), "{text}");
             assert!(
-                text.contains("Revision 2 · current alert status unknown"),
+                text.contains("Revision 2 · Current alert status is unknown"),
                 "{text}"
             );
             assert!(text.contains("Details"), "{text}");
@@ -3390,7 +3528,7 @@ mod tests {
         let awaiting = watch_card_text(root.path(), live(&input)?, None, Duration::ZERO);
         assert!(awaiting.contains("Waiting for station data"), "{awaiting}");
         assert!(
-            awaiting.contains("waiting for current waveform data"),
+            awaiting.contains("waiting for fresh readings"),
             "{awaiting}"
         );
         input.stations.delivering = 1;
@@ -3415,14 +3553,20 @@ mod tests {
             None,
             Duration::ZERO,
         );
-        assert!(archived.contains("Policy unavailable"), "{archived}");
         assert!(
-            archived.contains("No recorded site policy preview"),
+            archived.contains("Shaking alerts unavailable"),
+            "{archived}"
+        );
+        assert!(
+            archived.contains("This recording has no site alert assessment."),
             "{archived}"
         );
         for text in [&awaiting, &unverified, &archived] {
             assert!(!text.contains("No active alert"), "{text}");
-            assert!(!text.contains("Site evaluated below threshold"), "{text}");
+            assert!(
+                !text.contains("Shaking below alert level in replay"),
+                "{text}"
+            );
         }
         Ok(())
     }
@@ -3648,11 +3792,11 @@ mod tests {
             Duration::ZERO,
         );
         assert!(
-            current.contains("Site evaluated below threshold"),
+            current.contains("Shaking below alert level in replay"),
             "{current}"
         );
         assert!(
-            current.contains("Selected site · recorded policy preview"),
+            current.contains("The recorded assessment for this location is below the alert level."),
             "{current}"
         );
         let mut expired = backend.clone();
@@ -3665,12 +3809,14 @@ mod tests {
         expired.products = expired_products.into();
         let expired = watch_card_text(root.path(), expired, Some(&selected), Duration::ZERO);
         assert!(
-            expired.contains("No below-threshold result for the selected site"),
+            expired.contains(
+                "There is no below-alert-level assessment for this location in the recording."
+            ),
             "{expired}"
         );
         let unselected = watch_card_text(root.path(), backend.clone(), None, Duration::ZERO);
         assert!(
-            unselected.contains("No active monitored site selected"),
+            unselected.contains("Select a location to see its recorded shaking assessment."),
             "{unselected}"
         );
         let mut stalled = backend.clone();
@@ -3683,11 +3829,14 @@ mod tests {
         backend.clock = None;
         let incoherent = watch_card_text(root.path(), backend, Some(&selected), Duration::ZERO);
         assert!(
-            incoherent.contains("Policy preview is outside the current replay cut"),
+            incoherent.contains("The alert assessment is from a different point in the recording."),
             "{incoherent}"
         );
         for text in [&expired, &unselected, &stalled, &incoherent] {
-            assert!(!text.contains("Site evaluated below threshold"), "{text}");
+            assert!(
+                !text.contains("Shaking below alert level in replay"),
+                "{text}"
+            );
         }
         Ok(())
     }
@@ -3699,13 +3848,13 @@ mod tests {
         let root = tempfile::tempdir()?;
         let (backend, _, selected) = retained_watch_policy_cut("EEW_WATCH_ACTIVE_SITE_INPUT")?;
         let current = watch_card_text(root.path(), backend, Some(&selected), Duration::ZERO);
-        assert!(current.contains("Policy unavailable"), "{current}");
+        assert!(current.contains("Shaking alerts unavailable"), "{current}");
         assert!(
-            current.contains("Active record for the selected site"),
+            current.contains("An alert was active for this location in the recording."),
             "{current}"
         );
         assert!(
-            !current.contains("Site evaluated below threshold"),
+            !current.contains("Shaking below alert level in replay"),
             "{current}"
         );
         Ok(())
@@ -3805,15 +3954,15 @@ mod tests {
                 1_500_000_000,
                 600_000_000
             ),
-            Err("Site decision lease elapsed")
+            Err("The last shaking assessment has expired.")
         );
         assert_eq!(
             at(&backend, Some(reference), 1_500_000_000, 600_000_000),
-            Err("Site decision clock unavailable")
+            Err("ShakeMon could not verify the alert timing.")
         );
         assert_eq!(
             at(&backend, None, 1_500_000_000, 600_000_000),
-            Err("Site decision clock unavailable")
+            Err("ShakeMon could not verify the alert timing.")
         );
 
         // UTC still looks fresh after a backwards wall step inside transit.
@@ -3825,12 +3974,12 @@ mod tests {
         );
         assert_eq!(
             at(&backend, fresh_wall, 1_400_000_000, 600_000_000),
-            Err("Site decision lease elapsed")
+            Err("The last shaking assessment has expired.")
         );
         backend.publication_received_at = start + Duration::from_millis(1_200);
         assert_eq!(
             at(&backend, fresh_wall, 3_500_000_000, 4_000_000_000),
-            Err("Waiting for a current site decision publication")
+            Err("Waiting for a current update from the alert service.")
         );
         Ok(())
     }
@@ -3996,7 +4145,7 @@ mod tests {
 
         let initial_view = watch_card_text(root.path(), load("initial")?, None, Duration::ZERO);
         assert!(
-            initial_view.contains("Waiting for station data"),
+            initial_view.contains("Connecting to station feed"),
             "{initial_view}"
         );
 
@@ -4181,7 +4330,10 @@ mod tests {
         let _frame = ctx.run(egui::RawInput::default(), |ctx| {
             let alert = console.alert_state(ctx, now, wall);
             assert_eq!(alert.title, "Alert status unavailable");
-            assert_eq!(alert.detail, "Select the monitored site for this policy");
+            assert_eq!(
+                alert.detail,
+                "Select the location this alert service is monitoring."
+            );
             console.refresh_watch_field(ctx, now, wall);
         });
         assert!(console.field_pinned.is_none());
@@ -4251,7 +4403,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         assert!(
-            after_silence.contains("original Watch decision evidence is no longer current"),
+            after_silence.contains("assessment is out of date"),
             "{after_silence}"
         );
         assert!(manual_field.resolve(&console.projected).is_some());
@@ -4271,20 +4423,27 @@ mod tests {
             Duration::ZERO,
             false,
         );
-        assert!(console.setup_inputs(&ctx, now, wall).policy_active);
+        assert_eq!(
+            console.setup_inputs(&ctx, now, wall).alert_readiness,
+            AlertReadiness::Active
+        );
         let wrong = OpaqueId::new("other site", "site.other")?;
         console
             .site_ui
             .select_for_capture(&console.projected, wrong.as_str(), "", false);
         // Clearing the selection on this original (unmarked) cut cannot bind the saved place.
-        assert!(!console.setup_inputs(&ctx, now, wall).policy_active);
+        assert_eq!(
+            console.setup_inputs(&ctx, now, wall).alert_readiness,
+            AlertReadiness::Unavailable
+        );
         console
             .site_ui
             .select_for_capture(&console.projected, site.as_str(), "", false);
-        assert!(
-            !console
+        assert_eq!(
+            console
                 .setup_inputs(&ctx, now + current::PUBLICATION_TIMEOUT, wall)
-                .policy_active
+                .alert_readiness,
+            AlertReadiness::Unavailable
         );
 
         let current = update
@@ -4298,7 +4457,10 @@ mod tests {
                 .ok_or("update had already expired")?,
         );
         let elapsed = watch_card_text(root.path(), update.clone(), Some(&site), expiry);
-        assert!(elapsed.contains("Site decision lease elapsed"), "{elapsed}");
+        assert!(
+            elapsed.contains("The last shaking assessment has expired."),
+            "{elapsed}"
+        );
         assert!(expiry > current::PUBLICATION_TIMEOUT);
         let stalled = watch_card_text(
             root.path(),
@@ -4307,7 +4469,7 @@ mod tests {
             current::PUBLICATION_TIMEOUT,
         );
         assert!(
-            stalled.contains("Waiting for a current site decision publication"),
+            stalled.contains("Waiting for a current update from the alert service."),
             "{stalled}"
         );
         assert!(!stalled.contains("Shaking alert."), "{stalled}");
@@ -4324,7 +4486,7 @@ mod tests {
         );
         let unselected = watch_card_text(root.path(), update.clone(), None, Duration::ZERO);
         assert!(
-            unselected.contains("Select the monitored site"),
+            unselected.contains("Select the location this alert service is monitoring"),
             "{unselected}"
         );
         let unselected_details =
@@ -4343,7 +4505,7 @@ mod tests {
             .into();
         let unbound = watch_card_text(root.path(), missing_parent, Some(&site), Duration::ZERO);
         assert!(
-            unbound.contains("Site decision evidence unavailable"),
+            unbound.contains("ShakeMon could not verify the latest alert data."),
             "{unbound}"
         );
         let mut changed_parent = update.clone();
@@ -4366,7 +4528,7 @@ mod tests {
         changed_parent.products = products.into();
         let altered = watch_card_text(root.path(), changed_parent, Some(&site), Duration::ZERO);
         assert!(
-            altered.contains("Site decision evidence unavailable"),
+            altered.contains("ShakeMon could not verify the latest alert data."),
             "{altered}"
         );
 
@@ -4383,7 +4545,7 @@ mod tests {
         changed_site.products = products.into();
         let rerouted = watch_card_text(root.path(), changed_site, Some(&site), Duration::ZERO);
         assert!(
-            rerouted.contains("Site decision evidence unavailable"),
+            rerouted.contains("ShakeMon could not verify the latest alert data."),
             "{rerouted}"
         );
 
@@ -4392,7 +4554,7 @@ mod tests {
         let missing_clock =
             watch_card_text(root.path(), clock_unknown, Some(&site), Duration::ZERO);
         assert!(
-            missing_clock.contains("Site decision clock unavailable"),
+            missing_clock.contains("ShakeMon could not verify the alert timing."),
             "{missing_clock}"
         );
 
@@ -4402,7 +4564,7 @@ mod tests {
         recovery.qualification = Some(eew_backend::site::STORAGE_RECOVERY_QUALIFICATION.to_owned());
         let uncertain = watch_card_text(root.path(), recovery, Some(&site), Duration::ZERO);
         assert!(
-            uncertain.contains("Monitored-site storage outcome is uncertain"),
+            uncertain.contains("ShakeMon could not verify the saved monitoring location."),
             "{uncertain}"
         );
 
@@ -4412,7 +4574,7 @@ mod tests {
         };
         let offline = watch_card_text(root.path(), disconnected, Some(&site), Duration::ZERO);
         assert!(
-            offline.contains("Waiting for current backend state"),
+            offline.contains("Waiting to connect to the ShakeMon service."),
             "{offline}"
         );
         for unavailable in [
@@ -4445,7 +4607,7 @@ mod tests {
             }
             original = Some(record.clone());
             let card = watch_card_readback(root.path(), backend, Some(&site), Duration::ZERO, true);
-            let state = format!("Site decision · {:?}", record.state);
+            let state = format!("Last shaking alert · {:?}", record.state);
             assert!(card.contains(&state), "{card}");
             assert!(!card.contains("Shaking alert."), "{card}");
             assert!(!card.contains("Inspect original motion field"), "{card}");
@@ -4474,8 +4636,11 @@ mod tests {
         };
         let site = Some(&view.site_id);
         let text = watch_card_text(root.path(), backend.clone(), site, Duration::ZERO);
-        assert!(text.contains("Site evaluated below threshold"), "{text}");
-        assert!(text.contains("Selected site · observed motion"), "{text}");
+        assert!(text.contains("No shaking alert"), "{text}");
+        assert!(
+            text.contains("Recent measurements near you are below the alert level."),
+            "{text}"
+        );
         let details = watch_card_readback(root.path(), backend.clone(), site, Duration::ZERO, true);
         let (_, measure) =
             field_ui::Selection::from_watch(&projected, parent).ok_or("original motion measure")?;
@@ -4498,13 +4663,10 @@ mod tests {
             current::PUBLICATION_TIMEOUT,
         );
         assert!(
-            silent.contains("Waiting for a current site decision publication"),
+            silent.contains("Waiting for a current update from the alert service."),
             "{silent}"
         );
-        assert!(
-            !silent.contains("Site evaluated below threshold"),
-            "{silent}"
-        );
+        assert!(!silent.contains("No shaking alert"), "{silent}");
         assert!(!text.contains("Shaking alert."), "{text}");
         let expiry = Duration::from_nanos(
             valid_until_monotonic
@@ -4518,10 +4680,13 @@ mod tests {
                 .ok_or("quiet cut had expired before publication")?,
         );
         let expired = watch_card_text(root.path(), backend.clone(), site, expiry);
-        assert!(expired.contains("Site decision lease elapsed"), "{expired}");
+        assert!(
+            expired.contains("The last shaking assessment has expired."),
+            "{expired}"
+        );
         let unselected = watch_card_text(root.path(), backend.clone(), None, Duration::ZERO);
         assert!(
-            unselected.contains("Select the monitored site"),
+            unselected.contains("Select the location this alert service is monitoring"),
             "{unselected}"
         );
         let mut missing_parent = backend.clone();
@@ -4534,14 +4699,11 @@ mod tests {
             .into();
         let unbound = watch_card_text(root.path(), missing_parent, site, Duration::ZERO);
         assert!(
-            unbound.contains("Site decision evidence unavailable"),
+            unbound.contains("ShakeMon could not verify the latest alert data."),
             "{unbound}"
         );
         for unavailable in [&expired, &unselected, &unbound] {
-            assert!(
-                !unavailable.contains("Site evaluated below threshold"),
-                "{unavailable}"
-            );
+            assert!(!unavailable.contains("No shaking alert"), "{unavailable}");
         }
         Ok(())
     }

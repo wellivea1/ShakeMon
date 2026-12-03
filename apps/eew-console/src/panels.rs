@@ -531,7 +531,14 @@ fn product_row(ui: &mut Ui, row: &ProductRow) {
                     format::UNAVAILABLE,
                     neutral::TEXT_TERTIARY,
                 );
-                note(ui, &format!("withheld \u{2014} {}", quality_word(quality)));
+                if quality == CellQuality::Missing {
+                    note(ui, "No usable value at this cell");
+                } else {
+                    note(
+                        ui,
+                        &format!("Value unavailable · {}", quality_word(quality)),
+                    );
+                }
             }
         }
         field(ui, "Support", &present.support_count.to_string());
@@ -811,7 +818,7 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
             }
         }
         if projected.is_live_shadow() {
-            field(ui, "Clocks", "Host UTC / source accuracy unqualified");
+            field(ui, "Clocks", "Host UTC and source timing unverified");
         }
         egui::CollapsingHeader::new("Connection identities")
             .id_salt("run-identities")
@@ -845,7 +852,11 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
                     field(ui, "Queued", &queued.to_string());
                 }
                 if backend.pending_commands > 0 {
-                    field(ui, "Awaiting reply", &backend.pending_commands.to_string());
+                    field(
+                        ui,
+                        "Commands awaiting a reply",
+                        &backend.pending_commands.to_string(),
+                    );
                 }
             });
     });
@@ -2272,7 +2283,7 @@ mod tests {
                     quality: CellQuality::Missing,
                 },
                 0,
-                "withheld — no value at this cell",
+                "No usable value at this cell",
                 false,
             ),
             (
