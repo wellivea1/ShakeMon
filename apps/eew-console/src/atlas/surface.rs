@@ -103,8 +103,10 @@ impl Surfaces {
         if w > 180. || e < -180. || s > 90. || n < -90. {
             return;
         }
-        let ix = |lon: f64| ((lon + 180.) / STEP).floor().clamp(0., (COLS - 1) as f64) as usize;
-        let iy = |lat: f64| ((lat + 90.) / STEP).floor().clamp(0., (ROWS - 1) as f64) as usize;
+        let column_index =
+            |lon: f64| ((lon + 180.) / STEP).floor().clamp(0., (COLS - 1) as f64) as usize;
+        let row_index =
+            |lat: f64| ((lat + 90.) / STEP).floor().clamp(0., (ROWS - 1) as f64) as usize;
         let park = if dark {
             Color32::from_rgba_unmultiplied(26, 75, 49, 85)
         } else {
@@ -115,8 +117,8 @@ impl Surfaces {
         } else {
             Color32::from_rgba_unmultiplied(143, 136, 123, 52)
         };
-        for y in iy(s)..=iy(n) {
-            for x in ix(w)..=ix(e) {
+        for y in row_index(s)..=row_index(n) {
+            for x in column_index(w)..=column_index(e) {
                 let layers = &self.0[y * COLS + x];
                 if layers.is_empty() {
                     continue;
