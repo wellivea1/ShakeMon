@@ -526,7 +526,7 @@ mod tests {
         );
         assert!(tree.nodes.iter().any(|(_, node)| {
             node.label().into_iter().chain(node.value()).any(|text| {
-                text.contains("Desktop notifications, sound and speech are unavailable")
+                text.contains("In-window sound is available in Tools → Alert display and sound. Desktop notifications and speech are unavailable")
             })
         }));
         assert!(tree.nodes.iter().any(|(_, node)| {

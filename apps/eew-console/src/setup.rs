@@ -428,6 +428,13 @@ impl FeedStartup {
         matches!(self, Self::Preparing | Self::Starting | Self::Live)
     }
 
+    pub(crate) const fn awaiting_live_snapshot(
+        self,
+        mode: Option<eew_protocol::BackendMode>,
+    ) -> bool {
+        self.is_preparing() && !matches!(mode, Some(eew_protocol::BackendMode::LiveShadow))
+    }
+
     pub(crate) const fn can_retry(self) -> bool {
         matches!(
             self,
@@ -972,6 +979,21 @@ fn layout_preview(ui: &mut Ui, layout: StartupLayout) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparing_an_installed_feed_withholds_offline_map_products_until_a_live_snapshot() {
+        use eew_protocol::BackendMode;
+        for stage in [
+            FeedStartup::Preparing,
+            FeedStartup::Starting,
+            FeedStartup::Live,
+        ] {
+            assert!(stage.awaiting_live_snapshot(Some(BackendMode::OfflineDemo)));
+            assert!(stage.awaiting_live_snapshot(Some(BackendMode::ArchiveReplay)));
+            assert!(!stage.awaiting_live_snapshot(Some(BackendMode::LiveShadow)));
+        }
+        assert!(!FeedStartup::Disabled.awaiting_live_snapshot(Some(BackendMode::ArchiveReplay)));
+    }
 
     #[test]
     fn presets_open_distinct_workspaces_and_restore_station_visibility() {

@@ -1521,8 +1521,10 @@ impl Console {
 
     fn watch_source(&self) -> String {
         if !self.backend.connection.is_current() {
-            return if self.setup.feed_startup().is_preparing()
-                && self.backend.mode != Some(BackendMode::LiveShadow)
+            return if self
+                .setup
+                .feed_startup()
+                .awaiting_live_snapshot(self.backend.mode)
             {
                 "Local map".to_owned()
             } else {
@@ -2486,12 +2488,19 @@ impl Console {
                 paint::paint_context_labels(&p, context.labels());
             }
         }
-        let show_science = !watch || self.operator.watch_science;
-        let show_stations = if watch {
-            self.operator.watch_stations
-        } else {
-            self.layers.is_on(Layer::Stations)
-        };
+        // The launcher keeps the offline service alive during preparation. Its
+        // authored stations and fields do not belong on a map labelled Local map.
+        let source_visible = !self
+            .setup
+            .feed_startup()
+            .awaiting_live_snapshot(self.backend.mode);
+        let show_science = source_visible && (!watch || self.operator.watch_science);
+        let show_stations = source_visible
+            && if watch {
+                self.operator.watch_stations
+            } else {
+                self.layers.is_on(Layer::Stations)
+            };
         let mut layers = self.layers;
         layers.set(Layer::Stations, false);
         layers.set(Layer::Source, false);
@@ -2547,7 +2556,7 @@ impl Console {
         }
         if let Some(sc) = &scientific {
             paint::paint_scene(&p, sc.marks());
-            if self.layers.is_on(Layer::Source) {
+            if show_science && self.layers.is_on(Layer::Source) {
                 let sources = self
                     .projected
                     .source_revisions()
@@ -2613,7 +2622,8 @@ impl Console {
                     }
                 }
             }
-            if self.layers.is_on(Layer::Source)
+            if show_science
+                && self.layers.is_on(Layer::Source)
                 && let Some((authority, point)) = self.projected.catalogue_map_origin()
             {
                 reserved.extend(paint::catalogue_origin(
@@ -2625,7 +2635,9 @@ impl Console {
             if show_stations && let Some(review) = self.projected.jma_bulletin() {
                 review.paint(&p, tx, Some(&self.selected_jma_station));
             }
-            if let (Some(id), Some(point)) = (&self.selected_field, &self.field_pinned) {
+            if show_science
+                && let (Some(id), Some(point)) = (&self.selected_field, &self.field_pinned)
+            {
                 let mut held = eew_viz::raster::Scene::new(
                     sc.marks().width(),
                     sc.marks().height(),

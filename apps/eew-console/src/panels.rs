@@ -1473,7 +1473,7 @@ pub fn alerts(
     }
     note(
         ui,
-        "Desktop notifications, sound and speech are unavailable.",
+        "In-window sound is available in Tools → Alert display and sound. Desktop notifications and speech are unavailable.",
     );
 
     let mut acknowledged = None;

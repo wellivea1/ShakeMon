@@ -1740,9 +1740,8 @@ impl eframe::App for Console {
                     self.operator.withdrawal = Some(format!("{producer} · {reason}"));
                     self.presentations.retain(|held| held.id != id);
                 }
-                // Audio is not delivered in this build. The gate is closed, so
-                // the router never emits these; matching them here keeps the
-                // decision explicit rather than a missing arm.
+                // The gated delivery router has no audio authority. The optional
+                // in-window cue follows the current selected-site assessment.
                 alerts::Action::StartAudio { .. } | alerts::Action::StopAudio { .. } => {}
             }
         }

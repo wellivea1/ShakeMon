@@ -161,7 +161,7 @@ fn feed_status(inputs: &Inputs) -> FeedStatus {
             retry: false,
         };
     }
-    let preparing = startup.is_preparing() && inputs.mode != Some(BackendMode::LiveShadow);
+    let preparing = startup.awaiting_live_snapshot(inputs.mode);
     if (preparing || inputs.connected)
         && let Some((title, detail)) = startup.status()
     {
