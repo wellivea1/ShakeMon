@@ -470,7 +470,6 @@ async fn run(mut cli: Cli) -> Result<()> {
                 cli.site_registry,
                 cli.development_signing_key,
                 cli.installed_stop_file,
-                cli.installed_live.is_some(),
             )
             .await;
         }

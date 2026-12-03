@@ -388,6 +388,10 @@ impl FeedStartup {
         })
     }
 
+    pub(crate) const fn is_preparing(self) -> bool {
+        matches!(self, Self::Preparing | Self::Starting | Self::Live)
+    }
+
     pub(crate) const fn can_retry(self) -> bool {
         matches!(
             self,

@@ -131,7 +131,12 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
     let region = inputs.region.as_deref().unwrap_or("the chosen region");
     let live_mode = inputs.connected && inputs.mode == Some(BackendMode::LiveShadow);
     let live = live_mode && inputs.receiving;
-    let (overall, pill, line) = if !inputs.connected {
+    let preparation = inputs.feed_startup.status().filter(|_| {
+        inputs.feed_startup.is_preparing() && inputs.mode != Some(BackendMode::LiveShadow)
+    });
+    let (overall, pill, line) = if let Some((title, reason)) = preparation {
+        (Overall::Inactive, title.to_owned(), reason.to_owned())
+    } else if !inputs.connected {
         (
             Overall::Stopped,
             "Service unavailable".to_owned(),
@@ -207,7 +212,9 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
         },
         Row {
             label: "Seismic data",
-            value: if !inputs.connected {
+            value: if let Some((title, _)) = preparation {
+                title.to_owned()
+            } else if !inputs.connected {
                 "Service unavailable".to_owned()
             } else if live {
                 "Receiving station data".to_owned()
@@ -864,6 +871,13 @@ mod tests {
             assert_eq!(result.rows[1].value, title);
             assert!(!result.alerts_active && !result.live);
         }
+        inputs.connected = false;
+        inputs.feed_startup = FeedStartup::Live;
+        let preparing = status(&inputs);
+        assert_eq!(preparing.pill, "Preparing live station processing");
+        assert_eq!(preparing.rows[1].value, preparing.pill);
+        assert!(!preparing.alerts_active);
+        inputs.connected = true;
         inputs.mode = Some(BackendMode::LiveShadow);
         inputs.receiving = true;
         assert!(status(&inputs).alerts_active);

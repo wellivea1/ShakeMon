@@ -1402,9 +1402,10 @@ impl Console {
                 "Checking the local replay session"
             });
         }
+        let startup = self.setup.feed_startup();
         if self.backend.mode != Some(BackendMode::LiveShadow)
-            && self.backend.connection.is_current()
-            && let Some((title, reason)) = self.setup.feed_startup().status()
+            && (self.backend.connection.is_current() || startup.is_preparing())
+            && let Some((title, reason)) = startup.status()
         {
             return Summary::inactive(title, reason);
         }
@@ -1430,7 +1431,13 @@ impl Console {
     }
     fn watch_source(&self) -> String {
         if !self.backend.connection.is_current() {
-            return "Service offline".to_owned();
+            return if self.setup.feed_startup().is_preparing()
+                && self.backend.mode != Some(BackendMode::LiveShadow)
+            {
+                "Local map".to_owned()
+            } else {
+                "Service offline".to_owned()
+            };
         }
         self.regions.current_label(&self.backend).map_or_else(
             || mode(self.backend.mode).to_owned(),
