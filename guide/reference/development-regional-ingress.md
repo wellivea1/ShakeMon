@@ -1359,4 +1359,3 @@ records each run's pinned site as identity, revision and policy digest, and
 each rotation as a `site_rotation` row; coordinates stay in the run folder and
 are deleted with it by the retention ring. Following needs `--serve`; without
 it the supervisor refuses to start.
-
