@@ -153,38 +153,50 @@ impl Draft {
         personal: Option<&PersonalWatchReview<'_>>,
         display_test_available: bool,
     ) {
-        ui.strong(self.layout.profile.title());
-        if self.layout.profile != Profile::Personal {
-            ui.horizontal_wrapped(|ui| {
-                let label = ui.label("Start in");
-                egui::ComboBox::from_id_salt("startup workspace")
-                    .selected_text(self.layout.home.label())
-                    .show_ui(ui, |ui| {
-                        for view in View::all() {
-                            ui.selectable_value(&mut self.layout.home, view, view.label());
-                        }
-                    })
-                    .response
-                    .labelled_by(label.id);
-            });
-            if self.layout.home == View::Map {
+        let compact = ui.available_height() < 345.;
+        let tab = if compact {
+            crate::theme::tabs(ui, "startup review sections", &["Layout", "Service"])
+        } else {
+            0
+        };
+        if tab == 0 {
+            ui.strong(self.layout.profile.title());
+            if self.layout.profile != Profile::Personal {
                 ui.horizontal_wrapped(|ui| {
-                    let label = ui.label("Station traces");
-                    egui::ComboBox::from_id_salt("startup trace dock")
-                        .selected_text(self.layout.dock.label())
+                    let label = ui.label("Start in");
+                    egui::ComboBox::from_id_salt("startup workspace")
+                        .selected_text(self.layout.home.label())
                         .show_ui(ui, |ui| {
-                            for dock in [TraceDock::Closed, TraceDock::Below, TraceDock::Beside] {
-                                ui.selectable_value(&mut self.layout.dock, dock, dock.label());
+                            for view in View::all() {
+                                ui.selectable_value(&mut self.layout.home, view, view.label());
                             }
                         })
                         .response
                         .labelled_by(label.id);
                 });
+                if self.layout.home == View::Map {
+                    ui.horizontal_wrapped(|ui| {
+                        let label = ui.label("Station traces");
+                        egui::ComboBox::from_id_salt("startup trace dock")
+                            .selected_text(self.layout.dock.label())
+                            .show_ui(ui, |ui| {
+                                for dock in [TraceDock::Closed, TraceDock::Below, TraceDock::Beside]
+                                {
+                                    ui.selectable_value(&mut self.layout.dock, dock, dock.label());
+                                }
+                            })
+                            .response
+                            .labelled_by(label.id);
+                    });
+                }
             }
+            ui.small("Layout preview");
+            layout_preview(ui, self.layout);
+            ui.add_space(3.);
         }
-        ui.small("Layout preview");
-        layout_preview(ui, self.layout);
-        ui.add_space(3.);
+        if compact && tab == 0 {
+            return;
+        }
         service_facts(ui, source, connection);
         if self.layout.profile == Profile::Personal {
             if let Some(personal) = personal {
@@ -313,6 +325,9 @@ pub(crate) enum FeedStartup {
     MetadataTimeout,
     SetupStorage,
     SetupBusy,
+    CoverageEmpty,
+    CoverageCatalog,
+    CoverageMetadata,
     PrepareServiceFailed,
     ServiceFailed,
     OfflineRecovered,
@@ -340,6 +355,9 @@ impl FeedStartup {
             b"metadata-rejected" => Self::MetadataRejected,
             b"metadata-timeout" => Self::MetadataTimeout,
             b"setup-storage" => Self::SetupStorage,
+            b"coverage-empty" => Self::CoverageEmpty,
+            b"coverage-catalog" => Self::CoverageCatalog,
+            b"coverage-metadata" => Self::CoverageMetadata,
             b"setup-busy" => Self::SetupBusy,
             b"prepare-service-failed" => Self::PrepareServiceFailed,
             b"metadata-failed" => Self::MetadataFailed,
@@ -361,8 +379,8 @@ impl FeedStartup {
                 "The map stays available while the local station service starts.",
             ),
             Self::ChooseRegion => (
-                "Choose a monitoring region",
-                "Select the region for your station feed.",
+                "Choose station coverage",
+                "Select station sources in Presets, Custom or Map.",
             ),
             Self::Disabled => (
                 "Live data off",
@@ -391,6 +409,18 @@ impl FeedStartup {
             Self::SetupStorage => (
                 "Live setup could not be saved",
                 "Check free space and write access to your ShakeMon settings folder, then retry.",
+            ),
+            Self::CoverageEmpty => (
+                "Station coverage paused",
+                "Select stations in Station coverage to resume a feed.",
+            ),
+            Self::CoverageCatalog => (
+                "Coverage saved",
+                "These station sources are in the catalog. The installed live profile processes Southern California CI strong-motion stations.",
+            ),
+            Self::CoverageMetadata => (
+                "Selected responses unavailable",
+                "The current instrument metadata has no complete three-component response for these stations. Review Station coverage.",
             ),
             Self::SetupBusy => (
                 "Live setup is in use",
@@ -443,6 +473,7 @@ impl FeedStartup {
                 | Self::MetadataRejected
                 | Self::MetadataTimeout
                 | Self::SetupStorage
+                | Self::CoverageMetadata
                 | Self::SetupBusy
                 | Self::PrepareServiceFailed
                 | Self::MetadataFailed
@@ -691,11 +722,12 @@ impl Setup {
                     54.
                 };
                 let body_height = (bounds.bottom() - ui.cursor().min.y - actions_height).max(32.);
-                egui::ScrollArea::vertical()
-                    .id_salt(("setup content", draft.step == Step::Review))
-                    .max_height(body_height)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                        ui.cursor().min,
+                        egui::vec2(ui.available_width(), body_height),
+                    )),
+                    |ui| {
                         match draft.step {
                             Step::Layout => draft.choose_profile(ui),
                             Step::Review => draft.review(
@@ -709,7 +741,8 @@ impl Setup {
                         if let Some(msg) = draft.error.as_deref().or(read_notice) {
                             ui.colored_label(theme::paint(eew_viz::tokens::status::WARN), msg);
                         }
-                    });
+                    },
+                );
                 ui.separator();
                 if let Some(action) = draft.actions(ui, first_run, personal) {
                     decision = Some(action);
@@ -798,7 +831,19 @@ pub(crate) fn save_preference(path: &Path, value: &impl Serialize) -> io::Result
 pub(super) fn sheet_bounds(screen: Rect, card: Option<Rect>) -> Rect {
     let inset = if screen.width() < 800. { 8. } else { 16. };
     let available = screen.shrink(inset);
-    let left = (available.right() - 448.).max(available.left());
+    let target = if screen.width() < 800. {
+        available.width()
+    } else if screen.height() < 620. {
+        570.
+    } else {
+        492.
+    };
+    let mut left = (available.right() - target).max(available.left());
+    if let Some(c) =
+        card.filter(|c| c.top() > available.top() && available.right() - c.right() > 380.)
+    {
+        left = left.max(c.right() + 9.);
+    }
     let mut top = available.top();
     let mut bottom = available.bottom();
     if let Some(r) = card.filter(|r| r.right() + 8. > left && r.left() < available.right()) {

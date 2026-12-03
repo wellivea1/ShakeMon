@@ -1,0 +1,60 @@
+[
+  {
+    "provider": "EarthScope",
+    "info_sha256": "f59a153c66056bdab92496bfb5f5d52a41855c7e0e4e87b7928b6a5279610599",
+    "requested_utc": "2026-12-01T07:38:54+00:00",
+    "listed": 4198,
+    "located": 4184,
+    "metadata": [
+      {
+        "url": "https://service.earthscope.org/fdsnws/station/1/query?network=1E%2C1G%2C1Q%2C2M%2C3A%2C4O%2C4T%2C6K%2CA0%2CA2%2CAB%2CAC%2CAE%2CAF%2CAG%2CAI%2CAK%2CAM%2CAT%2CAU%2CAV%2CBC%2CBE%2CBK&level=station&format=text&startbefore=2026-12-03&endafter=2026-12-03&includerestricted=false&nodata=204",
+        "bytes": 107260,
+        "sha256": "2a95b04953ede75172ea923cfd1e4f615caf6a9731b3dcf41f061b02444e67d0"
+      },
+      {
+        "url": "https://service.earthscope.org/fdsnws/station/1/query?network=BL%2CBV%2CBX%2CC%2CC0%2CC1%2CC8%2CCA%2CCC%2CCH%2CCI%2CCM%2CCN%2CCO%2CCU%2CCZ%2CDK%2CDR%2CEC%2CEI%2CEP%2CET%2CG%2CGB&level=station&format=text&startbefore=2026-12-03&endafter=2026-12-03&includerestricted=false&nodata=204",
+        "bytes": 90903,
+        "sha256": "54aeea418b9599016c263364d3ef60025b654e4a767e2d4423acd48b9088e187"
+      },
+      {
+        "url": "https://service.earthscope.org/fdsnws/station/1/query?network=GE%2CGM%2CGO%2CGR%2CGS%2CGT%2CHK%2CHL%2CHT%2CHV%2CHZ%2CIC%2CIE%2CII%2CIM%2CIN%2CIU%2CIW%2CJP%2CJW%2CKC%2CKG%2CKO%2CKR&level=station&format=text&startbefore=2026-12-03&endafter=2026-12-03&includerestricted=false&nodata=204",
+        "bytes": 83745,
+        "sha256": "f8c9bf430433281c7d2f73d54f3b05f21975f3dcffb4e609e05414c14ed2488f"
+      },
+      {
+        "url": "https://service.earthscope.org/fdsnws/station/1/query?network=KY%2CKZ%2CLB%2CLD%2CLM%2CLO%2CLX%2CM8%2CMB%2CMC%2CMG%2CMI%2CMM%2CMN%2CMP%2CMS%2CMU%2CMX%2CMY%2CMZ%2CN4%2CNA%2CNE%2CNK&level=station&format=text&startbefore=2026-12-03&endafter=2026-12-03&includerestricted=false&nodata=204",
+        "bytes": 49090,
+        "sha256": "d6d6cf2e93a2f45b618a495809ee3a138f1be81457e4f303bac8f8b89713ef8c"
+      },
+      {
+        "url": "https://service.earthscope.org/fdsnws/station/1/query?network=NL%2CNM%2CNN%2CNP%2CNT%2CNU%2CNV%2CNW%2CNX%2CNZ%2CO2%2COH%2COI%2COK%2CON%2COO%2COV%2COW%2COZ%2CPB%2CPE%2CPL%2CPM%2CPO&level=station&format=text&startbefore=2026-12-03&endafter=2026-12-03&includerestricted=false&nodata=204",
+        "bytes": 143172,
+        "sha256": "7afbc59bd490d53ff8a66b57671b3733f091a5102319b98a5ebfff900b29cd9b"
+      },
+      {
+        "url": "https://service.earthscope.org/fdsnws/station/1/query?network=PQ%2CPR%2CPS%2CPT%2CQN%2CQZ%2CRE%2CRI%2CRO%2CRV%2CS1%2CS8%2CSB%2CSC%2CSE%2CSG%2CSN%2CSS%2CSV%2CTC%2CTD%2CTF%2CTJ%2CTM&level=station&format=text&startbefore=2026-12-03&endafter=2026-12-03&includerestricted=false&nodata=204",
+        "bytes": 79274,
+        "sha256": "b6976b02723caa836c6f9868ce5e7a3aa120642d375ebe27b94153649e87a60b"
+      },
+      {
+        "url": "https://service.earthscope.org/fdsnws/station/1/query?network=TW%2CTX%2CUO%2CUS%2CUT%2CUU%2CUW%2CVD%2CWA%2CWF%2CWI%2CWM%2CWU%2CWW%2CWY%2CXH%2CXL%2CXU%2CYX%2CZC&level=station&format=text&startbefore=2026-12-03&endafter=2026-12-03&includerestricted=false&nodata=204",
+        "bytes": 109473,
+        "sha256": "4428ab9f1c8c1ce8ebe4f959cb09d931b8ec3b38755c3dafc4f4dde513853a9f"
+      }
+    ]
+  },
+  {
+    "provider": "Epos-France",
+    "info_sha256": "00fb6cc98077f0babbb1ece999541d873f1a69de8f3a02a923511dde146d850b",
+    "requested_utc": "2026-12-01T07:38:44+00:00",
+    "listed": 477,
+    "located": 477,
+    "metadata": [
+      {
+        "url": "https://ws.resif.fr/fdsnws/station/1/query?network=CL%2CFF%2CFO%2CFR%2CG%2CGL%2CMQ%2CMT%2CND%2CPF%2CQM%2CRA%2CRD%2CWI%2CXB%2CXP&level=station&format=text&startbefore=2026-12-03&endafter=2026-12-03&includerestricted=false&nodata=204",
+        "bytes": 57279,
+        "sha256": "3fb3c165d08d09c04d597bdb29ff045eaa68bf130992f5fcea32e2aa8192171f"
+      }
+    ]
+  }
+]

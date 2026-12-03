@@ -4,6 +4,7 @@ extend-exclude = [
   "internal/",
   # Original Natural Earth place names from the digest-verified atlas builder.
   "assets/map-context/operator/places.json",
+  "assets/station-coverage/stations.tsv",
   "target/",
   # Binary P6 image fixtures are integrity-checked against their SHA-256
   # manifest; treating arbitrary RGB bytes as prose creates false positives.

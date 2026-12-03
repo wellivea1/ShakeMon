@@ -36,7 +36,7 @@ impl Step {
     const fn title(self) -> &'static str {
         match self {
             Self::Notice => "Monitoring limits",
-            Self::Region => "Monitoring region",
+            Self::Region => "Station coverage",
             Self::Live => "Live data",
             Self::Location => "Your location",
             Self::Alerts => "Alert display",
@@ -75,6 +75,7 @@ pub(crate) struct Inputs {
     pub(crate) connected: bool,
     pub(crate) mode: Option<BackendMode>,
     pub(crate) region: Option<String>,
+    pub(crate) coverage_summary: Option<String>,
     /// Saved location label and whether it lies inside the region, when the
     /// region's extent is known. Unknown is never reported as outside.
     pub(crate) location: Option<(String, Option<bool>)>,
@@ -310,7 +311,7 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
     };
     let rows = vec![
         Row {
-            label: "Region",
+            label: "Coverage",
             value: inputs
                 .region
                 .clone()
@@ -404,7 +405,7 @@ impl Action {
     /// A button name that still makes sense out of its row, for screen readers.
     fn spoken(self, label: &str) -> String {
         match self {
-            Self::ChangeRegion => format!("{label} region"),
+            Self::ChangeRegion => format!("{label} station coverage"),
             Self::SetLocation => format!("{label} location"),
             Self::PreviewAlert => "Preview a sample alert".to_owned(),
             Self::OpenLive => "Live data settings".to_owned(),
@@ -543,11 +544,12 @@ impl Guide {
                             }
                         }
                         let body_height = (bounds.bottom() - ui.cursor().min.y - 46.).max(30.);
-                        egui::ScrollArea::vertical()
-                            .id_salt(("monitoring settings", step.index(), wizard))
-                            .max_height(body_height)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| match step {
+                        ui.scope_builder(
+                            egui::UiBuilder::new().max_rect(Rect::from_min_size(
+                                ui.cursor().min,
+                                vec2(ui.available_width(), body_height),
+                            )),
+                            |ui| match step {
                                 Step::Notice => notice(ui, &inputs),
                                 Step::Region => region(ui, &inputs, &mut action),
                                 Step::Live => {
@@ -567,7 +569,8 @@ impl Guide {
                                         move_to = Some(Step::Notice);
                                     }
                                 }
-                            });
+                            },
+                        );
                         // Playing the demo clears the map: the panel closes and
                         // first-run setup counts as finished.
                         // The status row's settings button opens the Live data step here.
@@ -688,12 +691,20 @@ fn notice(ui: &mut Ui, inputs: &Inputs) {
 }
 
 fn region(ui: &mut Ui, inputs: &Inputs, action: &mut Option<Action>) {
-    ui.strong(inputs.region.as_deref().unwrap_or("No region selected"));
+    ui.strong(
+        inputs
+            .region
+            .as_deref()
+            .unwrap_or("No station coverage selected"),
+    );
+    if let Some(text) = &inputs.coverage_summary {
+        ui.label(text);
+    }
     if ui
         .button(if inputs.region.is_some() {
-            "Change region…"
+            "Station coverage…"
         } else {
-            "Choose region…"
+            "Choose station coverage…"
         })
         .clicked()
     {
@@ -716,69 +727,83 @@ fn link(ui: &mut Ui, text: &str, url: &str) {
 /// The region's public feed with its links, and the connect switch.
 fn live(ui: &mut Ui, inputs: &Inputs, wanted: &mut bool, action: &mut Option<Action>) {
     let Some(feed) = inputs.feed else {
-        ui.label("Select a region to see its public station feed.");
-        if ui.button("Choose region…").clicked() {
+        ui.label(if inputs.region.is_some() {
+            "Open Station coverage to inspect the selected providers and stations."
+        } else {
+            "Select station coverage to choose a provider and stations."
+        });
+        if ui.button("Choose station coverage…").clicked() {
             *action = Some(Action::ChangeRegion);
         }
         return;
     };
-    ui.strong(feed.provider);
-    if let Some(region) = &inputs.region {
-        muted(ui, region);
-    }
-    ui.horizontal_wrapped(|ui| {
-        ui.monospace(feed.address);
-        if ui.small_button("Copy address").clicked() {
-            ui.ctx().copy_text(feed.address.to_owned());
+    let compact = ui.available_height() < 310.;
+    let tab = if compact {
+        theme::tabs(ui, "live details pages", &["Connection", "Provider"])
+    } else {
+        0
+    };
+    if !compact || tab == 1 {
+        ui.strong(feed.provider);
+        if let Some(region) = &inputs.region {
+            muted(ui, region);
         }
-    });
-    muted(ui, feed.protocol);
-    ui.horizontal_wrapped(|ui| {
-        link(ui, "Station metadata", feed.metadata);
-        if feed.region_id == "southern-california" {
-            link(
+        ui.horizontal_wrapped(|ui| {
+            ui.monospace(feed.address);
+            if ui.small_button("Copy address").clicked() {
+                ui.ctx().copy_text(feed.address.to_owned());
+            }
+        });
+        muted(ui, feed.protocol);
+        ui.horizontal_wrapped(|ui| {
+            link(ui, "Station metadata", feed.metadata);
+            if feed.region_id == "southern-california" {
+                link(
+                    ui,
+                    "SCEDC metadata",
+                    "https://service.scedc.caltech.edu/fdsnws/station/1/",
+                );
+            }
+            link(ui, feed.terms.0, feed.terms.1);
+            if let Some((credit, licence)) = feed.credit {
+                link(ui, credit, licence);
+            }
+        });
+        theme::rule(ui);
+    }
+    if !compact || tab == 0 {
+        if ui.checkbox(wanted, "Connect to live data").changed() {
+            *action = Some(Action::LiveData(*wanted));
+        }
+        let current = feed_status(inputs);
+        ui.horizontal(|ui| {
+            if current.state == State::Pending {
+                mark(ui, 14., tone::INFO, current.state);
+            }
+            ui.strong(current.title);
+        });
+        ui.label(current.detail);
+        if current.retry
+            && feed.region_id == "southern-california"
+            && *wanted
+            && ui.button("Retry live data").clicked()
+        {
+            *action = Some(Action::LiveData(true));
+        }
+        if feed.region_id == "metropolitan-france" {
+            muted(
                 ui,
-                "SCEDC metadata",
-                "https://service.scedc.caltech.edu/fdsnws/station/1/",
+                "Live monitoring is unavailable for this region. You can open the sample recording.",
             );
         }
-        link(ui, feed.terms.0, feed.terms.1);
-        if let Some((credit, licence)) = feed.credit {
-            link(ui, credit, licence);
-        }
-    });
-    theme::rule(ui);
-    if ui.checkbox(wanted, "Connect to live data").changed() {
-        *action = Some(Action::LiveData(*wanted));
     }
-    let current = feed_status(inputs);
-    ui.horizontal(|ui| {
-        if current.state == State::Pending {
-            mark(ui, 14., tone::INFO, current.state);
-        }
-        ui.strong(current.title);
-    });
-    ui.label(current.detail);
-    if current.retry
-        && feed.region_id == "southern-california"
-        && *wanted
-        && ui.button("Retry live data").clicked()
-    {
-        *action = Some(Action::LiveData(true));
-    }
-    if feed.region_id == "metropolitan-france" {
-        muted(
-            ui,
-            "Live monitoring is unavailable for this region. You can open the sample recording.",
-        );
-    }
-    egui::CollapsingHeader::new("Provider details").show(ui, |ui| {
-        ui.label(format!(
-            "{} stations in the {} inventory.",
+    if !compact || tab == 1 {
+        ui.small(format!(
+            "{} stations in the {} regional inventory.",
             feed.stations, feed.inventoried
         ));
         muted(ui, feed.guidance);
-    });
+    }
 }
 
 fn location(ui: &mut Ui, inputs: &Inputs, action: &mut Option<Action>) {
@@ -892,8 +917,31 @@ fn status_page(ui: &mut Ui, current: &Status, action: &mut Option<Action>) -> bo
     });
     muted(ui, &current.line);
     theme::rule(ui);
-    for row in &current.rows {
-        status_row(ui, row, current.live, action);
+    let compact = ui.available_height() < 205.;
+    let tab = theme::tabs(
+        ui,
+        "status detail pages",
+        if compact {
+            &["Coverage", "Location and alerts", "Options"][..]
+        } else {
+            &["Status", "Options"][..]
+        },
+    );
+    if (!compact && tab == 0) || (compact && tab < 2) {
+        let rows = &current.rows;
+        let selected: &[_] = if compact {
+            if tab == 0 {
+                &rows[..rows.len().min(2)]
+            } else {
+                &rows[rows.len().min(2)..]
+            }
+        } else {
+            rows
+        };
+        for row in selected {
+            status_row(ui, row, current.live, action);
+        }
+        return false;
     }
     if let Some(available) = current.demo {
         let play = ui
@@ -904,21 +952,15 @@ fn status_page(ui: &mut Ui, current: &Status, action: &mut Option<Action>) -> bo
         }
     }
     let mut again = false;
-    egui::CollapsingHeader::new(
-        RichText::new("Advanced").color(theme::paint(neutral::TEXT_SECONDARY)),
-    )
-    .id_salt("setup advanced")
-    .show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            let plain = |ui: &mut Ui, label: &str| ui.button(label).clicked();
-            again = plain(ui, "Review setup");
-            if plain(ui, "Default view…") {
-                *action = Some(Action::DefaultView);
-            }
-            if plain(ui, "Developer review…") {
-                *action = Some(Action::DeveloperReview);
-            }
-        });
+    ui.horizontal_wrapped(|ui| {
+        let plain = |ui: &mut Ui, label: &str| ui.button(label).clicked();
+        again = plain(ui, "Review setup");
+        if plain(ui, "Default view…") {
+            *action = Some(Action::DefaultView);
+        }
+        if plain(ui, "Developer review…") {
+            *action = Some(Action::DeveloperReview);
+        }
     });
     again
 }
@@ -991,6 +1033,7 @@ mod tests {
             connected: true,
             mode: Some(mode),
             region: Some("Southern California".to_owned()),
+            coverage_summary: None,
             location: location.map(|(place, inside)| (place.to_owned(), inside)),
             alert_readiness: if policy {
                 AlertReadiness::Monitoring

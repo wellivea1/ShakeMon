@@ -62,12 +62,7 @@ pub struct Region {
 pub const SOUTHERN_CALIFORNIA: Region = Region {
     id: "southern-california",
     network: "CI",
-    stations: &[
-        "ADO", "BAK", "BAR", "BBR", "BC3", "BEL", "BFS", "CHF", "CIA", "DAN", "DEC", "DGR", "DJJ",
-        "EDW2", "FMP", "GMR", "GSC", "HEC", "IKP", "IRM", "ISA", "LRL", "MPM", "MPP", "MUR", "MWC",
-        "OSI", "PASC", "PHL", "PLM", "RPV", "RRX", "SBC", "SCI2", "SHO", "SLA", "SMM", "SNCC",
-        "SVD", "SWS", "TUQ", "USC", "VES", "VOG", "VTV",
-    ],
+    stations: eew_core::station_coverage::INSTALLED_CI_STATIONS,
     extent: [-121.2, 31.55, -115.1, 36.4],
     location: "",
     channels: "HN",

@@ -24,17 +24,20 @@ Java or separate ShakeMon checkout. The package also opens offline.
    ~~~text
    %LOCALAPPDATA%\Programs\ShakeMon\Versions\<version>
    ~~~
-3. In **Monitoring setup**, choose **Southern California** and **Use this
-   region**. In **Live data**, leave **Connect to live data** enabled. The map
-   opens while ShakeMon checks station metadata and connects to EarthScope.
-   **Setup and status → Seismic data** shows each step. Preparing station
-   responses can take a minute or more. If EarthScope metadata is unavailable,
-   ShakeMon requests the same instrument responses from SCEDC. ShakeMon connects automatically and
-   shows how many configured stations have current verified receipts.
-   Turn that checkbox off to stop live acquisition and return to the recording.
-   **Metropolitan France** has a bundled offline recording.
+3. Open **Station coverage** in the setup guide or from the map’s **Tools**
+   menu. **Presets** contains expandable regions with provider checkboxes.
+   **Custom** searches the inventory by network, station or name. **Map** lets
+   you pan, draw a box or finish a polygon. Choose **Add** or **Remove** before
+   drawing. All three tabs edit the same selection. **Cancel** discards edits.
+   **Apply coverage** saves the exact provider and station identifiers.
+   The footer identifies how many selected sources belong to the installed CI
+   strong-motion profile. Epos-France and other catalog stations can be included
+   in the plan. They do not open an unprovisioned stream. Clearing all stations
+   pauses input. **Open offline replay** opens a bundled recording separately.
+   In **Live data**, leave **Connect to live data** enabled for acquisition.
+   Setup shows metadata preparation and reports verified station receipts.
 4. Open **Your location**. Search for a place, choose a point on the map or enter
-   coordinates. Scroll within the panel if needed to reach **Save location**.
+   coordinates. Use the location entry tabs, then select **Save location**.
    Start with **Map + alert**, which shows stations, events and shaking by
    default. A location edit can take up to the next eligible rolling boundary
    before evaluation begins at the revised site.

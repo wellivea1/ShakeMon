@@ -349,9 +349,10 @@ PreferenceStamp preference_stamp(const std::wstring& path) {
     };
 }
 
-std::array<PreferenceStamp, 2> preferences(const OwnerFiles& files) {
+std::array<PreferenceStamp, 3> preferences(const OwnerFiles& files) {
     return {preference_stamp(files.folder + LR"(\startup-region.json)"),
-            preference_stamp(files.folder + LR"(\live-data.json)")};
+            preference_stamp(files.folder + LR"(\live-data.json)"),
+            preference_stamp(files.folder + LR"(\station-coverage.json)")};
 }
 
 void terminate_child(const Child& child) {
@@ -388,6 +389,9 @@ std::string_view offline_status(DWORD code) {
     case 16: return "metadata-rejected";
     case 17: return "setup-storage";
     case 18: return "setup-busy";
+    case 19: return "coverage-empty";
+    case 20: return "coverage-catalog";
+    case 21: return "coverage-metadata";
     default: return "prepare-service-failed";
     }
 }

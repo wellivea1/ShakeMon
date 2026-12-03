@@ -5,6 +5,11 @@ Choose a home in setup. All three layouts follow the same data source and backen
 <a id="watch-map"></a>
 <a id="start-with-the-mode-and-health"></a>
 
+## Select station coverage
+
+Open **Tools → Station coverage** from either map. A preset can include several providers. Expand its disclosure arrow to see the provider rows and uncheck a provider to remove those station sources. **Custom** offers a searchable, paged list. **Map** shows the same inventory and accepts box, polygon and individual station edits. Switch tabs to check the resulting list before applying. The selected station codes and providers persist across restarts. A catalog entry describes availability in the dated inventory. Current measurements and site alert readiness are reported by the running service.
+
+
 ## Map + alert
 
 The personal view opens on a map. One lower-left card shows the current source and whether ShakeMon is monitoring, needs more data, or has an alert. An active site alert or a labelled display test replaces the card with a band at the top. The map remains available when the local service disconnects.
@@ -13,7 +18,7 @@ The personal view opens on a map. One lower-left card shows the current source a
 
 Choose **Use map + alert now** to keep the map as your home. **Station explorer** opens synchronized traces and **Network monitor** opens a map with linked traces. To configure the service first, select your layout and choose **Set up monitoring…**. Closing monitoring setup returns to the layout choice. **Finish** saves the selected layout.
 
-In monitoring setup, choose the region, review its public feed, set your location, and preview the alert. **Use this region** saves the choice. **Open offline replay** opens its bundled recording. The current step’s menu and the **Back** and **Next** buttons navigate the sheet. Each feed has a copyable address, station metadata and terms.
+In monitoring setup, choose **Station coverage**, review the public feed, set your location and preview the alert. **Apply coverage** saves the provider and station choices. **Open offline replay** opens the preset’s bundled recording when available. The current step’s menu and the **Back** and **Next** buttons navigate the sheet. Each feed has a copyable address, station metadata and terms.
 
 In the Windows tester, **Connect to live data** enables EarthScope’s SeedLink 4 feed for Southern California. The map opens while ShakeMon checks station responses. Turn the setting off to return to offline replay or use **Retry live data** after a startup failure. Metropolitan France supports offline playback and lists Résif’s SeedLink 3.1 feed for reference. [Windows tester installation](windows-install.md)
 
@@ -34,7 +39,7 @@ Use **Details → Setup and status…** on the map or **Tools → Setup and stat
 | **Alert status unavailable** | The console cannot present current decision state. Examples include disconnection, stalled regional publications, a stale replay clock, or an ambiguous or faulted decision owner. Read the reason beneath the headline. The map itself can still be explored. |
 | **Sample alert** | You chose **Preview an alert** in setup or Details. A band across the top is labelled **Sample alert** and **Sample · not a real earthquake** and shows every part a full alert can carry. **End test** closes it. The current card remains visible. |
 
-**Details** shows the service connection, data source and alert output. For a current live-shadow assessment, **Inspect original motion field** opens the exact parent revision in the Map inspector. That inspection follows the original Watch assessment and lease. A below-threshold result shows the original site score and issue threshold in the decision's motion units. Map inspection shows published grid cells. Acknowledging an available local presentation records that choice on the device. Map + alert shows stations, published events and shaking by default. Expand **Workspaces and map layers** to toggle **Stations and traces** or **Published event and shaking layers**. Move the pointer near the top center of either map, or press **F10**, for **Workspaces**, **Map** and **Tools**. **Escape** dismisses the menu. Open **Tools → Alert display and sound** to choose a local sound and try **Test sound**. It plays once for a new, current experimental alert at the selected location. Desktop notifications, speech and automated protective actions are disabled.
+**Details** shows the service connection, data source and alert output. For a current live-shadow assessment, **Inspect original motion field** opens the exact parent revision in the Map inspector. That inspection follows the original Watch assessment and lease. A below-threshold result shows the original site score and issue threshold in the decision's motion units. Map inspection shows published grid cells. Acknowledging an available local presentation records that choice on the device. Map + alert shows stations, published events and shaking by default. Open the **Map** tab in **Details** to toggle **Stations and traces** or **Published event and shaking layers**. Move the pointer near the top center of either map, or press **F10**, for **Workspaces**, **Map** and **Tools**. **Escape** dismisses the menu. Open **Tools → Alert display and sound** to choose a local sound and try **Test sound**. It plays once for a new, current experimental alert at the selected location. Desktop notifications, speech and automated protective actions are disabled.
 
 ### Reading the alert band
 

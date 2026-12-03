@@ -274,6 +274,17 @@ fn screen(tx: DisplayTransform, location: &eew_products::geometry::GeoPoint) -> 
     let p = tx.project_point(location);
     pos2(p.x, p.y)
 }
+fn detail_field(ui: &mut Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [158., ui.spacing().interact_size.y],
+            egui::Label::new(RichText::new(label).small()).truncate(),
+        );
+        ui.add(egui::Label::new(value).truncate())
+            .on_hover_text(value);
+    });
+}
+
 struct Summary {
     title: Cow<'static, str>,
     detail: Cow<'static, str>,
@@ -1228,7 +1239,7 @@ impl Console {
                 self.guide.open_status();
                 ui.close();
             }
-            if self.regions.available() && ui.button("Change region…").clicked() {
+            if ui.button("Station coverage…").clicked() {
                 open_regions = true;
                 ui.close();
             }
@@ -1689,17 +1700,25 @@ impl Console {
         let alert = self.alert_state(ctx, now, wall);
         let region = self.regions.chosen_region(&self.backend);
         let location = private.then(|| self.my_location()).flatten().map(|site| {
-            let inside = region.map(|(_, [west, south, east, north])| {
-                (west..=east).contains(&site.longitude_degrees)
-                    && (south..=north).contains(&site.latitude_degrees)
+            let inside = self.regions.current_extent(&self.backend).map(|bounds| {
+                eew_core::station_coverage::extent_contains(
+                    bounds,
+                    site.longitude_degrees,
+                    site.latitude_degrees,
+                )
             });
             (site.label.clone(), inside)
         });
         crate::setup_guide::Inputs {
             connected,
             mode: self.backend.mode,
-            region: region.map(|(label, _)| label.to_owned()),
+            region: self
+                .regions
+                .coverage_label()
+                .map(str::to_owned)
+                .or_else(|| region.map(|(label, _)| label.to_owned())),
             location,
+            coverage_summary: self.regions.coverage_summary(),
             alert_readiness: alert.readiness,
             alert_detail: alert.detail,
             feed_activity,
@@ -1708,7 +1727,8 @@ impl Console {
             sound_problem: self.sound.problem(),
             feed: self
                 .regions
-                .chosen_id(&self.backend)
+                .coverage_feed()
+                .unwrap_or_else(|| self.regions.chosen_id(&self.backend))
                 .and_then(crate::feeds::for_region),
             live_wanted: false,
             feed_startup: self.setup.feed_startup(),
@@ -1864,20 +1884,15 @@ impl Console {
                     .inner_margin(12)
                     .show(ui, |ui| {
                         ui.set_width((bounds.width() - 26.).max(130.));
-                        egui::ScrollArea::vertical()
-                            .id_salt("location body")
-                            .max_height((bounds.height() - 26.).max(30.))
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                action = self.location.show(
-                                    ui,
-                                    gazetteer,
-                                    extent,
-                                    current.as_ref(),
-                                    status,
-                                    busy,
-                                );
-                            });
+                        ui.set_max_height((bounds.height() - 26.).max(50.));
+                        action = self.location.show(
+                            ui,
+                            gazetteer,
+                            extent,
+                            current.as_ref(),
+                            status,
+                            busy,
+                        );
                     });
             });
         let Some(action) = action else {
@@ -2054,46 +2069,69 @@ impl Console {
                 .fixed_pos(pos)
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.set_width(maxw - 14.);
-                        egui::ScrollArea::vertical()
-                            .max_height(room.max(80.))
-                            .show(ui, |ui| {
-                                if ui.button("Setup and status…").clicked() {
-                                    self.operator.details = false;
-                                    self.guide.open_status();
-                                }
-                                if facts.action {
-                                    if let Some(basis) = &facts.timing_basis {
-                                        theme::stacked_field(ui, "Arrival estimate", basis);
-                                    }
-                                    if let Some(source) = &facts.source {
-                                        theme::stacked_field(ui, "Source", source);
-                                    }
-                                }
-                                if self.setup.current().profile == crate::setup::Profile::Personal {
-                                    self.personal_monitor_details(ui, &alert);
-                                    ui.separator();
-                                    egui::CollapsingHeader::new("Workspaces and map layers")
-                                        .id_salt("optional watch tools")
-                                        .show(ui, |ui| self.watch_tools(ui));
-                                } else {
-                                    self.watch_tools(ui);
-                                }
-                                ui.separator();
-                                if self.regions.available() {
-                                    let button = ui.button("Change region…");
-                                    if button.clicked() {
-                                        self.regions.open(&self.backend, Some(&button));
-                                    }
-                                }
-                                if ui.button("Startup layout…").clicked() {
-                                    self.operator.dismiss();
-                                    self.setup.open();
-                                }
+                        ui.set_width((viewport.width() - 55.).clamp(225., 610.));
+                        ui.set_max_height(room.max(60.));
+                        let has_evidence = alert.show_site_evidence;
+                        let tabs = if has_evidence {
+                            ["Evidence", "Monitor", "Map", "Workspaces"]
+                        } else {
+                            ["Monitor", "Evidence", "Map", "Workspaces"]
+                        };
+                        let selected = theme::tabs(
+                            ui,
+                            if has_evidence {
+                                "watch evidence tabs"
+                            } else {
+                                "watch monitor tabs"
+                            },
+                            &tabs,
+                        );
+                        match tabs[selected] {
+                            "Monitor" => {
+                                self.personal_monitor_details(ui, &alert);
                                 if let Some(message) = self.setup.notice() {
                                     ui.small(message);
                                 }
-                            });
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("Setup and status…").clicked() {
+                                        self.operator.details = false;
+                                        self.guide.open_status();
+                                    }
+                                    if ui.button("Startup layout…").clicked() {
+                                        self.operator.dismiss();
+                                        self.setup.open();
+                                    }
+                                });
+                            }
+                            "Evidence" => {
+                                if alert.show_site_evidence {
+                                    self.site_decision_details(ui);
+                                } else {
+                                    ui.label(alert.detail.as_ref());
+                                }
+                                if ui.button("Alerts workspace").clicked() {
+                                    self.view = View::Alerts;
+                                    self.operator.dismiss();
+                                }
+                            }
+                            "Map" => {
+                                self.watch_layers(ui);
+                                ui.checkbox(&mut self.operator.dark, "Night palette");
+                                let button = ui.button("Station coverage…");
+                                if button.clicked() {
+                                    self.operator.details = false;
+                                    self.regions.open(&self.backend, Some(&button));
+                                }
+                                ui.menu_button("Map sources", crate::atlas::credits);
+                            }
+                            _ => {
+                                let before = self.view;
+                                views::destinations(ui, &mut self.view);
+                                if self.view != before {
+                                    self.operator.dismiss();
+                                }
+                            }
+                        }
                     });
                 });
             if !self.regions.is_open()
@@ -2138,34 +2176,6 @@ impl Console {
             mode(self.backend.mode),
             self.backend.connection.description(),
         );
-        if alert.show_site_evidence {
-            self.site_decision_details(ui);
-        }
-        if !self.projected.decision_views().is_empty() {
-            egui::CollapsingHeader::new("Recorded decision details").show(ui, |ui| {
-                views::decision_details(ui, &self.projected, None);
-            });
-        }
-        for alert in &self.presentations {
-            ui.push_id(&alert.id, |ui| {
-                ui.separator();
-                ui.strong(&alert.headline);
-                ui.small(format!(
-                    "{} · revision {} · {}",
-                    alert.level.label(),
-                    alert.revision.get(),
-                    alert.producer.component
-                ));
-                if alert.feed_stale {
-                    ui.weak("Last observed");
-                }
-                if self.alerts.is_acknowledged(&alert.id) {
-                    ui.weak("Acknowledged on this device");
-                } else if ui.small_button("Acknowledge on this device").clicked() {
-                    self.alerts.acknowledge(&alert.id);
-                }
-            });
-        }
         if ui.button("Review alert setup…").clicked() {
             self.operator.dismiss();
             self.setup.open_personal_review();
@@ -2207,14 +2217,14 @@ impl Console {
         };
         ui.separator();
         ui.strong("Selected site evidence");
-        theme::stacked_field(
+        detail_field(
             ui,
             "Monitored site",
             &format!("{} · revision {}", site.payload.label, view.site_revision),
         );
-        theme::stacked_field(ui, "Observed-motion policy", &view.profile_id);
+        detail_field(ui, "Observed-motion policy", &view.profile_id);
         if let Some(record) = record {
-            theme::stacked_field(
+            detail_field(
                 ui,
                 "Decision sequence and revision",
                 &format!(
@@ -2223,14 +2233,14 @@ impl Console {
                 ),
             );
         }
-        theme::stacked_field(ui, "Committed cut SHA-256", &cut.to_hex());
+        detail_field(ui, "Committed cut SHA-256", &cut.to_hex());
         if let Some((parent, expiry)) = motion {
-            theme::stacked_field(
+            detail_field(
                 ui,
                 "Original motion field",
                 &format!("{} · revision {}", parent.product_id, parent.revision),
             );
-            theme::stacked_field(ui, "Recorded validity limit UTC (ns)", &expiry.to_string());
+            detail_field(ui, "Recorded validity limit UTC (ns)", &expiry.to_string());
             if let Some((field, measure)) = field_ui::Selection::from_watch(&self.projected, parent)
             {
                 if let CurrentSiteDecisionStatus::EvaluatedBelowThreshold {
@@ -2239,12 +2249,12 @@ impl Console {
                     ..
                 } = &view.status
                 {
-                    theme::stacked_field(
+                    detail_field(
                         ui,
                         &format!("Evaluated site {}", measure.label()),
                         &format!("{score:.6e} {}", measure.units()),
                     );
-                    theme::stacked_field(
+                    detail_field(
                         ui,
                         &format!("{} issue threshold", measure.label()),
                         &format!("{issue_score:.6e} {}", measure.units()),
@@ -2255,38 +2265,6 @@ impl Console {
                     self.operator.details = false;
                 }
             }
-        }
-    }
-
-    fn watch_tools(&mut self, ui: &mut Ui) {
-        ui.strong("Workspaces");
-        let before = self.view;
-        views::destinations(ui, &mut self.view);
-        if before != self.view {
-            self.operator.details = false;
-            self.operator.station = None;
-        }
-        ui.separator();
-        if let Some(reason) = journal_status(&self.projected) {
-            theme::chip(ui, reason, theme::Tone::Warn);
-        }
-        ui.strong("Watch map");
-        egui::CollapsingHeader::new("Map sources").show(ui, crate::atlas::credits);
-        self.watch_layers(ui);
-        ui.checkbox(&mut self.operator.dark, "Night palette");
-        if ui
-            .add_enabled(
-                self.backend.can_open_replay() && !self.requests.opening_session(),
-                egui::Button::new("Open recording…"),
-            )
-            .clicked()
-        {
-            self.operator.open_recording = true;
-            self.operator.details = false;
-        }
-        if ui.button("Connection and alerts").clicked() {
-            self.system_visible = true;
-            self.operator.details = false;
         }
     }
 

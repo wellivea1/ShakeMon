@@ -12,6 +12,7 @@ mod atlas;
 mod brand;
 mod client;
 mod context;
+mod coverage_ui;
 mod event_view;
 mod feeds;
 mod field_ui;
@@ -1820,8 +1821,14 @@ impl eframe::App for Console {
             let card = (self.view == View::Watch)
                 .then_some(self.operator.card_rect)
                 .flatten();
-            self.regions
-                .show(ctx, card, &self.backend, &mut self.requests);
+            self.regions.show(
+                ctx,
+                card,
+                &self.backend,
+                &mut self.requests,
+                Some(&mut self.atlas),
+                self.operator.dark,
+            );
         } else {
             self.show_startup_setup(ctx, display_now, client::now_timestamp().ok());
         }
