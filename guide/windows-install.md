@@ -48,7 +48,7 @@ ask that version's launcher to stop the background service. From PowerShell
 use the installed folder for your version.
 
 ~~~powershell
-$launcher = Join-Path $env:LOCALAPPDATA 'Programs\ShakeMon\Versions\0.1.10\ShakeMon.exe'
+$launcher = Join-Path $env:LOCALAPPDATA 'Programs\ShakeMon\Versions\0.1.11\ShakeMon.exe'
 Start-Process -FilePath $launcher -ArgumentList '--stop' -Wait
 ~~~
 

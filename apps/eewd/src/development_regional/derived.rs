@@ -33,6 +33,9 @@ pub(super) const MAX_PROJECTION_BATCHES: usize = 64;
 // controls admission to the projector.
 pub(super) const PENDING_PROJECTIONS: usize = 3;
 pub(super) const INPUT_BYTES: usize = 16 * 1024 * 1024;
+// Close a cut under burst load before the shared byte budget fills. This is
+// a target for collection, since one indivisible input may cross it.
+pub(super) const PROJECTION_TARGET_BYTES: usize = INPUT_BYTES / (PENDING_PROJECTIONS + 1);
 const PRODUCTS_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const SEGMENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_AGE_NANOS: u64 = 2_000_000_000;
@@ -186,7 +189,7 @@ impl Status {
 pub(super) struct Batch<Work> {
     pub(super) work: Work,
     pub(super) offered_at: ClockReading,
-    _bytes: OwnedSemaphorePermit,
+    byte_permit: OwnedSemaphorePermit,
 }
 
 #[derive(Clone)]
@@ -242,7 +245,7 @@ impl<Work: Input> Dispatch<Work> {
                 .try_send(Batch {
                     work,
                     offered_at,
-                    _bytes: bytes,
+                    byte_permit: bytes,
                 })
                 .map_err(|error| match error {
                     mpsc::TrySendError::Full(_) => {
@@ -444,14 +447,18 @@ fn collect_projection<Work>(
 ) -> Vec<Batch<Work>> {
     // Stop at the first input's cut even if producers are continuously ready.
     let deadline = Instant::now() + interval;
+    let mut bytes = first.byte_permit.num_permits();
     let mut batches = vec![first];
-    while batches.len() < MAX_PROJECTION_BATCHES {
+    while batches.len() < MAX_PROJECTION_BATCHES && bytes < PROJECTION_TARGET_BYTES {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
         }
         match receiver.recv_timeout(left) {
-            Ok(batch) => batches.push(batch),
+            Ok(batch) => {
+                bytes += batch.byte_permit.num_permits();
+                batches.push(batch);
+            }
             Err(_) => break,
         }
     }
@@ -499,8 +506,10 @@ impl<Engine: Track> Worker<Engine> {
                     let products = self
                         .engine
                         .update_projection_cut(&mut batches, self.clock.as_ref())?;
+                    let processed = u64::try_from(batches.len())?;
+                    drop(batches);
                     self.publish(products, Some(offered_at), None)?;
-                    self.processed += u64::try_from(batches.len())?;
+                    self.processed += processed;
                 }
                 Some(PendingWork::Batch(batch)) => {
                     self.observe_input_age(self.clock.now()?, batch.offered_at)?;
@@ -704,6 +713,36 @@ mod tests {
     use eew_core::SystemClock;
 
     #[test]
+    fn collection_closes_a_large_cut_and_keeps_the_following_input_in_order() -> Result<()> {
+        let (offer, receiver) = mpsc::sync_channel(TASKS);
+        let clock = SystemClock::new();
+        let staging_bytes = Arc::new(Semaphore::new(INPUT_BYTES));
+        let batch = |work, bytes| -> Result<_> {
+            Ok(Batch {
+                work,
+                offered_at: clock.now()?,
+                byte_permit: staging_bytes.clone().try_acquire_many_owned(bytes)?,
+            })
+        };
+        let half = u32::try_from(PROJECTION_TARGET_BYTES / 2)?;
+        offer.send(batch(1, half + 1)?)?;
+        offer.send(batch(2, half)?)?;
+        let first = collect_projection(batch(0, half)?, &receiver, Duration::from_millis(500));
+        assert_eq!(
+            first.iter().map(|item| item.work).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert_eq!(receiver.try_recv()?.work, 2);
+        assert_eq!(
+            staging_bytes.available_permits(),
+            INPUT_BYTES - usize::try_from(half * 2 + 1)?
+        );
+        drop(first);
+        assert_eq!(staging_bytes.available_permits(), INPUT_BYTES);
+        Ok(())
+    }
+
+    #[test]
     fn collector_accepts_more_than_the_staging_queue_while_a_projection_is_held() -> Result<()> {
         let (offer, staging) = mpsc::sync_channel(TASKS);
         let status = Arc::new(Status::default());
@@ -714,7 +753,7 @@ mod tests {
             Ok(Batch {
                 work: ordinal,
                 offered_at: clock.now()?,
-                _bytes: bytes.clone().try_acquire_owned()?,
+                byte_permit: bytes.clone().try_acquire_owned()?,
             })
         };
         offer.send(work(0)?)?;
