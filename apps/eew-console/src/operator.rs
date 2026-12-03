@@ -1236,7 +1236,7 @@ impl Console {
                             ui.checkbox(&mut self.operator.dark, "Night palette");
                         });
                         if open_regions {
-                            self.regions.open(&self.backend, tools.response.id);
+                            self.regions.open(&self.backend, Some(&tools.response));
                         }
                         let mut text = self.watch_source();
                         if stale || !self.backend.connection.is_current() {
@@ -1660,8 +1660,7 @@ impl Console {
         };
         match action {
             Action::ChangeRegion => {
-                self.regions
-                    .open(&self.backend, egui::Id::new("setup guide region"));
+                self.regions.open(&self.backend, None);
             }
             Action::SetLocation => self.location.open(),
             Action::PreviewAlert => {
@@ -1984,7 +1983,7 @@ impl Console {
                                 if self.regions.available() {
                                     let button = ui.button("Change region…");
                                     if button.clicked() {
-                                        self.regions.open(&self.backend, button.id);
+                                        self.regions.open(&self.backend, Some(&button));
                                     }
                                 }
                                 if ui.button("Startup layout…").clicked() {

@@ -132,8 +132,8 @@ impl RegionUi {
         Some(self.catalog.as_ref()?.regions[index].extent)
     }
 
-    pub(super) fn open(&mut self, backend: &BackendView, return_focus: egui::Id) {
-        self.return_focus = Some(return_focus);
+    pub(super) fn open(&mut self, backend: &BackendView, opener: Option<&egui::Response>) {
+        self.return_focus = opener.map(|response| response.id);
         if let Some(current) = self.chosen(backend) {
             self.selected = current;
         }
@@ -164,10 +164,19 @@ impl RegionUi {
     }
 
     fn close(&mut self, ctx: &Context) {
-        self.open = false;
-        if let Some(id) = self.return_focus.take() {
-            ctx.memory_mut(|memory| memory.request_focus(id));
+        if !self.open {
+            return;
         }
+        self.open = false;
+        ctx.memory_mut(|memory| {
+            if let Some(id) = self.return_focus.take() {
+                memory.request_focus(id);
+            } else if let Some(id) = memory.focused() {
+                // The guide is hidden while the picker is open. Leave its focus
+                // unset when reopening it, rather than publish an absent node.
+                memory.surrender_focus(id);
+            }
+        });
         ctx.request_repaint();
     }
 
@@ -357,13 +366,9 @@ mod tests {
     use crate::{client::Connection, regions::Region};
     use eew_protocol::BackendMode;
 
-    #[test]
-    fn region_sheet_exposes_named_choices_and_disables_open_until_the_service_can_open_replay()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let directory = tempfile::tempdir()?;
-        let preference = directory.path().join("startup-region.json");
-        let digest = Sha256Hex::parse(&"a".repeat(64))?;
-        let catalog = RegionCatalog {
+    fn catalog() -> RegionCatalog {
+        let digest = Sha256Hex::parse(&"a".repeat(64)).expect("digest");
+        RegionCatalog {
             regions: [
                 ("Southern California", "southern-california"),
                 ("Metropolitan France", "metropolitan-france"),
@@ -379,9 +384,16 @@ mod tests {
                 duration_s: 12,
                 sample_rate_hz: 100,
             }),
-        };
+        }
+    }
+
+    #[test]
+    fn region_sheet_exposes_named_choices_and_disables_open_until_the_service_can_open_replay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let preference = directory.path().join("startup-region.json");
         let mut picker = RegionUi {
-            catalog: Some(catalog),
+            catalog: Some(catalog()),
             preference_path: Some(preference.clone()),
             open: true,
             focus: true,
@@ -419,25 +431,50 @@ mod tests {
     }
 
     #[test]
-    fn the_saved_region_stays_chosen_after_its_replay_ends() {
-        let region = |id: &str, label: &str| Region {
-            id: id.to_owned(),
-            label: label.to_owned(),
-            session_id: format!("shakemon.authored.{id}"),
-            descriptor_path: PathBuf::from(format!("{id}/session.json")),
-            descriptor_sha256: Sha256Hex::parse(&"a".repeat(64)).expect("digest"),
-            extent: [-121., 31., -115., 36.],
-            stations: Vec::new(),
-            duration_s: 12,
-            sample_rate_hz: 100,
-        };
+    fn applying_a_region_from_the_guide_keeps_accessibility_focus_in_the_tree() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let backend = BackendView::default();
         let mut picker = RegionUi {
-            catalog: Some(RegionCatalog {
-                regions: [
-                    region("southern-california", "Southern California"),
-                    region("metropolitan-france", "Metropolitan France"),
-                ],
-            }),
+            catalog: Some(catalog()),
+            ..RegionUi::default()
+        };
+        picker.open(&backend, None);
+        let mut requests = UiRequests::default();
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 800.))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| picker.show(ctx, None, &backend, &mut requests))
+                .platform_output
+                .accesskit_update
+                .expect("accessibility tree")
+        };
+        frame(Vec::new());
+        let before = frame(Vec::new());
+        let apply = before
+            .nodes
+            .iter()
+            .find_map(|(id, node)| (node.label() == Some("Use this region")).then_some(*id))
+            .expect("region apply button");
+        let after = frame(vec![egui::Event::AccessKitActionRequest(
+            accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target: apply,
+                data: None,
+            },
+        )]);
+        assert!(after.nodes.iter().any(|(id, _)| *id == after.focus));
+        assert!(!picker.is_open());
+        assert_eq!(picker.chosen_id(&backend), Some("southern-california"));
+    }
+
+    #[test]
+    fn the_saved_region_stays_chosen_after_its_replay_ends() {
+        let mut picker = RegionUi {
+            catalog: Some(catalog()),
             ..RegionUi::default()
         };
         let backend = BackendView::default();

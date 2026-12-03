@@ -28,9 +28,9 @@ Java or separate ShakeMon checkout. The package also opens offline.
    Turn that checkbox off to stop live acquisition and return to the recording.
    **Metropolitan France** has a bundled offline recording.
 4. Open **Your location**. Search for a place, choose a point on the map or enter
-   coordinates, then save the location on this computer. Start with
-   **Map + alert**. A location edit can take up to the next eligible rolling
-   boundary before evaluation begins at the revised site.
+   coordinates. Scroll within the panel if needed to reach **Save location**.
+   Start with **Map + alert**. A location edit can take up to the next eligible
+   rolling boundary before evaluation begins at the revised site.
 5. Open **Details → Setup and status** to check the feed, saved location and
    assessment. A recorded session, unavailable source or stale station data has
    its own status. Use **Retry live data** after a preparation or startup
@@ -45,10 +45,10 @@ distribution and automated protective action are disabled.
 Closing the map keeps the measurement service running. Opening the same
 version from Start reopens the map. For a full restart or before maintenance,
 ask that version's launcher to stop the background service. From PowerShell
-use the installed folder, replacing the example version with yours:
+use the installed folder for your version.
 
 ~~~powershell
-$launcher = Join-Path $env:LOCALAPPDATA 'Programs\ShakeMon\Versions\0.1.9\ShakeMon.exe'
+$launcher = Join-Path $env:LOCALAPPDATA 'Programs\ShakeMon\Versions\0.1.10\ShakeMon.exe'
 Start-Process -FilePath $launcher -ArgumentList '--stop' -Wait
 ~~~
 
