@@ -407,15 +407,12 @@ impl Picker {
         ui.horizontal(|ui| {
             ui.heading("Your location");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Close").clicked() {
+                if ui.small_button("Close").clicked() {
                     action = Some(Action::Close);
                 }
             });
         });
-        ui.label(
-            "ShakeMon uses this point to estimate when shaking could reach you. \
-             It stays on this computer and is never sent anywhere.",
-        );
+        ui.small("Saved on this computer for site-specific shaking estimates.");
         if let Some(site) = current {
             ui.add_space(4.);
             theme::stacked_field(
@@ -431,12 +428,13 @@ impl Picker {
         }
         ui.separator();
 
-        ui.strong("Search for a town or city");
+        let label = ui.strong("Town or city");
         let search = ui.add(
             egui::TextEdit::singleline(&mut self.query)
                 .hint_text("For example Pasadena or Lyon")
                 .desired_width(f32::INFINITY),
         );
+        let search = search.labelled_by(label.id);
         if self.focus_query {
             search.request_focus();
             self.focus_query = false;
@@ -549,11 +547,6 @@ impl Picker {
                 action = Some(Action::Remove);
             }
         });
-        ui.add_space(2.);
-        ui.small(
-            "Experimental. Official alerts, such as Wireless Emergency Alerts or MyShake in \
-             California, remain your primary source.",
-        );
         if matches!(action, Some(Action::Close)) {
             self.close();
         }

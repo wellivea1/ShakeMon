@@ -2,7 +2,7 @@
 use crate::{View, brand, theme};
 use eew_protocol::MonitoredSite;
 use eew_viz::tokens::neutral;
-use egui::{Align, Align2, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Align, Align2, Color32, FontId, Layout, Rect, Sense, Stroke, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs,
@@ -108,7 +108,7 @@ struct Draft {
     focus_profile: bool,
     preview: bool,
     error: Option<String>,
-    set_location: bool,
+    monitoring: bool,
 }
 
 impl Draft {
@@ -120,7 +120,7 @@ impl Draft {
             focus_profile: true,
             preview: false,
             error: None,
-            set_location: false,
+            monitoring: false,
         }
     }
 
@@ -142,21 +142,7 @@ impl Draft {
             }
         }
         ui.add_space(3.);
-        ui.small("Experimental alerts appear in this window. External delivery is disabled.");
-        if self.layout.profile == Profile::Personal {
-            if ui
-                .button("Set your location…")
-                .on_hover_text("Search a town, click the map or type coordinates")
-                .clicked()
-            {
-                self.set_location = true;
-                self.automatic = false;
-            }
-            if ui.button("Personal testing setup…").clicked() {
-                self.step = Step::Review;
-                self.automatic = false;
-            }
-        }
+        ui.small("Site alerts require live station data and a saved location.");
     }
 
     fn review(
@@ -217,15 +203,12 @@ impl Draft {
         personal: Option<&PersonalWatchReview<'_>>,
     ) -> Option<Decision> {
         let mut decision = None;
-        if std::mem::take(&mut self.set_location) {
-            return Some(Decision::SetLocation(self.layout));
-        }
         if self.error.is_some() {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Use for this session").clicked() {
                     decision = Some(Decision::Session(self.layout));
                 }
-                if primary(ui, "Retry save").clicked() {
+                if theme::primary_button(ui, "Retry save").clicked() {
                     decision = Some(Decision::Save(self.layout));
                 }
             });
@@ -247,9 +230,10 @@ impl Draft {
         let quick_personal =
             first_run && step == Step::Layout && self.layout.profile == Profile::Personal;
         ui.horizontal(|ui| {
-            if quick_personal && ui.button("Review layout").clicked() {
-                self.step = Step::Review;
+            if first_run && step == Step::Layout && ui.button("Set up monitoring…").clicked() {
+                self.monitoring = true;
                 self.automatic = false;
+                decision = Some(Decision::Monitoring);
             } else if step == Step::Review && ui.button("Back").clicked() {
                 self.step = Step::Layout;
                 self.focus_profile = true;
@@ -261,7 +245,7 @@ impl Draft {
                     (Step::Layout, false) => "Continue",
                     (Step::Review, _) => "Save and open",
                 };
-                if primary(ui, command).clicked() {
+                if theme::primary_button(ui, command).clicked() {
                     if step == Step::Review || quick_personal {
                         decision = Some(Decision::Save(self.layout));
                     } else {
@@ -308,7 +292,7 @@ pub(super) enum Applied {
     Layout(StartupLayout),
     OpenWatch,
     /// The layout was saved; open "Your location" next.
-    SetLocation(StartupLayout),
+    Monitoring,
 }
 
 pub(super) struct Setup {
@@ -378,8 +362,15 @@ impl Setup {
             .map(|path| path.with_file_name("startup-region.json"))
     }
     pub(super) fn is_open(&self) -> bool {
-        self.draft.is_some()
+        self.draft.as_ref().is_some_and(|draft| !draft.monitoring)
     }
+
+    pub(super) fn resume_layout(&mut self) {
+        if let Some(draft) = &mut self.draft {
+            draft.monitoring = false;
+        }
+    }
+
     pub(super) fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
     }
@@ -404,22 +395,14 @@ impl Setup {
             self.close();
         }
     }
-    /// Hands the automatic first-run sheet to the guided setup instead.
-    /// The layout sheet stays available as Advanced > "Default view…".
-    pub(super) fn take_first_run(&mut self) -> bool {
-        let automatic = !self.completed && self.draft.as_ref().is_some_and(|draft| draft.automatic);
-        if automatic {
-            self.draft = None;
-        }
-        automatic
-    }
-
-    /// Saves the personal layout once the guided setup finishes on first run.
+    /// Finish monitoring setup with the layout chosen on first launch.
     pub(super) fn finish_guided(&mut self) -> Option<StartupLayout> {
         if self.completed {
             return None;
         }
-        self.apply(StartupLayout::for_profile(Profile::Personal), true)
+        self.resume_layout();
+        let layout = self.draft.as_ref()?.layout;
+        self.apply(layout, true)
     }
 
     pub(super) fn configure_capture(&mut self, profile: Option<Profile>) {
@@ -547,9 +530,7 @@ impl Setup {
             Some(Decision::Save(layout)) => self.apply(layout, true).map(Applied::Layout),
             Some(Decision::Session(layout)) => self.apply(layout, false).map(Applied::Layout),
             Some(Decision::OpenWatch) => Some(Applied::OpenWatch),
-            Some(Decision::SetLocation(layout)) => {
-                self.apply(layout, true).map(Applied::SetLocation)
-            }
+            Some(Decision::Monitoring) => Some(Applied::Monitoring),
             Some(Decision::Cancel) => {
                 self.close();
                 ctx.request_repaint();
@@ -564,7 +545,7 @@ enum Decision {
     Save(StartupLayout),
     Session(StartupLayout),
     OpenWatch,
-    SetLocation(StartupLayout),
+    Monitoring,
     Cancel,
 }
 
@@ -629,19 +610,18 @@ pub(super) fn sheet_bounds(screen: Rect, card: Option<Rect>) -> Rect {
     let inset = if screen.width() < 800. { 8. } else { 16. };
     let available = screen.shrink(inset);
     let left = (available.right() - 448.).max(available.left());
-    let bottom = card
-        .filter(|r| r.right() + 8. > left && r.left() < available.right())
-        .map_or(available.bottom(), |r| available.bottom().min(r.top() - 8.));
+    let mut top = available.top();
+    let mut bottom = available.bottom();
+    if let Some(r) = card.filter(|r| r.right() + 8. > left && r.left() < available.right()) {
+        if r.top() <= available.top() {
+            top = top.max(r.bottom() + 8.);
+        } else {
+            bottom = bottom.min(r.top() - 8.);
+        }
+    }
     Rect::from_min_max(
-        pos2(left, available.top()),
-        pos2(available.right(), bottom.max(available.top() + 1.)),
-    )
-}
-
-fn primary(ui: &mut Ui, text: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(text).color(theme::paint(neutral::CANVAS)))
-            .fill(theme::paint(neutral::ACCENT)),
+        pos2(left, top),
+        pos2(available.right(), bottom.max(top + 1.)),
     )
 }
 
@@ -949,6 +929,23 @@ mod tests {
     }
 
     #[test]
+    fn finishing_monitoring_preserves_each_selected_home() -> std::io::Result<()> {
+        for profile in Profile::ALL {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("startup-layout.json");
+            let mut setup = Setup::from_path(Some(path.clone()), true);
+            let expected = StartupLayout::for_profile(profile);
+            let draft = setup.draft.as_mut().expect("first-run layout");
+            draft.layout = expected;
+            draft.monitoring = true;
+            assert!(!setup.is_open());
+            assert_eq!(setup.finish_guided(), Some(expected));
+            assert_eq!(Setup::from_path(Some(path), true).current(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn layout_choices_and_primary_actions_have_accessible_names() {
         let mut draft = Draft::new(StartupLayout::default(), true);
         let tree = crate::a11y::tree_of(|ui| {
@@ -966,7 +963,7 @@ mod tests {
                 "{names:?}"
             );
         }
-        for command in ["Use map + alert now", "Review layout"] {
+        for command in ["Use map + alert now", "Set up monitoring…"] {
             assert!(names.contains(&command), "{names:?}");
         }
     }
@@ -1151,10 +1148,18 @@ mod tests {
                 .iter()
                 .any(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
         };
-        // First run hands the automatic sheet to the guided setup; the
-        // developer review now opens from the guide's Advanced section.
         frame(&mut console, now, Some(wall), Vec::new());
+        let first = frame(&mut console, now, Some(wall), Vec::new());
+        assert!(console.setup.is_open() && !console.guide.is_open());
+        let (monitoring, false) = widget(&first, "Set up monitoring…").ok_or("monitoring setup")?
+        else {
+            return Err("monitoring setup disabled".into());
+        };
+        frame(&mut console, now, Some(wall), click(monitoring));
         assert!(console.guide.is_open() && !console.setup.is_open());
+        console.guide.close();
+        frame(&mut console, now, Some(wall), Vec::new());
+        assert!(console.setup.is_open());
         console.setup.open_personal_review();
         const OPEN: &str = "Remember this site and open Watch";
 

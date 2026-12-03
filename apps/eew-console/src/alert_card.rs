@@ -187,7 +187,7 @@ pub(crate) struct Facts {
     pub(crate) intensity: Option<(u8, u8)>,
     /// A few words for the band: the shaking basis or expected strength.
     pub(crate) shaking_short: Option<String>,
-    pub(crate) revision: Option<u32>,
+    pub(crate) revision: Option<u64>,
 }
 
 impl Facts {

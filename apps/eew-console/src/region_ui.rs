@@ -56,7 +56,7 @@ impl RegionUi {
                     preference_path,
                     selected: selected.unwrap_or(0),
                     saved: selected,
-                    open: begin_on_startup && selected.is_none(),
+                    open: false,
                     focus: true,
                     load_saved: begin_on_startup && selected.is_some(),
                     ..Self::default()
@@ -93,10 +93,13 @@ impl RegionUi {
         Some(&self.catalog.as_ref()?.regions[index].label)
     }
 
-    /// The open region, else the saved choice: the user's region after its
-    /// replay has ended.
+    /// A startup choice can differ from the recording currently open.
     fn chosen(&self, backend: &BackendView) -> Option<usize> {
-        self.current(backend).or(self.saved)
+        self.saved.or_else(|| self.current(backend))
+    }
+
+    pub(super) fn replay_matches_choice(&self, backend: &BackendView) -> bool {
+        self.saved.is_none() || self.current(backend) == self.saved
     }
 
     /// The chosen region's label and west, south, east, north extent.
@@ -130,7 +133,7 @@ impl RegionUi {
 
     pub(super) fn open(&mut self, backend: &BackendView, return_focus: egui::Id) {
         self.return_focus = Some(return_focus);
-        if let Some(current) = self.current(backend) {
+        if let Some(current) = self.chosen(backend) {
             self.selected = current;
         }
         self.open = true;
@@ -142,11 +145,11 @@ impl RegionUi {
             return;
         }
         self.load_saved = false;
-        if backend.can_open_replay() && self.current(backend) != Some(self.selected) {
-            self.open = true;
-            if let Some(catalog) = &self.catalog {
-                requests.begin_region_open(backend, &catalog.regions[self.selected]);
-            }
+        if backend.can_open_replay()
+            && self.current(backend) != Some(self.selected)
+            && let Some(catalog) = &self.catalog
+        {
+            requests.begin_region_open(backend, &catalog.regions[self.selected]);
         }
     }
 
@@ -171,8 +174,7 @@ impl RegionUi {
             .as_deref()
             .is_some_and(|path| setup::save_preference(path, &id).is_err())
         {
-            self.error =
-                Some("The recording opened. The startup region could not be saved.".to_owned());
+            self.error = Some("The startup region could not be saved.".to_owned());
             self.open = true;
         } else {
             self.error = None;
@@ -200,6 +202,7 @@ impl RegionUi {
             .fixed_pos(bounds.min);
         let mut close = false;
         let mut submit = false;
+        let mut save = false;
         let mut next_focus = None;
         egui::Modal::new(id)
             .area(area)
@@ -289,9 +292,9 @@ impl RegionUi {
                                         "Checking the local replay session"
                                     });
                                 });
-                            } else if !backend.can_open_replay() {
-                                ui.label("Wait for a connected service that can open recordings.");
                             }
+                        } else if self.error.is_none() {
+                            ui.label("No bundled region catalog is available in this installation.");
                         }
                         if let Some(error) =
                             self.error.as_deref().or_else(|| requests.session_failure())
@@ -305,14 +308,23 @@ impl RegionUi {
                     && !requests.opening_session()
                     && !requests.withholding_region_watch()
                     && current != Some(self.selected);
-                submit = ui
-                    .add_enabled(can_open, egui::Button::new("Open offline replay"))
-                    .clicked();
+                ui.horizontal(|ui| {
+                    submit = ui.add_enabled(can_open, egui::Button::new("Open offline replay")).clicked();
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_enabled_ui(self.catalog.is_some() && !requests.opening_session(), |ui| {
+                            save = theme::primary_button(ui, "Use region at startup").clicked();
+                        });
+                    });
+                });
             });
         if let Some(index) = next_focus {
             self.selected = index;
             self.focus = true;
             ctx.request_repaint();
+        }
+        if save && let Some(catalog) = &self.catalog {
+            let id = catalog.regions[self.selected].id.clone();
+            self.confirmed(ctx, &id);
         }
         if submit && let Some(catalog) = &self.catalog {
             self.error = None;
@@ -378,6 +390,10 @@ mod tests {
             })
         };
         assert_eq!(open_disabled(&waiting), Some(true));
+        assert!(waiting.nodes.iter().any(|(_, node)| {
+            node.label() == Some("Use region at startup") && !node.is_disabled()
+        }));
+
         backend.connection = Connection::Compatible;
         backend.mode = Some(BackendMode::OfflineDemo);
         backend.replay_open_supported = true;

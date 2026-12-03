@@ -242,13 +242,6 @@ fn screen(tx: DisplayTransform, location: &eew_products::geometry::GeoPoint) -> 
     let p = tx.project_point(location);
     pos2(p.x, p.y)
 }
-fn dark_frame() -> egui::Frame {
-    egui::Frame::new()
-        .fill(Color32::from_rgb(24, 49, 48))
-        .stroke(Stroke::new(1_f32, Color32::from_rgb(76, 102, 93)))
-        .corner_radius(4)
-        .inner_margin(egui::Margin::symmetric(12, 9))
-}
 struct Summary {
     title: Cow<'static, str>,
     detail: Cow<'static, str>,
@@ -407,7 +400,10 @@ fn summary(
             recorded_site_summary(backend, projected, selected_site)
         }
         Some(BackendMode::LiveShadow) => live_summary(backend, projected, now),
-        _ => Summary::inactive("Policy unavailable", "No current site policy result"),
+        Some(BackendMode::OfflineDemo) => {
+            Summary::inactive("No live alerts", "Showing demonstration data")
+        }
+        None => Summary::inactive("Policy unavailable", "No current site policy result"),
     }
 }
 
@@ -869,56 +865,48 @@ pub(super) fn alert_card(
     level: Option<crate::alerts::Level>,
     action: Option<&str>,
 ) -> bool {
-    let background = match level {
-        Some(crate::alerts::Level::Warning) => Color32::from_rgb(86, 44, 41),
-        Some(_) => Color32::from_rgb(79, 58, 37),
-        None => Color32::from_rgb(24, 49, 48),
+    let background = theme::paint(neutral::CANVAS);
+    let ink = theme::paint(neutral::TEXT_PRIMARY);
+    let soft = theme::paint(neutral::TEXT_SECONDARY);
+    let accent = match level {
+        Some(crate::alerts::Level::Warning) => theme::paint(eew_viz::tokens::status::FAIL),
+        Some(_) => theme::paint(eew_viz::tokens::status::WARN),
+        None => theme::paint(neutral::ACCENT),
     };
     let mut clicked = false;
-    dark_frame().fill(background).show(ui, |ui| {
-        ui.set_width((width - 24.).max(135.));
-        ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(17., 17.), Sense::hover());
-            brand::paint(ui.painter(), r, Color32::from_rgb(180, 225, 202));
-            ui.label(
-                RichText::new(scope)
-                    .size(11.)
-                    .color(Color32::from_rgb(193, 211, 199)),
-            );
-        });
-        ui.horizontal_top(|ui| {
-            let w = (ui.available_width() - 67.).max(70.);
-            ui.allocate_ui_with_layout(vec2(w, 22.), egui::Layout::top_down(Align::LEFT), |ui| {
-                ui.set_min_width(w);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(headline)
-                            .size(19.)
-                            .strong()
-                            .color(Color32::from_rgb(248, 245, 231)),
-                    )
-                    .wrap(),
-                );
+    egui::Frame::window(ui.style())
+        .fill(background)
+        .inner_margin(10)
+        .show(ui, |ui| {
+            ui.set_width((width - 22.).max(135.));
+            ui.spacing_mut().item_spacing.y = 3.;
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(17., 17.), Sense::hover());
+                brand::paint(ui.painter(), r, accent);
+                ui.label(RichText::new(scope).size(11.).color(soft));
             });
-            if let Some(action) = action {
-                clicked = ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(action).color(Color32::from_rgb(232, 241, 228)),
-                        )
-                        .fill(background)
-                        .stroke(Stroke::new(1_f32, Color32::from_rgb(135, 153, 140))),
-                    )
-                    .clicked();
-            }
+            ui.horizontal(|ui| {
+                let reserve = if action.is_some() { 60. } else { 0. };
+                let width = (ui.available_width() - reserve).max(60.);
+                ui.allocate_ui_with_layout(
+                    vec2(width, 22.),
+                    egui::Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_width(width);
+                        ui.add(
+                            egui::Label::new(RichText::new(headline).size(19.).color(ink)).wrap(),
+                        );
+                    },
+                );
+                if let Some(action) = action {
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        clicked = ui.button(action).clicked()
+                    });
+                }
+            });
+            ui.label(RichText::new(detail).size(11.5).color(soft));
+            card_tiers(ui, facts);
         });
-        ui.label(
-            RichText::new(detail)
-                .size(11.5)
-                .color(Color32::from_rgb(210, 222, 211)),
-        );
-        card_tiers(ui, facts);
-    });
     clicked
 }
 
@@ -927,7 +915,7 @@ fn card_tiers(ui: &mut Ui, facts: &crate::alert_card::Facts) {
     if facts.is_empty() {
         return;
     }
-    let soft = Color32::from_rgb(210, 222, 211);
+    let soft = theme::paint(neutral::TEXT_SECONDARY);
     ui.add_space(4.);
     if let Some(timing) = facts.timing {
         ui.horizontal_wrapped(|ui| {
@@ -935,7 +923,7 @@ fn card_tiers(ui: &mut Ui, facts: &crate::alert_card::Facts) {
                 RichText::new(timing.headline())
                     .size(14.)
                     .strong()
-                    .color(Color32::from_rgb(255, 236, 200)),
+                    .color(theme::paint(neutral::TEXT_PRIMARY)),
             );
             if let Some(horizon) = timing.horizon() {
                 ui.label(RichText::new(horizon).size(11.).italics().color(soft));
@@ -950,7 +938,7 @@ fn card_tiers(ui: &mut Ui, facts: &crate::alert_card::Facts) {
             let (track, _) =
                 ui.allocate_exact_size(vec2(ui.available_width().min(260.), 8.), Sense::hover());
             let p = ui.painter();
-            p.rect_filled(track, 3, Color32::from_rgb(58, 72, 66));
+            p.rect_filled(track, 3, theme::paint(neutral::SURFACE_2));
             #[allow(
                 clippy::cast_possible_truncation,
                 reason = "a 0-60 s fraction maps to screen points"
@@ -960,7 +948,7 @@ fn card_tiers(ui: &mut Ui, facts: &crate::alert_card::Facts) {
                 pos2(x(earliest_s), track.top()),
                 pos2(x(latest_s).max(x(earliest_s) + 3.), track.bottom()),
             );
-            p.rect_filled(window, 3, Color32::from_rgb(235, 170, 80));
+            p.rect_filled(window, 3, theme::paint(eew_viz::tokens::status::WARN));
         }
         if let Some(basis) = &facts.timing_basis {
             ui.label(RichText::new(basis).size(10.5).color(soft));
@@ -970,7 +958,7 @@ fn card_tiers(ui: &mut Ui, facts: &crate::alert_card::Facts) {
         ui.label(
             RichText::new(shaking)
                 .size(12.)
-                .color(Color32::from_rgb(240, 236, 222)),
+                .color(theme::paint(neutral::TEXT_PRIMARY)),
         );
     }
     if facts.action {
@@ -978,18 +966,14 @@ fn card_tiers(ui: &mut Ui, facts: &crate::alert_card::Facts) {
             RichText::new(ACTION_NOTE)
                 .size(12.)
                 .strong()
-                .color(Color32::from_rgb(248, 245, 231)),
+                .color(theme::paint(neutral::TEXT_PRIMARY)),
         );
     }
     if let Some(source) = &facts.source {
         ui.label(RichText::new(source).size(11.).color(soft));
     }
     if let Some(footer) = &facts.footer {
-        ui.label(
-            RichText::new(footer)
-                .size(10.5)
-                .color(Color32::from_rgb(175, 192, 181)),
-        );
+        ui.label(RichText::new(footer).size(10.5).color(soft));
     }
 }
 pub(super) fn alerts_workspace(c: &mut Console, ui: &mut Ui, now: Instant) {
@@ -1210,6 +1194,10 @@ impl Console {
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         let mut open_regions = false;
                         let tools = ui.menu_button("Tools", |ui| {
+                            if ui.button("Setup and status…").clicked() {
+                                self.guide.open_status();
+                                ui.close();
+                            }
                             if self.regions.available() && ui.button("Change region…").clicked() {
                                 open_regions = true;
                                 ui.close();
@@ -1271,8 +1259,8 @@ impl Console {
         now: Instant,
         wall: Option<ProtocolTimestamp>,
     ) {
-        if self.screenshot.is_none() && self.setup.take_first_run() {
-            self.guide.open_first_run();
+        if !self.guide.is_open() {
+            self.setup.resume_layout();
         }
         if !self.setup.is_open() {
             return;
@@ -1317,9 +1305,10 @@ impl Console {
                 }
                 self.setup.open_watch_for_session()
             }
-            Some(Applied::SetLocation(layout)) => {
-                self.location.open();
-                Some(layout)
+            Some(Applied::Monitoring) => {
+                self.guide.open_first_run();
+                ctx.request_repaint();
+                None
             }
             None => None,
         };
@@ -1384,7 +1373,7 @@ impl Console {
             current_site_summary(
                 &self.backend,
                 &self.projected,
-                self.site_ui.watch_site_id(&self.projected, &self.backend),
+                self.watch_target(),
                 WatchTime { now, site },
             )
             .and_then(|summary| summary.repaint_after)
@@ -1418,7 +1407,7 @@ impl Console {
             &self.backend,
             &self.projected,
             &self.presentations,
-            self.site_ui.watch_site_id(&self.projected, &self.backend),
+            self.watch_target(),
             shareable,
             self.requests
                 .session_failure()
@@ -1433,10 +1422,30 @@ impl Console {
         summary
     }
     fn watch_source(&self) -> String {
+        if !self.backend.connection.is_current() {
+            return "Service offline".to_owned();
+        }
         self.regions.current_label(&self.backend).map_or_else(
             || mode(self.backend.mode).to_owned(),
             |region| format!("Offline replay · {region}"),
         )
+    }
+
+    /// A restored location may drive Watch only when the admitted policy binds
+    /// the same durable site. A differing remembered policy must be reviewed.
+    fn watch_target(&self) -> Option<&OpaqueId> {
+        if let Some(selected) = self.site_ui.watch_site_id(&self.projected, &self.backend) {
+            return Some(selected);
+        }
+        let target = self
+            .site_ui
+            .configured_watch_site(&self.projected, &self.backend)
+            .ok()?;
+        let shown = self.my_location()?;
+        (shown.persistence == SitePersistencePolicy::LocalFile
+            && self.site_ui.watch_preference_error().is_none()
+            && shown.site_id == target.site_id)
+            .then_some(&target.site_id)
     }
 
     /// The saved location the Watch card follows, if any.
@@ -1455,7 +1464,7 @@ impl Console {
             .sites()
             .iter()
             .map(|site| &site.payload)
-            .filter(|site| site.active)
+            .filter(|site| site.active && site.persistence == SitePersistencePolicy::LocalFile)
             .max_by_key(|site| site.updated_utc.unix_nanos())
     }
 
@@ -1496,6 +1505,13 @@ impl Console {
             return facts;
         };
         if alert.level.is_some() {
+            if let Some(CurrentSiteDecisionStatus::Active { record, .. }) = self
+                .projected
+                .current_site_decision()
+                .map(|decision| &decision.status)
+            {
+                facts.revision = Some(record.identity.revision);
+            }
             facts.action = true;
             facts.shaking = Some(
                 "Shaking measured near your location passed the experimental threshold".to_owned(),
@@ -1539,10 +1555,30 @@ impl Console {
         facts
     }
 
-    /// What the setup guide and status line are computed from.
-    fn setup_inputs(&self) -> crate::setup_guide::Inputs {
+    /// Read the same selected site, lease and station receipts as the Watch map.
+    fn setup_inputs(
+        &mut self,
+        ctx: &egui::Context,
+        now: Instant,
+        wall: Option<ProtocolTimestamp>,
+    ) -> crate::setup_guide::Inputs {
+        let live = self.backend.connection.is_current()
+            && self.backend.mode == Some(BackendMode::LiveShadow);
+        let receipt = if live && monitored_input_fault(&self.projected).is_none() {
+            live_receipts(&self.backend, &self.projected, now)
+        } else {
+            LiveReceipts::Unavailable
+        };
+        let receiving = if let LiveReceipts::CurrentFor(delay) = receipt {
+            ctx.request_repaint_after(delay);
+            true
+        } else {
+            false
+        };
+        let private = !self.capture_omits_private_sites();
+        let alert = self.alert_state(ctx, now, wall);
         let region = self.regions.chosen_region(&self.backend);
-        let location = self.my_location().map(|site| {
+        let location = private.then(|| self.my_location()).flatten().map(|site| {
             let inside = region.map(|(_, [west, south, east, north])| {
                 (west..=east).contains(&site.longitude_degrees)
                     && (south..=north).contains(&site.latitude_degrees)
@@ -1554,31 +1590,27 @@ impl Console {
             mode: self.backend.mode,
             region: region.map(|(label, _)| label.to_owned()),
             location,
-            policy_active: self.projected.current_site_decision().is_some(),
-            // The guide owns this setting and fills it in.
+            // Only an active or below-threshold assessment has a running lease.
+            policy_active: alert.show_site_evidence && alert.repaint_after.is_some(),
+            receiving,
             on_top: false,
             feed: self
                 .regions
                 .chosen_id(&self.backend)
                 .and_then(crate::feeds::for_region),
-            // The guide holds the live choice and fills it in.
             live_wanted: false,
             demo_available: self.backend.connection.is_current()
+                && self.regions.replay_matches_choice(&self.backend)
                 && self.backend.position_s().is_some()
                 && crate::published_replay_duration(&self.backend, self.projected.session())
                     .is_some(),
         }
     }
 
-    pub(super) fn setup_status(&self) -> crate::setup_guide::Status {
-        crate::setup_guide::status(&self.setup_inputs())
-    }
-
     /// The guided setup panel; it steps aside while a chooser or sheet is open.
     pub(super) fn show_setup_guide(&mut self, ctx: &egui::Context) {
         use crate::setup_guide::Action;
         let hidden = self.regions.is_open() || self.location.is_open() || self.setup.is_open();
-        let inputs = self.setup_inputs();
         // A demo restart plays once the backend has completed it.
         if let Some(id) = self.demo_restart.clone() {
             match demo_restart_next(self.backend.delivery(&id)) {
@@ -1596,7 +1628,19 @@ impl Console {
             .data(|data| data.get_temp::<(u64, f32)>(egui::Id::new(BAND_BOTTOM)))
             .filter(|(pass, _)| *pass == ctx.cumulative_pass_nr())
             .map_or(ctx.content_rect().top(), |(_, bottom)| bottom);
-        let Some(action) = self.guide.show(ctx, &inputs, hidden, top) else {
+        if hidden || !self.guide.is_open() {
+            return;
+        }
+        let inputs = self.setup_inputs(ctx, Instant::now(), crate::client::now_timestamp().ok());
+        let card = (self.view == View::Watch)
+            .then_some(self.operator.card_rect)
+            .flatten();
+        let Some(action) = self.guide.show(
+            ctx,
+            &inputs,
+            crate::setup::sheet_bounds(ctx.content_rect(), card),
+            top,
+        ) else {
             return;
         };
         match action {
@@ -1625,14 +1669,11 @@ impl Console {
             Action::DefaultView => self.setup.open(),
             Action::DeveloperReview => self.setup.open_personal_review(),
             Action::LiveData(connect) => {
-                // Saved for the build that connects; a failed save keeps
-                // the choice for this session only.
-                if let Some(path) = self.setup.live_data_path() {
-                    drop(crate::setup::save_preference(
-                        &path,
-                        &crate::feeds::Choice::new(connect),
-                    ));
-                }
+                let saved = self.setup.live_data_path().is_some_and(|path| {
+                    crate::setup::save_preference(&path, &crate::feeds::Choice::new(connect))
+                        .is_ok()
+                });
+                self.guide.set_preference_saved(saved);
             }
             // The guide opens its own Live data step.
             Action::OpenLive => {}
@@ -1694,25 +1735,35 @@ impl Console {
         let gazetteer = self.gazetteer.as_ref().map_or(Err("not loaded"), |result| {
             result.as_ref().map_err(String::as_str)
         });
+        let card = (self.view == View::Watch)
+            .then_some(self.operator.card_rect)
+            .flatten();
+        let bounds = crate::setup::sheet_bounds(ctx.content_rect(), card);
         let mut action = None;
         egui::Area::new("your location sheet".into())
             .order(egui::Order::Foreground)
             .movable(false)
-            .anchor(Align2::RIGHT_TOP, vec2(-14., 14.))
+            .fixed_pos(bounds.min)
             .show(ctx, |ui| {
-                egui::Frame::window(&ctx.style())
-                    .fill(crate::theme::paint(eew_viz::tokens::neutral::CANVAS))
+                egui::Frame::window(ui.style())
+                    .fill(theme::paint(neutral::CANVAS))
                     .inner_margin(12)
                     .show(ui, |ui| {
-                        ui.set_width((ctx.content_rect().width() - 60.).clamp(220., 360.));
-                        action = self.location.show(
-                            ui,
-                            gazetteer,
-                            extent,
-                            current.as_ref(),
-                            status,
-                            busy,
-                        );
+                        ui.set_width((bounds.width() - 26.).max(130.));
+                        egui::ScrollArea::vertical()
+                            .id_salt("location body")
+                            .max_height((bounds.height() - 26.).max(30.))
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                action = self.location.show(
+                                    ui,
+                                    gazetteer,
+                                    extent,
+                                    current.as_ref(),
+                                    status,
+                                    busy,
+                                );
+                            });
                     });
             });
         let Some(action) = action else {
@@ -1786,7 +1837,7 @@ impl Console {
         } else {
             crate::alert_band::band(&facts, false)
         };
-        let mut live_band = None;
+        let mut band_rect = None;
         if let Some(band) = &band {
             let label = if sample {
                 "End test"
@@ -1814,11 +1865,9 @@ impl Console {
             let pass = ctx.cumulative_pass_nr();
             let bottom = shown.response.rect.bottom();
             ctx.data_mut(|data| data.insert_temp(egui::Id::new(BAND_BOTTOM), (pass, bottom)));
-            if !sample {
-                live_band = Some(shown.response.rect);
-            }
+            band_rect = Some(shown.response.rect);
         }
-        let card = live_band.is_none().then(|| {
+        let card = band_rect.is_none().then(|| {
             egui::Area::new("watch status card".into())
                 .order(egui::Order::Foreground)
                 .movable(false)
@@ -1832,7 +1881,7 @@ impl Console {
                     if alert_card(
                         ui,
                         maxw,
-                        &format!("{} · Experimental", self.setup_status().pill),
+                        &format!("Experimental · {}", self.watch_source()),
                         &alert.title,
                         &alert.detail,
                         &facts,
@@ -1847,7 +1896,7 @@ impl Console {
                 .response
                 .rect
         });
-        let anchor = live_band.or(card).unwrap_or(viewport);
+        let anchor = band_rect.or(card).unwrap_or(viewport);
         self.operator.card_rect = Some(anchor);
         if self.operator.watch_science
             && !self.operator.details
@@ -1857,7 +1906,13 @@ impl Console {
             let (corner, offset) = if viewport.width() > 850. {
                 (Align2::RIGHT_BOTTOM, vec2(-12., -12.))
             } else {
-                (Align2::RIGHT_TOP, vec2(-8., 8.))
+                (
+                    Align2::RIGHT_TOP,
+                    vec2(
+                        -8.,
+                        band_rect.map_or(8., |r| r.bottom() - viewport.top() + 8.),
+                    ),
+                )
             };
             egui::Area::new("watch field scale".into())
                 .movable(false)
@@ -1869,9 +1924,9 @@ impl Console {
                     });
                 });
         }
-        if self.operator.details && !shareable {
+        if self.operator.details && !shareable && !sample {
             // Under the band during an alert, otherwise above the card.
-            let (pos, pivot, room) = if live_band.is_some() {
+            let (pos, pivot, room) = if band_rect.is_some() {
                 let pos = anchor.left_bottom() + vec2(14., 8.);
                 (pos, Align2::LEFT_TOP, viewport.bottom() - pos.y - 14.)
             } else {
@@ -1889,11 +1944,19 @@ impl Console {
                         egui::ScrollArea::vertical()
                             .max_height(room.max(80.))
                             .show(ui, |ui| {
-                                if self.setup.current().profile == crate::setup::Profile::Personal {
-                                    if ui.button("Setup and status…").clicked() {
-                                        self.operator.details = false;
-                                        self.guide.open_status();
+                                if ui.button("Setup and status…").clicked() {
+                                    self.operator.details = false;
+                                    self.guide.open_status();
+                                }
+                                if facts.action {
+                                    if let Some(basis) = &facts.timing_basis {
+                                        theme::stacked_field(ui, "Arrival estimate", basis);
                                     }
+                                    if let Some(source) = &facts.source {
+                                        theme::stacked_field(ui, "Source", source);
+                                    }
+                                }
+                                if self.setup.current().profile == crate::setup::Profile::Personal {
                                     self.personal_monitor_details(ui, &alert);
                                     ui.separator();
                                     egui::CollapsingHeader::new("Workspaces and map layers")
@@ -3041,6 +3104,7 @@ mod tests {
         let panel = ctx
             .memory(|memory| memory.area_rect(egui::Id::new("set up shakemon")))
             .ok_or("setup panel drawn")?;
+        assert_eq!(console.operator.card_rect, Some(band));
         assert!(panel.top() >= band.bottom(), "{panel:?} overlaps {band:?}");
         Ok(())
     }
@@ -3818,7 +3882,7 @@ mod tests {
         let setup_preview = before
             .nodes
             .iter()
-            .find_map(|(id, node)| (node.label() == Some("Preview alert card")).then_some(*id))
+            .find_map(|(id, node)| (node.label() == Some("Preview an alert")).then_some(*id))
             .ok_or("manual setup preview button")?;
         frame(
             &mut console,
@@ -3843,9 +3907,18 @@ mod tests {
         let active = frame(&mut console, Vec::new());
         assert!(console.setup.is_open() && console.operator.details);
         assert!(!console.operator.monitor_test);
-        assert!(has_text(&active, "Active site decision"));
+        let readback = active
+            .nodes
+            .iter()
+            .flat_map(|(_, node)| node.label().into_iter().chain(node.value()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            readback.contains("Shaking alert.") && readback.contains("Rev "),
+            "{readback}"
+        );
         assert!(has_text(&active, "Personal test alerts"));
-        for sample in ["Sample alert", "End test", "Preview alert card"] {
+        for sample in ["Sample alert", "End test", "Preview an alert"] {
             assert!(
                 !has_text(&active, sample),
                 "sample control remained active: {sample}"
@@ -3855,7 +3928,7 @@ mod tests {
         console.backend = offline;
         let available_again = frame(&mut console, Vec::new());
         assert!(console.setup.is_open());
-        assert!(has_text(&available_again, "Preview alert card"));
+        assert!(has_text(&available_again, "Preview an alert"));
         assert!(!has_text(&available_again, "End test"));
         Ok(())
     }
@@ -4135,9 +4208,32 @@ mod tests {
             (update.clone(), revised.identity.revision),
         ] {
             let text = watch_card_text(root.path(), backend, Some(&site), Duration::ZERO);
-            assert!(text.contains("Active site decision"), "{text}");
-            assert!(text.contains(&format!("Revision {revision}")), "{text}");
+            assert!(text.contains("Shaking alert."), "{text}");
+            assert!(text.contains(&format!("Rev {revision}")), "{text}");
         }
+
+        let (ctx, mut console, now, wall) = watch_card_fixture(
+            root.path(),
+            update.clone(),
+            Some(&site),
+            Duration::ZERO,
+            false,
+        );
+        assert!(console.setup_inputs(&ctx, now, wall).policy_active);
+        let wrong = OpaqueId::new("other site", "site.other")?;
+        console
+            .site_ui
+            .select_for_capture(&console.projected, wrong.as_str(), "", false);
+        // Clearing the selection on this original (unmarked) cut cannot bind the saved place.
+        assert!(!console.setup_inputs(&ctx, now, wall).policy_active);
+        console
+            .site_ui
+            .select_for_capture(&console.projected, site.as_str(), "", false);
+        assert!(
+            !console
+                .setup_inputs(&ctx, now + current::PUBLICATION_TIMEOUT, wall)
+                .policy_active
+        );
 
         let current = update
             .latest_publication_monotonic
@@ -4162,7 +4258,7 @@ mod tests {
             stalled.contains("Waiting for a current site decision publication"),
             "{stalled}"
         );
-        assert!(!stalled.contains("Active site decision"), "{stalled}");
+        assert!(!stalled.contains("Shaking alert."), "{stalled}");
         let stalled_details = watch_card_readback(
             root.path(),
             update.clone(),
@@ -4277,10 +4373,7 @@ mod tests {
             &uncertain,
             &offline,
         ] {
-            assert!(
-                !unavailable.contains("Active site decision"),
-                "{unavailable}"
-            );
+            assert!(!unavailable.contains("Shaking alert."), "{unavailable}");
         }
 
         let mut original = None;
@@ -4302,7 +4395,7 @@ mod tests {
             let card = watch_card_readback(root.path(), backend, Some(&site), Duration::ZERO, true);
             let state = format!("Site decision · {:?}", record.state);
             assert!(card.contains(&state), "{card}");
-            assert!(!card.contains("Active site decision"), "{card}");
+            assert!(!card.contains("Shaking alert."), "{card}");
             assert!(!card.contains("Inspect original motion field"), "{card}");
         }
         Ok(())
@@ -4360,7 +4453,7 @@ mod tests {
             !silent.contains("Site evaluated below threshold"),
             "{silent}"
         );
-        assert!(!text.contains("Active site decision"), "{text}");
+        assert!(!text.contains("Shaking alert."), "{text}");
         let expiry = Duration::from_nanos(
             valid_until_monotonic
                 .nanos()

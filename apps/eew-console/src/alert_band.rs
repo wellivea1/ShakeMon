@@ -14,8 +14,8 @@ use crate::alert_card::{Facts, Timing};
 
 /// Below this width the band drops its words and keeps time, strength and action.
 const FULL_WIDTH: f32 = 1260.;
-const FULL_HEIGHT: f32 = 92.;
-const COMPACT_HEIGHT: f32 = 112.;
+const FULL_HEIGHT: f32 = 76.;
+const COMPACT_HEIGHT: f32 = 92.;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Tone {
@@ -121,7 +121,30 @@ pub(crate) fn height(width: f32) -> f32 {
 /// Draws the band across `width` and returns whether its button was pressed.
 pub(crate) fn paint(ui: &mut Ui, band: &Band, width: f32, button: Option<&str>) -> bool {
     let full = width >= FULL_WIDTH;
-    let (rect, _) = ui.allocate_exact_size(vec2(width, height(width)), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(width, height(width)),
+        Sense::focusable_noninteractive(),
+    );
+    response.widget_info(|| {
+        let mut words = vec![band.title, band.status];
+        if let Some(time) = &band.time {
+            words.push(time);
+        }
+        words.push(band.time_caption);
+        let range = band.intensity.and_then(intensity_text);
+        if let Some(range) = &range {
+            words.push("Intensity");
+            words.push(range);
+        }
+        if let Some(strength) = &band.shaking {
+            words.push(strength);
+        }
+        words.extend([band.action_lead, band.action]);
+        if let Some(revision) = &band.revision {
+            words.push(revision);
+        }
+        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, words.join(". "))
+    });
     let (fill, ink) = band.tone.colours();
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 0, fill);
@@ -135,7 +158,7 @@ pub(crate) fn paint(ui: &mut Ui, band: &Band, width: f32, button: Option<&str>) 
     let row = if full {
         rect.center().y - 2.
     } else {
-        rect.top() + 34.
+        rect.top() + 26.
     };
     let (pressed, limit) = controls(ui, &p, band, rect, row, colours, button);
     if full {
@@ -163,41 +186,39 @@ fn controls(
     Colours { fill, ink }: Colours,
     button: Option<&str>,
 ) -> (bool, f32) {
-    let mut right = rect.right() - 16.;
+    let mut right = rect.right() - 12.;
     let mut pressed = false;
     if let Some(label) = button {
-        let area = Rect::from_min_max(pos2(right - 84., row - 17.), pos2(right, row + 17.));
-        pressed = ui
-            .put(
-                area,
-                egui::Button::new(egui::RichText::new(label).color(ink).size(13.))
-                    .fill(fill)
-                    .stroke(Stroke::new(2_f32, ink)),
-            )
-            .clicked();
+        let area = Rect::from_min_max(pos2(right - 66., row - 12.), pos2(right, row + 12.));
+        let response = ui.put(
+            area,
+            egui::Button::new(egui::RichText::new(label).color(ink))
+                .fill(fill)
+                .stroke(Stroke::new(1_f32, ink)),
+        );
+        pressed = response.clicked();
         right = area.left() - 12.;
     }
     if let Some(revision) = &band.revision {
-        let galley = p.layout_no_wrap(revision.clone(), FontId::monospace(13.), fill);
-        let chip = Rect::from_min_max(
-            pos2(right - galley.size().x - 16., row - 13.),
-            pos2(right, row + 13.),
+        let shown = p.text(
+            pos2(right, row),
+            Align2::RIGHT_CENTER,
+            revision,
+            FontId::monospace(12.),
+            ink,
         );
-        p.rect_filled(chip, 4, ink);
-        p.galley(chip.center() - galley.size() / 2., galley, fill);
-        right = chip.left() - 12.;
+        right = shown.left() - 12.;
     }
     (pressed, right)
 }
 
 fn state_tile(p: &egui::Painter, band: &Band, center: Pos2, size: f32, colours: Colours) {
-    let tile = Rect::from_center_size(center, vec2(size, size));
-    p.rect_filled(tile, 10, colours.ink);
-    let stroke = Stroke::new(2.4_f32, colours.fill);
+    let mark = Rect::from_center_size(center, vec2(size, size));
+    let stroke = Stroke::new(1.8_f32, colours.ink);
     if band.tone == Tone::Rose {
-        seismogram(p, tile.shrink(size * 0.19), stroke);
+        seismogram(p, mark, stroke);
     } else {
-        warning(p, tile.shrink(size * 0.17), stroke);
+        warning(p, mark, stroke);
     }
 }
 
@@ -206,9 +227,9 @@ fn time(p: &egui::Painter, band: &Band, x: f32, row: f32, full: bool, ink: Color
     let figure = band.time.as_deref().unwrap_or("–");
     let range = figure.starts_with('≈');
     let size = match (range, full) {
-        (true, true) => 40.,
-        (true, false) | (false, true) => 30.,
-        (false, false) => 24.,
+        (true, true) => 30.,
+        (true, false) | (false, true) => 25.,
+        (false, false) => 21.,
     };
     let shown = p.text(
         pos2(x, row - 7.),
@@ -218,7 +239,7 @@ fn time(p: &egui::Painter, band: &Band, x: f32, row: f32, full: bool, ink: Color
         ink,
     );
     let caption = p.text(
-        pos2(x, row + if full { 20. } else { 17. }),
+        pos2(x, row + if full { 16. } else { 14. }),
         Align2::LEFT_CENTER,
         band.time_caption,
         FontId::proportional(11.5),
@@ -240,15 +261,17 @@ fn strength(
     if let Some(range) = band.intensity
         && x + 160. <= limit
     {
-        let top = range.0.max(range.1);
-        for step in 0..8_u8 {
-            let h = 10. + f32::from(step) * 4.;
-            let bar =
-                Rect::from_min_size(pos2(x + f32::from(step) * 12., row + 18. - h), vec2(9., h));
-            let colour = if step + 2 <= top {
+        let (low, high) = (range.0.min(range.1), range.0.max(range.1));
+        for level in 1..=12_u8 {
+            let h = 5. + f32::from(level) * 2.3;
+            let x = x + f32::from(level - 1) * 8.;
+            let bar = Rect::from_min_size(pos2(x, row + 16. - h), vec2(6., h));
+            let colour = if level <= low {
                 ink
+            } else if level <= high {
+                ink.gamma_multiply(0.62)
             } else {
-                ink.gamma_multiply(0.22)
+                ink.gamma_multiply(0.20)
             };
             p.rect_filled(bar, 1, colour);
         }
@@ -259,23 +282,26 @@ fn strength(
                     pos2(x + 104., row - 6.),
                     Align2::LEFT_CENTER,
                     text,
-                    FontId::proportional(if full { 24. } else { 20. }),
+                    FontId::monospace(if full { 21. } else { 17. }),
                     ink,
                 )
                 .right();
         }
-        if full && let Some(shaking) = &band.shaking {
-            right = right.max(
-                p.text(
-                    pos2(x + 104., row + 16.),
-                    Align2::LEFT_CENTER,
-                    shaking,
-                    FontId::proportional(11.),
-                    ink,
-                )
-                .right(),
-            );
-        }
+        let caption = if full {
+            band.shaking.as_deref().unwrap_or("Intensity")
+        } else {
+            "Intensity"
+        };
+        right = right.max(
+            p.text(
+                pos2(x + 104., row + 14.),
+                Align2::LEFT_CENTER,
+                caption,
+                FontId::proportional(11.),
+                ink,
+            )
+            .right(),
+        );
         right
     } else if let Some(shaking) = &band.shaking
         && x + 120. <= limit
@@ -296,11 +322,13 @@ fn strength(
 fn paint_full(p: &egui::Painter, band: &Band, rect: Rect, row: f32, limit: f32, colours: Colours) {
     let Colours { ink, .. } = colours;
     let thin = Stroke::new(2_f32, ink);
-    let rule = Color32::from_black_alpha(64);
-    state_tile(p, band, pos2(rect.left() + 43., row), 54., colours);
-    let x = rect.left() + 82.;
+    let width = limit - rect.left();
+    let column = |fraction: f32| rect.left() + width * fraction;
+    let icon = |x: f32, size: f32| Rect::from_center_size(pos2(x, row), vec2(size, size));
+    state_tile(p, band, pos2(rect.left() + 27., row), 32., colours);
+    let title = rect.left() + 52.;
     p.text(
-        pos2(x, row - 12.),
+        pos2(title, row - 9.),
         Align2::LEFT_CENTER,
         band.title,
         FontId::proportional(18.),
@@ -308,55 +336,38 @@ fn paint_full(p: &egui::Painter, band: &Band, rect: Rect, row: f32, limit: f32, 
     );
     flask(
         p,
-        Rect::from_min_size(pos2(x, row + 7.), vec2(14., 14.)),
-        Stroke::new(1.6_f32, ink),
+        Rect::from_min_size(pos2(title, row + 7.), vec2(12., 12.)),
+        thin,
     );
     p.text(
-        pos2(x + 19., row + 14.),
+        pos2(title + 16., row + 13.),
         Align2::LEFT_CENTER,
         band.status,
         FontId::proportional(11.5),
         ink,
     );
-    let x = rect.left() + 300.;
-    divider(p, x, row, rule);
-    stopwatch(
-        p,
-        Rect::from_center_size(pos2(x + 37., row), vec2(30., 30.)),
-        thin,
+    let timing = column(0.24);
+    stopwatch(p, icon(timing, 24.), thin);
+    time(p, band, timing + 20., row, true, ink);
+    let shaking = column(0.48);
+    house(p, icon(shaking, 25.), thin);
+    strength(p, band, shaking + 23., row, column(0.73), true, ink);
+    let action = column(0.75);
+    drop_cover_hold(p, icon(action, 31.), thin);
+    p.text(
+        pos2(action + 23., row - 9.),
+        Align2::LEFT_CENTER,
+        band.action_lead,
+        FontId::proportional(12.),
+        ink,
     );
-    time(p, band, x + 62., row, true, ink);
-    let x = rect.left() + 580.;
-    divider(p, x, row, rule);
-    house(
-        p,
-        Rect::from_center_size(pos2(x + 39., row), vec2(34., 34.)),
-        thin,
+    p.text(
+        pos2(action + 23., row + 10.),
+        Align2::LEFT_CENTER,
+        band.action,
+        FontId::proportional(16.),
+        ink,
     );
-    strength(p, band, x + 66., row, rect.left() + 890., true, ink);
-    let x = rect.left() + 900.;
-    divider(p, x, row, rule);
-    drop_cover_hold(
-        p,
-        Rect::from_center_size(pos2(x + 44., row), vec2(44., 44.)),
-        Stroke::new(1.9_f32, ink),
-    );
-    if x + 76. + 200. <= limit {
-        p.text(
-            pos2(x + 76., row - 11.),
-            Align2::LEFT_CENTER,
-            band.action_lead,
-            FontId::proportional(12.),
-            ink,
-        );
-        p.text(
-            pos2(x + 76., row + 9.),
-            Align2::LEFT_CENTER,
-            band.action,
-            FontId::proportional(18.),
-            ink,
-        );
-    }
 }
 
 /// Two rows: time, strength and controls; then the label and the action.
@@ -369,10 +380,10 @@ fn paint_compact(
     colours: Colours,
 ) {
     let Colours { ink, .. } = colours;
-    state_tile(p, band, pos2(rect.left() + 38., row), 44., colours);
-    let after_time = time(p, band, rect.left() + 72., row, false, ink);
+    state_tile(p, band, pos2(rect.left() + 26., row), 30., colours);
+    let after_time = time(p, band, rect.left() + 54., row, false, ink);
     strength(p, band, after_time + 22., row, limit, false, ink);
-    let second = rect.top() + 84.;
+    let second = rect.bottom() - 20.;
     flask(
         p,
         Rect::from_min_size(pos2(rect.left() + 16., second - 7.), vec2(14., 14.)),
@@ -414,13 +425,6 @@ fn fuse(p: &egui::Painter, band: &Band, rect: Rect, ink: Color32) {
         );
         p.rect_filled(window, 0, ink);
     }
-}
-
-fn divider(p: &egui::Painter, x: f32, mid: f32, colour: Color32) {
-    p.line_segment(
-        [pos2(x, mid - 29.), pos2(x, mid + 29.)],
-        Stroke::new(2_f32, colour),
-    );
 }
 
 /// Maps a point on a 24-unit icon grid into `r`.

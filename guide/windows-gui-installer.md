@@ -225,7 +225,7 @@ The catalog pin comes from the staged manifest. A region switch brings over
 the verified replay and its station identities. **Change region…** also opens
 the picker from Watch **Details** and the analytical **Tools** menu.
 
-Keep the setup sheet above the map, at the upper right on wide windows. Keep one Watch card at the lower left. The map is useful immediately with either bundled replay. **Use offline replay** closes setup into a saved Map + alert start, or the user can choose a different start from **Startup layout…**. Station explorer and Network monitor use the same admitted region and source. [First-run and workspace rules](design-language.md#first-launch-and-startup-layout)
+Keep the setup sheet above the map, at the upper right on wide windows. The lower-left Watch card gives way to the top band during an active alert or preview. **Use map + alert now** saves the personal layout. **Set up monitoring…** lets the user select a startup region, review its feed, or explicitly open either bundled replay. Station explorer and Network monitor use the same admitted region and source. [First-run and workspace rules](design-language.md#first-launch-and-startup-layout)
 
 | Step | User-facing controls | Service and state checks |
 | --- | --- | --- |

@@ -7,11 +7,13 @@ The personal layout must work as a complete monitoring view. A person can remain
 On first launch, geography fills the client area. One card at the lower left identifies the source, the connection or alert state, and the **Details** command. A disconnected service reads **Alert status unavailable**. The card shows **Insufficient input** when the monitored routes have no current verified receipts.
 It shows **Policy unavailable** when a current applicable site policy result is missing.
 A recorded policy preview can show **Site evaluated below threshold** for the exact selected site,
-profile and replay cut.
+profile and replay cut. A current site alert or an explicit preview replaces the quiet card with a single full-width top band. Ending the alert or its preview restores the card. The band gives the admitted timing range, shaking evidence and decision revision when available. A sample carries its own label. Keep urgency colors on the band and use the window palette for the quiet state.
 
 ## First launch and startup layout
 
 The setup sheet opens over the real map, at the upper right. A personal user can choose **Use map + alert now** and finish in one click. For a different layout, select a row, choose **Continue**, review the arrangement and choose **Save and open**.
+
+**Set up monitoring…** opens the regional feed, private location, display preview and status settings. The step name and position share one line. Keep the footer visible above the map card on compact windows. Use standard window controls, a single accent-filled primary action and aligned property rows. Provider terms, metadata, attribution and a copyable address belong beside the feed. The feed preference and the current receipt state are separate values.
 
 ![Native first launch at 640 × 420. The three starting layouts sit above the separate alert card.](images/first-launch.png)
 
@@ -75,6 +77,8 @@ Station marks retain their screen size as the map zooms. Hover opens a short, ge
 Order named vertical, north and east components consistently. Preserve numbered and nonstandard channel identities. Min/max envelopes keep the extremes of the returned raw counts. A reduced envelope fills its original, equal-time bins up to each reported gap. Earlier payloads without bin geometry retain their timestamped extrema. Use a continuous stroke only across observed coverage. A gap breaks the trace. The cursor is a thin warm line. Independent lane scales carry numerical bounds and units. Amplitude ranges sit in each channel header, outside its sample area. A station column has a geographic locator, common UTC limits, and its own gutter. Pagination appears when the next group of stations is available. Each view identifies its time basis. Sample UTC, replay elapsed time and host receipt time must remain distinguishable.
 
 Alert severity, revisions, cancellation, expiry, and feed degradation carry text as well as color. Catalog origins use their own mark and authority label. The Alerts workspace offers an isolated display preview for issue, update, cancellation, expiry and disconnection. Live-shadow views identify unqualified clocks. Where delivery or a result is unavailable, the corresponding surface remains reachable and explains its state in one line.
+
+![Native display test at 640 × 420. The top band identifies a simulated alert and its timing and intensity ranges.](images/watch-alert-preview.png)
 
 ## Controls and typography
 

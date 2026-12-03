@@ -775,10 +775,7 @@ impl Console {
         let home = setup.current();
         let site_ui = site_ui::State::with_watch_preference(setup.watch_site_path());
         // Live data is on unless the user turned it off (ADR-0115).
-        let live_wanted = setup
-            .live_data_path()
-            .and_then(|path| setup::load_preference::<feeds::Choice>(&path).ok())
-            .is_none_or(|choice| choice.connect);
+        let live_wanted = feeds::Choice::load(setup.live_data_path().as_deref());
         let regions = region_ui::RegionUi::load(
             &std::env::args().skip(1).collect::<Vec<_>>(),
             setup.region_preference_path(),
@@ -1294,13 +1291,18 @@ impl Console {
         if self.regions.is_open() {
             return;
         }
-        if self.guide.is_open()
-            && !self.setup.is_open()
-            && !self.location.is_open()
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.guide.close();
-            ctx.request_repaint();
+        if self.location.is_open() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.location.close();
+                ctx.request_repaint();
+            }
+            return;
+        }
+        if self.guide.is_open() && !self.setup.is_open() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.guide.close();
+                ctx.request_repaint();
+            }
             return;
         }
         if self.setup.is_open() {

@@ -79,6 +79,21 @@ pub(crate) struct Choice {
 }
 
 impl Choice {
+    pub(crate) fn load(path: Option<&std::path::Path>) -> std::io::Result<bool> {
+        let Some(path) = path else {
+            return Ok(true);
+        };
+        match crate::setup::load_preference::<Self>(path) {
+            Ok(choice) if choice.schema_version == 1 => Ok(choice.connect),
+            Ok(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Unknown live-data preference version",
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) const fn new(connect: bool) -> Self {
         Self {
             schema_version: 1,
@@ -111,6 +126,20 @@ mod tests {
                 .and_then(|feed| feed.credit)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn only_an_absent_preference_uses_the_default() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("live-data.json");
+        assert!(Choice::load(Some(&path))?);
+        crate::setup::save_preference(&path, &Choice::new(false))?;
+        assert!(!Choice::load(Some(&path))?);
+        for invalid in [r#"{"schema_version":2,"connect":true}"#, ""] {
+            std::fs::write(&path, invalid)?;
+            assert!(Choice::load(Some(&path)).is_err());
+        }
+        Ok(())
     }
 
     #[test]
