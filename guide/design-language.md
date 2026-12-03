@@ -66,6 +66,7 @@ A published regular grid draws **one value per native cell**. Missing or unsuppo
 | Partial or missing | A half fill identifies partial coverage. An interior horizontal bar identifies a known gap on every offered component. Missing viewport information remains unknown. |
 | Stale receipt | Small clock beside the station. This uses acquisition freshness and remains independent of sample coverage. |
 | Selection | Four open corner brackets. Preserve the mark and its data state inside them. |
+| Saved location | Cased circular pin and a separate label on the active palette's map background color. The label shifts left near the right edge. |
 | External origin | Hollow diamond with a centre dot and the catalog authority. |
 | Local source and observed motion | Use a source target for the published origin and a station-anchored measurement mark for observed motion. Show quantity, units, time and source on inspection. |
 

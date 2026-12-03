@@ -224,18 +224,46 @@ fn paint_my_location(
             Stroke::new(1.0_f32, accent.gamma_multiply(0.6)),
         );
     }
-    p.circle(at, 8.0, Color32::WHITE, Stroke::new(2.0_f32, accent));
+    Some(paint_location_badge(p, at, frame, accent))
+}
+
+fn paint_location_badge(p: &egui::Painter, at: Pos2, frame: Rect, accent: Color32) -> Rect {
+    const CASING_RADIUS: f32 = 10.0;
+    const LABEL_GAP: f32 = 8.0;
+
+    let surface = theme::paint(neutral::CANVAS);
+    let ink = theme::paint(neutral::TEXT_PRIMARY);
+    p.circle_filled(at, CASING_RADIUS, surface);
+    p.circle_stroke(at, 8.0, Stroke::new(2.0_f32, accent));
     p.circle_filled(at, 3.5, accent);
-    let galley = p.layout_no_wrap(
-        "Your location".to_owned(),
-        FontId::proportional(12.0),
-        theme::paint(neutral::TEXT_PRIMARY),
+    let marker = Rect::from_center_size(at, vec2(2.0 * CASING_RADIUS, 2.0 * CASING_RADIUS));
+    let galley = p.layout_no_wrap("Your location".to_owned(), FontId::proportional(12.0), ink);
+    let padding = vec2(5.0, 3.0);
+    let size = galley.size() + 2.0 * padding;
+    if size.y > frame.height() {
+        return marker;
+    }
+
+    let right = marker.right() + LABEL_GAP;
+    let left = marker.left() - LABEL_GAP - size.x;
+    let x = if right + size.x <= frame.right() {
+        right
+    } else if left >= frame.left() {
+        left
+    } else {
+        return marker;
+    };
+    let y = (at.y - size.y / 2.0).clamp(frame.top(), frame.bottom() - size.y);
+    let label = Rect::from_min_size(pos2(x, y), size);
+    p.rect(
+        label,
+        3,
+        surface,
+        Stroke::new(1.0_f32, theme::paint(neutral::BORDER_STRONG)),
+        egui::StrokeKind::Inside,
     );
-    let text_at = at + vec2(12.0, -galley.size().y / 2.0);
-    let label = Rect::from_min_size(text_at, galley.size()).expand(3.0);
-    p.rect_filled(label, 3, Color32::from_white_alpha(215));
-    p.galley(text_at, galley, Color32::PLACEHOLDER);
-    Some(label.union(Rect::from_center_size(at, vec2(18.0, 18.0))))
+    p.galley(label.min + padding, galley, ink);
+    label.union(marker)
 }
 
 fn screen(tx: DisplayTransform, location: &eew_products::geometry::GeoPoint) -> Pos2 {
@@ -2527,6 +2555,9 @@ impl Console {
             );
             reserved.push(Rect::from_center_size(*at, vec2(15., 15.)));
         }
+        if marks_location && let Some(site) = self.my_location() {
+            reserved.extend(paint_my_location(&p, tx, site, frame));
+        }
         for (s, at) in &points {
             station_label(
                 &p,
@@ -2539,9 +2570,6 @@ impl Console {
         }
         if !watch && let Some(bar) = scene::scale_bar(&self.projected, self.map_camera.as_ref()) {
             reserved.push(panels::scale_label(&p, &bar));
-        }
-        if marks_location && let Some(site) = self.my_location() {
-            reserved.extend(paint_my_location(&p, tx, site, frame));
         }
         if show_context {
             self.atlas.labels(&p, tx, dark, &mut reserved);
@@ -2810,6 +2838,61 @@ mod tests {
         let mut workspace = Workspace::default();
         workspace.apply_startup_layout(crate::setup::StartupLayout::default());
         assert!(workspace.watch_stations && workspace.watch_science);
+    }
+
+    #[test]
+    fn saved_location_badge_has_contrast_and_clear_space_in_both_palettes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use eew_viz::color::{Rgb, contrast_ratio};
+        use egui::epaint::Shape;
+
+        let rgb = |color: Color32| Rgb::new(color.r(), color.g(), color.b());
+        let frame = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 180.0));
+        let ctx = egui::Context::default();
+        for night in [false, true] {
+            for (at, right) in [(pos2(160.0, 90.0), true), (pos2(305.0, 6.0), false)] {
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(frame),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        theme::select_palette(night);
+                        let painter = ctx.layer_painter(egui::LayerId::background());
+                        paint_location_badge(&painter, at, frame, theme::paint(neutral::ACCENT));
+                        theme::select_palette(false);
+                    },
+                );
+                let mut shapes = output.shapes.iter().map(|clipped| &clipped.shape);
+                let Some(Shape::Circle(casing)) =
+                    shapes.find(|shape| matches!(shape, Shape::Circle(_)))
+                else {
+                    return Err("location marker casing is missing".into());
+                };
+                let Some(Shape::Circle(ring)) = shapes.next() else {
+                    return Err("location marker ring is missing".into());
+                };
+                let Some(Shape::Rect(label)) = shapes.find(|shape| matches!(shape, Shape::Rect(_)))
+                else {
+                    return Err("location label surface is missing".into());
+                };
+                let Some(Shape::Text(text)) = shapes.next() else {
+                    return Err("location label text is missing".into());
+                };
+                assert_eq!(text.galley.job.text, "Your location");
+                assert_eq!(label.fill.a(), 255);
+                assert!(contrast_ratio(rgb(text.fallback_color), rgb(label.fill)) >= 4.5);
+                assert!(contrast_ratio(rgb(ring.stroke.color), rgb(casing.fill)) >= 3.0);
+                let gap = if right {
+                    label.rect.left() - (at.x + casing.radius)
+                } else {
+                    at.x - casing.radius - label.rect.right()
+                };
+                assert!(gap >= 8.0);
+                assert!(frame.contains_rect(label.rect));
+            }
+        }
+        Ok(())
     }
 
     #[test]
