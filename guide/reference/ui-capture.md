@@ -93,3 +93,8 @@ qualified warning lead remain unavailable.
 > [!CAUTION]
 > Private-site captures may contain location and decision details. Use authored
 > sites and decisions when sharing these captures.
+
+
+## Compare terrain filters
+
+`SHAKEMON_TERRAIN_FILTER` accepts `cubic` (the default), `ewa`, `linear` or `nearest`. Set it in the process environment before starting the native console. For matched captures keep the recording, viewport, DPI and camera fixed. The EWA option uses a two-lobe Jinc-windowed radial kernel on the projected pixel footprint. Reduced relief levels are area-filtered. The setting affects the relief pass only. [Geographic coverage and sources](../../assets/map-context/operator/README.md)

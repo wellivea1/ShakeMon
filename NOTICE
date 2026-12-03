@@ -146,6 +146,28 @@ https://pubs.usgs.gov/publication/70191692 and
 https://github.com/mhearne-usgs/shakemap/blob/24eb3ff3274a475f4189160a3eb37b90114770ed/LICENSE.md.
 
 The offline operator atlas uses Natural Earth, U.S. Census Bureau TIGER/Line,
-USGS GNIS and USGS 3DEP geography. See assets/map-context/operator/README.md.
+USGS GNIS and multidirectional hillshade from the USGS 3D Elevation Program.
+Mapzen Terrain Tiles were accessed on December 3, 2026. United States 3DEP
+and global GMTED2010 and SRTM terrain data courtesy of the U.S. Geological
+Survey. ETOPO1 terrain data from NOAA. European terrain uses Copernicus
+EU-DEM data and information funded by the European Union, Austrian open
+government DGM data and UK Environment Agency copyright and database right
+2015. Mexican relief data from INEGI, 2016. The distributed relief is a
+reshaded and resampled derivative. Data source and license notices:
+https://registry.opendata.aws/terrain-tiles/
+https://github.com/tilezen/joerd/blob/master/docs/attribution.md
+
+Regional permanent-water geometry is adapted from ESA WorldCover 10 m 2021
+v200, https://doi.org/10.5281/zenodo.7254221 (CC BY 4.0).
+© ESA WorldCover project 2021 / Contains modified Copernicus Sentinel data
+(2021) processed by ESA WorldCover consortium. ShakeMon sampled the water
+class at regional display scales and traced, simplified and triangulated
+its boundaries. https://creativecommons.org/licenses/by/4.0/
+Ogasawara shorelines adapted from Japan MLIT National Land Numerical
+Information, Administrative Areas (Tokyo, January 1, 2026), CC BY 4.0.
+The island geometry was transformed, clipped, dissolved and triangulated.
+https://nlftp.mlit.go.jp/ksj/gml/datalist/KsjTmplt-N03-2026.html
+Source bounds and reproduction instructions: assets/map-context/operator/README.md.
+
 ShakeMon brand and control artwork is vector-authored. The outlined wordmark
 uses the bundled Inter font under apps/eew-console/assets/fonts/Inter-OFL.txt.

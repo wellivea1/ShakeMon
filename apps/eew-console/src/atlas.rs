@@ -1,26 +1,20 @@
 //! Offline cartography. Terrain texels, road paths, labels and scientific marks
 //! share a geographic transform. Only visible texture tiles reach the GPU.
+mod gpu;
+mod raster;
+mod surface;
 use eew_viz::camera::DisplayTransform;
 use egui::{Color32, FontId, Painter, Pos2, Rect, Stroke, TextureHandle, pos2, vec2};
+use raster::{SPECS, Sheet};
 use serde::Deserialize;
-use std::{collections::VecDeque, io::Cursor, sync::mpsc};
+use std::{collections::VecDeque, sync::mpsc};
 
 const TILE: usize = 512;
 const MAX_RESIDENT: usize = 48;
-const UV: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
 type Bounds = [f64; 4];
 const WORLD: Bounds = [-180., -90., 180., 90.];
 const WEST: Bounds = [-125., 31., -112., 43.];
-const JAPAN: Bounds = [122., 23., 150., 47.];
 const BAY: Bounds = [-119.3, 33.1, -117.3, 34.55];
-const BASE: &str = env!("CARGO_PKG_NAME");
-struct Sheet {
-    id: u8,
-    bounds: Bounds,
-    width: usize,
-    height: usize,
-    indices: Vec<u8>,
-}
 struct Road {
     bounds: Bounds,
     points: Vec<[f64; 2]>,
@@ -40,15 +34,24 @@ struct Vectors {
 enum Loaded {
     Terrain(Sheet),
     Lines(Vectors),
+    Water(surface::Surfaces),
     Error(String),
 }
+enum Texture {
+    Egui(TextureHandle),
+    Native(wgpu::BindGroup),
+}
 struct Resident {
-    key: (u8, usize, usize, bool),
-    texture: TextureHandle,
+    key: (usize, usize, usize, usize, bool, bool),
+    texture: Texture,
 }
 
 pub(super) struct Atlas {
     pending: mpsc::Receiver<Loaded>,
+    request: mpsc::Sender<usize>,
+    requested: Vec<bool>,
+    surfaces: Option<surface::Surfaces>,
+    gpu: Option<gpu::Gpu>,
     sheets: Vec<Sheet>,
     vectors: Option<Vectors>,
     textures: VecDeque<Resident>,
@@ -71,29 +74,11 @@ fn intersects(a: Bounds, b: Bounds) -> bool {
     a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
 }
 
-fn decode(id: u8, bounds: Bounds, bytes: &[u8]) -> Result<Sheet, String> {
-    let mut reader = png::Decoder::new(Cursor::new(bytes))
-        .read_info()
-        .map_err(|e| e.to_string())?;
-    let info = reader.info();
-    if info.color_type != png::ColorType::Grayscale
-        || info.bit_depth != png::BitDepth::Eight
-        || info.width > 8192
-        || info.height > 4096
-    {
-        return Err("Unsupported terrain texture".into());
-    }
-    let width = info.width as usize;
-    let height = info.height as usize;
-    let mut indices = vec![0; width * height];
-    reader.next_frame(&mut indices).map_err(|e| e.to_string())?;
-    Ok(Sheet {
-        id,
-        bounds,
-        width,
-        height,
-        indices,
-    })
+/// Once one source pixel spans many display pixels its shade yields to the
+/// paper base. Water, roads, stations and observations retain their geometry.
+fn relief_weight(physical_pixels_per_source_sample: f32) -> f32 {
+    let t = ((physical_pixels_per_source_sample - 3.) / 11.).clamp(0., 1.);
+    1. - t * t * (3. - 2. * t)
 }
 
 #[derive(Deserialize)]
@@ -177,76 +162,94 @@ fn vectors() -> Result<Vectors, String> {
     Ok(Vectors { roads, places })
 }
 
+pub(super) fn credits(ui: &mut egui::Ui) {
+    ui.hyperlink_to(
+        "Natural Earth land and lakes",
+        "https://www.naturalearthdata.com/about/terms-of-use/",
+    );
+    ui.hyperlink_to(
+        "Mapzen terrain and provider credits",
+        "https://github.com/tilezen/joerd/blob/master/docs/attribution.md",
+    );
+    ui.label("USGS 3DEP and GNIS · U.S. Census TIGER/Line");
+    ui.hyperlink_to(
+        "Ogasawara shoreline · Japan MLIT · CC BY 4.0",
+        "https://nlftp.mlit.go.jp/ksj/gml/datalist/KsjTmplt-N03-2026.html",
+    );
+    ui.label(
+        "Regional water derived from ESA WorldCover 2021 and modified Copernicus Sentinel data.",
+    );
+    ui.hyperlink_to(
+        "ESA WorldCover 2021 v200 · CC BY 4.0",
+        "https://doi.org/10.5281/zenodo.7254221",
+    );
+}
+
 impl Atlas {
     pub(super) fn start(ctx: &egui::Context) -> Self {
         let (out, pending) = mpsc::channel();
+        let (request, regions) = mpsc::channel();
         let ctx = ctx.clone();
+        let run = move |event| {
+            let ok = out.send(event).is_ok();
+            ctx.request_repaint();
+            ok
+        };
+        let load = run.clone();
         std::thread::spawn(move || {
-            let send = |event| {
-                if out.send(event).is_err() {
-                    return false;
-                }
-                ctx.request_repaint();
-                true
-            };
-            let sheets: &[(u8, Bounds, &[u8])] = &[
-                (
-                    0,
-                    WORLD,
-                    include_bytes!("../../../assets/map-context/operator/overview.png"),
-                ),
-                (
-                    4,
-                    BAY,
-                    include_bytes!("../../../assets/map-context/operator/south-bay.png"),
-                ),
-                (
-                    2,
-                    WEST,
-                    include_bytes!("../../../assets/map-context/operator/western.png"),
-                ),
-                (
-                    3,
-                    JAPAN,
-                    include_bytes!("../../../assets/map-context/operator/japan.png"),
-                ),
-                (
-                    1,
-                    WORLD,
-                    include_bytes!("../../../assets/map-context/operator/world.png"),
-                ),
-            ];
-            for &(id, bounds, bytes) in sheets {
-                if !send(decode(id, bounds, bytes).map_or_else(Loaded::Error, Loaded::Terrain)) {
+            for id in [0, 1] {
+                if !load(Sheet::decode(id).map_or_else(Loaded::Error, Loaded::Terrain)) {
                     return;
                 }
-                if id == 0 && !send(vectors().map_or_else(Loaded::Error, Loaded::Lines)) {
+            }
+            for id in regions {
+                if !load(Sheet::decode(id).map_or_else(Loaded::Error, Loaded::Terrain)) {
                     return;
                 }
             }
         });
+        std::thread::spawn(move || {
+            if run(vectors().map_or_else(Loaded::Error, Loaded::Lines)) {
+                run(surface::Surfaces::load().map_or_else(Loaded::Error, Loaded::Water));
+            }
+        });
+        let mut requested = vec![false; SPECS.len()];
+        requested[..2].fill(true);
         Self {
             pending,
+            request,
+            requested,
             sheets: Vec::new(),
             vectors: None,
+            surfaces: None,
+            gpu: None,
             textures: VecDeque::new(),
             error: None,
         }
     }
+
+    pub(super) fn enable_gpu(&mut self, state: &eframe::egui_wgpu::RenderState) {
+        self.gpu = Some(gpu::Gpu::new(state));
+    }
+
     pub(super) fn poll(&mut self) {
         while let Ok(layer) = self.pending.try_recv() {
             match layer {
-                Loaded::Terrain(sheet) => {
-                    self.sheets.push(sheet);
+                Loaded::Terrain(s) => {
+                    self.sheets.push(s);
                     self.sheets.sort_by_key(|s| s.id);
                 }
                 Loaded::Lines(v) => self.vectors = Some(v),
+                Loaded::Water(w) => self.surfaces = Some(w),
                 Loaded::Error(e) => self.error = Some(e),
             }
         }
     }
     pub(super) fn settled(&self) -> bool {
-        self.sheets.len() == 5 && self.vectors.is_some() || self.error.is_some()
+        (self.sheets.len() == self.requested.iter().filter(|r| **r).count()
+            && self.vectors.is_some()
+            && self.surfaces.is_some())
+            || self.error.is_some()
     }
     pub(super) fn ready(&self) -> bool {
         !self.sheets.is_empty()
@@ -255,86 +258,144 @@ impl Atlas {
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "Bundled raster dimensions and clamped opacity are converted to display pixels and 8-bit color."
+        reason = "Bundled sheet dimensions, source tile indices, and clamped display opacity are bounded."
     )]
     pub(super) fn base(&mut self, p: &Painter, tx: DisplayTransform, dark: bool) {
         self.poll();
         let view = p.clip_rect();
         let geo = geographic_rect(tx, view);
-        let km = tx.kilometres_per_logical_pixel();
-        let palette = palette(dark);
-        p.rect_filled(view, 0., palette[0]);
+        let dpi = p.pixels_per_point();
+        let detailed = tx.kilometres_per_logical_pixel() / f64::from(dpi) <= 4.;
+        if detailed {
+            for (id, spec) in SPECS.iter().enumerate().skip(2) {
+                if !self.requested[id]
+                    && intersects(geo, spec.bounds)
+                    && self.request.send(id).is_ok()
+                {
+                    self.requested[id] = true;
+                }
+            }
+        }
+        let vector = detailed && self.surfaces.is_some();
+        let indexed = raster::colours(dark, true, vector);
+        let shade = raster::colours(dark, false, true);
+        let water = raster::colours(dark, true, false)[0];
+        p.rect_filled(view, 0., water);
+        if vector {
+            let earth = rect(tx, WORLD).intersect(view);
+            if earth.is_positive() {
+                p.rect_filled(earth, 0., shade[0]);
+            }
+        }
+        let world_loaded = self.sheets.iter().any(|s| s.id == 1);
         for sheet in &self.sheets {
-            if !intersects(geo, sheet.bounds)
-                || (sheet.id == 1 && km > 10.)
-                || (sheet.id == 4 && km >= 0.42)
-            {
+            if (sheet.id == 0 && world_loaded) || (sheet.id >= 2 && !vector) {
                 continue;
             }
-            let bounds = rect(tx, sheet.bounds);
-            if bounds.width() < 1. || bounds.height() < 1. {
+            let spec = &SPECS[sheet.id];
+            if !intersects(geo, spec.bounds) {
                 continue;
             }
-            let scale = vec2(
-                bounds.width() / sheet.width as f32,
-                bounds.height() / sheet.height as f32,
-            );
+            let bounds = rect(tx, spec.bounds);
             let visible = view.intersect(bounds);
             if !visible.is_positive() {
                 continue;
             }
-            let to_tile = |v: f32, origin: f32, scale: f32, limit: usize| -> usize {
-                (((v - origin) / scale / TILE as f32).floor().max(0.) as usize).min(limit - 1)
+            // The Terrarium sheets have full coverage. Omit hidden global
+            // terrain only inside their feathered geographic boundary.
+            if sheet.id < 2
+                && vector
+                && self.sheets.iter().any(|s| {
+                    if !(2..=6).contains(&s.id) {
+                        return false;
+                    }
+                    let region = &SPECS[s.id];
+                    let r = rect(tx, region.bounds);
+                    r.shrink2(vec2(
+                        r.width() / region.size[0] as f32 * 25.,
+                        r.height() / region.size[1] as f32 * 25.,
+                    ))
+                    .contains_rect(view)
+                })
+            {
+                continue;
+            }
+            let native = (bounds.width() / spec.size[0] as f32)
+                .max(bounds.height() / spec.size[1] as f32)
+                * dpi;
+            let weight = if vector { relief_weight(native) } else { 1. };
+            if weight <= 0. {
+                continue;
+            }
+            let level = sheet.level(bounds, dpi);
+            let l = sheet.levels[level];
+            let scale = vec2(
+                bounds.width() / l.width as f32,
+                bounds.height() / l.height as f32,
+            );
+            let tile_at = |v: f32, origin: f32, step: f32, count: usize| {
+                (((v - origin) / (step * TILE as f32)).floor().max(0.) as usize)
+                    .min(count.div_ceil(TILE) - 1)
             };
-            let nx = sheet.width.div_ceil(TILE);
-            let ny = sheet.height.div_ceil(TILE);
-            let left = to_tile(visible.left(), bounds.left(), scale.x, nx).min(nx - 1);
-            let right = to_tile(visible.right(), bounds.left(), scale.x, nx).min(nx - 1);
-            let top = to_tile(visible.top(), bounds.top(), scale.y, ny).min(ny - 1);
-            let bottom = to_tile(visible.bottom(), bounds.top(), scale.y, ny).min(ny - 1);
+            let left = tile_at(visible.left(), bounds.left(), scale.x, l.width);
+            let right = tile_at(visible.right(), bounds.left(), scale.x, l.width);
+            let top = tile_at(visible.top(), bounds.top(), scale.y, l.height);
+            let bottom = tile_at(visible.bottom(), bounds.top(), scale.y, l.height);
+            let mut gpu_tiles = Vec::new();
             for y in top..=bottom {
                 for x in left..=right {
-                    let key = (sheet.id, x, y, dark);
-                    let index = self.textures.iter().position(|r| r.key == key);
-                    let tile = if let Some(resident) = index.and_then(|i| self.textures.remove(i)) {
-                        resident
-                    } else {
-                        let image = sheet.tile(x, y, &palette);
-                        Resident {
-                            key,
-                            texture: p.ctx().load_texture(
-                                format!("{BASE}/terrain/{key:?}"),
+                    let key = (sheet.id, level, x, y, dark, vector && sheet.id < 2);
+                    let cached = self
+                        .textures
+                        .iter()
+                        .position(|t| t.key == key)
+                        .and_then(|i| self.textures.remove(i));
+                    let tile = cached.unwrap_or_else(|| {
+                        let image =
+                            sheet.tile(level, x, y, if sheet.id < 2 { &indexed } else { &shade });
+                        let texture = match &self.gpu {
+                            Some(gpu) => Texture::Native(gpu.upload(&image)),
+                            None => Texture::Egui(p.ctx().load_texture(
+                                format!("terrain/{key:?}"),
                                 image,
                                 egui::TextureOptions::LINEAR,
-                            ),
-                        }
+                            )),
+                        };
+                        Resident { key, texture }
+                    });
+                    let w = (l.width - x * TILE).min(TILE);
+                    let h = (l.height - y * TILE).min(TILE);
+                    let point = |i: usize, j: usize| {
+                        bounds.min + vec2(i as f32 * scale.x, j as f32 * scale.y)
                     };
-                    let w = (sheet.width - x * TILE).min(TILE);
-                    let h = (sheet.height - y * TILE).min(TILE);
-                    let a =
-                        bounds.min + vec2((x * TILE) as f32 * scale.x, (y * TILE) as f32 * scale.y);
-                    let b = bounds.min
-                        + vec2(
-                            (x * TILE + w) as f32 * scale.x,
-                            (y * TILE + h) as f32 * scale.y,
-                        );
-                    let mix = if sheet.id == 4 {
-                        ((0.42 - km) / 0.20).clamp(0., 1.)
-                    } else {
-                        1.
-                    };
-                    p.image(
-                        tile.texture.id(),
-                        Rect::from_min_max(a, b),
-                        UV,
-                        Color32::from_white_alpha((mix * 255.).round() as u8),
+                    let r = Rect::from_min_max(
+                        point(x * TILE, y * TILE),
+                        point(x * TILE + w, y * TILE + h),
                     );
+                    let uv = raster::uv(w, h);
+                    match &tile.texture {
+                        Texture::Native(group) => gpu_tiles.push((r, uv, group.clone())),
+                        Texture::Egui(texture) => {
+                            p.image(
+                                texture.id(),
+                                r,
+                                uv,
+                                Color32::from_white_alpha((weight * 255.).round() as u8),
+                            );
+                        }
+                    }
                     self.textures.push_back(tile);
                     if self.textures.len() > MAX_RESIDENT {
                         self.textures.pop_front();
                     }
                 }
             }
+            if let Some(gpu) = &self.gpu {
+                gpu.draw(p, gpu_tiles, weight, vector);
+            }
+        }
+        if vector && let Some(surfaces) = &self.surfaces {
+            surfaces.paint(p, tx, dark, water);
         }
     }
 
@@ -445,107 +506,22 @@ impl Atlas {
     }
 }
 
-impl Sheet {
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "A tile edge distance of at most 32 texels becomes a display alpha."
-    )]
-    fn tile(&self, x: usize, y: usize, palette: &[Color32; 256]) -> egui::ColorImage {
-        let left = x * TILE;
-        let top = y * TILE;
-        let w = (self.width - left).min(TILE);
-        let h = (self.height - top).min(TILE);
-        let mut pixels = Vec::with_capacity(w * h);
-        for yy in top..top + h {
-            for xx in left..left + w {
-                let color = palette[usize::from(self.indices[yy * self.width + xx])];
-                let edge = xx
-                    .min(self.width - 1 - xx)
-                    .min(yy.min(self.height - 1 - yy));
-                pixels.push(if self.id >= 2 && edge < 32 {
-                    color.gamma_multiply(edge as f32 / 32.)
-                } else {
-                    color
-                });
-            }
-        }
-        egui::ColorImage::new([w, h], pixels)
-    }
-}
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "The 256-entry palette maps bounded terrain shades to 8-bit color components."
-)]
-fn palette(dark: bool) -> [Color32; 256] {
-    let roles = if dark {
-        [[25, 43, 49], [51, 68, 69], [43, 66, 57], [62, 72, 70]]
-    } else {
-        [
-            [100, 150, 162],
-            [235, 234, 222],
-            [203, 215, 190],
-            [220, 220, 208],
-        ]
-    };
-    std::array::from_fn(|v| {
-        let (role, shade) = if v == 0 {
-            (0, 0)
-        } else {
-            (1 + ((v - 1) / 80).min(2), ((v - 1) % 80) as u8)
-        };
-        let scale = if dark { 0.56 } else { 0.88 };
-        let amount = (f32::from(shade) * scale) as u8;
-        let [r, g, b]: [u8; 3] = roles[role];
-        Color32::from_rgb(
-            r.saturating_sub(amount),
-            g.saturating_sub(amount),
-            b.saturating_sub(amount),
-        )
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn texture_tile_edges_preserve_interior_cartography_in_both_palettes() {
-        let sheet = Sheet {
-            id: 4,
-            bounds: BAY,
-            width: 1024,
-            height: 128,
-            indices: vec![20; 1024 * 128],
-        };
-        for dark in [false, true] {
-            let colors = palette(dark);
-            let left = sheet.tile(0, 0, &colors);
-            let right = sheet.tile(1, 0, &colors);
-            assert_eq!(left[(511, 64)], colors[20]);
-            assert_eq!(right[(0, 64)], colors[20]);
-            assert_eq!(left[(0, 64)].a(), 0);
-        }
+    fn terrain_yields_only_after_native_detail_is_exhausted() {
+        assert_eq!(relief_weight(2.), 1.);
+        assert!(relief_weight(5.) > relief_weight(10.));
+        assert_eq!(relief_weight(15.), 0.);
     }
     #[test]
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss,
-        reason = "Known locations inside the bundled world raster are mapped to texel indices."
-    )]
-    fn land_and_ocean_use_real_geography_before_any_products_arrive() {
-        let world = decode(
-            0,
-            WORLD,
-            include_bytes!("../../../assets/map-context/operator/overview.png"),
-        )
-        .unwrap();
-        let value = |lon: f64, lat: f64| {
-            let x = ((lon + 180.) / 360. * world.width as f64) as usize;
-            let y = ((90. - lat) / 180. * world.height as f64) as usize;
-            world.indices[y * world.width + x]
-        };
-        assert_eq!(value(-130., 34.), 0);
-        assert!(value(-105., 40.) > 0);
+    fn overview_distinguishes_land_and_ocean() {
+        let map = Sheet::decode(0).expect("bundled overview");
+        let image = map.tile(0, 0, 0, &raster::colours(false, true, false));
+        let ocean = raster::colours(false, true, false)[0];
+        // Samples at 130 W, 34 N (Pacific) and 105 W, 40 N (Colorado).
+        assert_eq!(image[(142 + raster::GUTTER, 159 + raster::GUTTER)], ocean);
+        assert_ne!(image[(213 + raster::GUTTER, 142 + raster::GUTTER)], ocean);
     }
 }

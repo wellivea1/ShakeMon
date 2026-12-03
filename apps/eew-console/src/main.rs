@@ -119,11 +119,12 @@ fn main() -> eframe::Result<()> {
             let app: Box<dyn eframe::App> = if context_glyph_review {
                 Box::new(ContextGlyphReview::new(&cc.egui_ctx))
             } else {
-                Box::new(Console::new(
-                    &cc.egui_ctx,
-                    backend_endpoint()?,
-                    include_private_sites,
-                ))
+                let mut console =
+                    Console::new(&cc.egui_ctx, backend_endpoint()?, include_private_sites);
+                if let Some(state) = &cc.wgpu_render_state {
+                    console.atlas.enable_gpu(state);
+                }
+                Box::new(console)
             };
             Ok(app)
         }),

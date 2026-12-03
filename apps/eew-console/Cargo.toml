@@ -18,6 +18,8 @@ eframe = { version = "0.33", default-features = false, features = [
   "wgpu",
   "x11",
 ] }
+bytemuck = "1.25"
+flate2.workspace = true
 eew-domain.workspace = true
 eew-map-context.workspace = true
 eew-products.workspace = true

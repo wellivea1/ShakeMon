@@ -261,6 +261,10 @@ Current authored localhost validation covers ordinary station motion, an active 
 
 A verified personal-testing build can scope delivery to the in-app Watch card. Qualification for public warning distribution, physical devices and protective action is tracked separately. External warning delivery and automated protective action stay disabled. The experimental installer implements personal live setup once the supported profile and local decision path satisfy the checks above.
 
+### Verify the installed map
+
+Launch the packaged console with the network unavailable. Open both bundled regions and compare a regional and a local camera view at standard and high display scaling. Confirm a coastal harbor, a lake with islands and inland relief retain their geometry while panning and zooming. Switch to the night palette and open the station trace dock on the same recording. The intensity field must retain its original cells. **Map sources** in Watch details or the **Tools** menu identifies the geographic data. Record the exact payload size, renderer adapter and package digest with the installer test. [Atlas sources](../assets/map-context/operator/README.md) · [Capture and filter comparison](reference/ui-capture.md#compare-terrain-filters)
+
 ### Implementation handoff
 
 1. Package the existing console and daemon as one verified runtime pair. Implement the native installer states above and check install, repair, previous-version launch and removal as a standard user. Keep the two authored sessions available offline throughout setup and recovery.

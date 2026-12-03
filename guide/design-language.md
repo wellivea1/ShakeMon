@@ -48,7 +48,7 @@ Every expanded workspace offers a direct return to **Map + alert**. The workspac
 
 ## Cartography
 
-Terrain and water establish orientation. Roads, labels and scientific marks use the same latitude/longitude transform as the terrain. Global context loads offline. Finer western US, South Bay and Japan context appears within its documented extent. The opening South Bay view is a navigation default in the absence of published locations.
+Relief establishes orientation behind the scientific layers. The native map filters the geographic relief at the physical display resolution. At regional and closer zooms, shorelines, lakes and islands follow geographic polygons. Finer relief is packaged for the western US, Southern California and the South Bay, metropolitan and southeastern France, Japan and Ogasawara. Beyond useful source detail the relief contrast tapers. Roads, places, stations, native intensity cells and water stay registered to the same camera. The opening South Bay view is a navigation default in the absence of published locations. [Sources and resolution](../assets/map-context/operator/README.md)
 
 Paint terrain first, then the scientific surface, then geographic linework, source and station marks, and labels. Reserve screen space for selected marks before placing town names. The night palette changes terrain and label contrast while preserving each mark’s meaning. The analysis toolbar owns zoom, fit and layer controls. The map edge holds the distance scale and a key for the displayed field.
 

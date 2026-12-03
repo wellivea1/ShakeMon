@@ -1194,6 +1194,7 @@ impl Console {
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         let mut open_regions = false;
                         let tools = ui.menu_button("Tools", |ui| {
+                            ui.menu_button("Map sources", crate::atlas::credits);
                             if ui.button("Setup and status…").clicked() {
                                 self.guide.open_status();
                                 ui.close();
@@ -2157,6 +2158,7 @@ impl Console {
             theme::chip(ui, reason, theme::Tone::Warn);
         }
         ui.strong("Watch map");
+        egui::CollapsingHeader::new("Map sources").show(ui, crate::atlas::credits);
         ui.checkbox(&mut self.operator.watch_stations, "Stations and traces");
         ui.checkbox(
             &mut self.operator.watch_science,
