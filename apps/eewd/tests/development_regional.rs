@@ -9444,6 +9444,181 @@ async fn rolling_successors_pin_each_finished_run_and_keep_a_bounded_ring()
     Ok(())
 }
 
+/// ADR-0117 end to end: a serving, rolling daemon pins the registry's saved
+/// site into its run's site policy, and the run admits that policy, so the
+/// console is offered the site-decision view.
+#[tokio::test]
+async fn a_rolling_served_daemon_pins_the_saved_registry_site_into_its_run()
+-> Result<(), Box<dyn Error>> {
+    struct Daemon(std::process::Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _killed = self.0.kill();
+            let _waited = self.0.wait();
+        }
+    }
+    let write_selection =
+        |root: &Path, name: &str, document: &Value| -> Result<Value, Box<dyn Error>> {
+            let path = root.join(format!("{name}.json"));
+            let bytes = serde_json::to_vec(document)?;
+            fs::write(&path, &bytes)?;
+            Ok(
+                json!({"path": path, "sha256": format!("{:x}", Sha256::digest(&bytes)),
+            "authority": format!("authored.regional.{name}")}),
+            )
+        };
+
+    let root = TempDir::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let path = pooled_descriptor(
+        root.path(),
+        port,
+        port,
+        &["REG01", "REG02"],
+        &metadata("2000", "Authored rolling saved site"),
+    )?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    config["stations"]
+        .as_array_mut()
+        .ok_or("stations")?
+        .truncate(1);
+    config["connections"]
+        .as_array_mut()
+        .ok_or("connections")?
+        .truncate(1);
+    config["station_queue_capacity"] = json!(32);
+    config["verified_station_assembly"] = json!({"maximum_wait_nanos": 2_000_000_000_u64,
+        "release": "complete_triplet_or_deadline",
+        "triplets": [["FDSN:XF_REG01_00_H_H_Z", "FDSN:XF_REG01_00_H_H_N", "FDSN:XF_REG01_00_H_H_E"]]});
+    let mut grid = write_selection(
+        root.path(),
+        "grid",
+        &json!({"grid": {"grid_id": "host.test", "crs": "EPSG:4326", "rows": 3, "columns": 3,
+                "min_latitude_deg": 33.95, "max_latitude_deg": 34.05,
+                "min_longitude_deg": -118.05, "max_longitude_deg": -117.95},
+            "radius_km": 25.0, "decay_exponent": 1.0, "extrapolation_radius_km": 12.0,
+            "maximum_data_age_nanos": 60_000_000_000_u64}),
+    )?;
+    grid["maximum_cell_comparisons"] = json!(100_000);
+    config["verified_direct_motion"] = grid;
+    // The base policy evaluates an authored session-only site; the run must
+    // evaluate the saved one instead.
+    config["verified_observed_policy"] = host_policy::policy_selection(root.path())?;
+    fs::write(&path, serde_json::to_vec(&config)?)?;
+
+    let time = "2017-01-01T00:00:00Z";
+    let saved = json!({"schema_version": eew_protocol::MONITORED_SITE_STATE_SCHEMA,
+        "site_id": "site.local.00000000000000000001", "revision": 1, "label": "Saved test place",
+        "latitude_degrees": 34.0, "longitude_degrees": -118.0, "horizontal_uncertainty_metres": 0.0,
+        "location_source": "manual", "acquired_utc": time, "persistence": "local_file",
+        "privacy": "private_local_exact", "active": true, "created_utc": time, "updated_utc": time});
+    let registry = root.path().join("sites.json");
+    fs::write(
+        &registry,
+        serde_json::to_vec(
+            &json!({"schema_version": eew_backend::site::SITE_REGISTRY_SCHEMA,
+            "next_site_number": 2, "sites": [saved]}),
+        )?,
+    )?;
+    let rolling_root = root.path().join("rolling");
+    let rolling = root.path().join("rolling.json");
+    fs::write(
+        &rolling,
+        serde_json::to_vec(&json!({"root": rolling_root,
+            "public_source_terms": ["example-only-not-provider-permission"],
+            "retained_runs": 2, "maximum_runs": 1, "follow_saved_site": true}))?,
+    )?;
+    #[cfg(windows)]
+    let endpoint = format!(r"\\.\pipe\eewd-rolling-site-{}", std::process::id());
+    #[cfg(not(windows))]
+    let endpoint = root
+        .path()
+        .join("ipc")
+        .join("s.sock")
+        .to_string_lossy()
+        .into_owned();
+
+    // The peer accepts and negotiates, then holds the session open.
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        negotiate(&mut stream).await?;
+        let mut buffer = [0_u8; 256];
+        while stream.read(&mut buffer).await? > 0 {}
+        Ok::<_, PeerError>(())
+    });
+    let _daemon = Daemon(
+        std::process::Command::new(env!("CARGO_BIN_EXE_eewd"))
+            .arg("--serve")
+            .arg("--development-regional")
+            .arg(&path)
+            .arg("--regional-rolling")
+            .arg(&rolling)
+            .args([
+                "--regional-station-monitor",
+                "--regional-working-state",
+                "--regional-station-motion",
+            ])
+            .args(["--endpoint", &endpoint])
+            .arg("--site-registry")
+            .arg(&registry)
+            .stdout(fs::File::create(root.path().join("daemon.log"))?)
+            .stderr(fs::File::create(root.path().join("daemon.err"))?)
+            .spawn()?,
+    );
+    let connected = station_view::connect_local_monitor(&endpoint).await;
+    let (_stream, initial, _) = connected.map_err(|error| {
+        let log = fs::read_to_string(root.path().join("daemon.err")).unwrap_or_default();
+        format!(
+            "{error}; daemon stderr: {}",
+            log.chars()
+                .rev()
+                .take(1500)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect::<String>()
+        )
+    })?;
+    // The run admitted the pinned policy: the site-decision view is offered.
+    assert!(
+        initial
+            .capabilities
+            .product_schema_versions
+            .iter()
+            .any(|schema| schema == eew_backend::site::policy::current::SCHEMA),
+        "{:?}",
+        initial.capabilities.product_schema_versions
+    );
+
+    let rows: Vec<Value> = fs::read_to_string(rolling_root.join("rolling-ledger.jsonl"))?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let started = rows
+        .iter()
+        .find(|row| row["event"] == "run_started")
+        .ok_or("run started")?;
+    assert_eq!(started["site_policy"]["site"], "saved");
+    assert_eq!(
+        started["site_policy"]["site_id"],
+        "site.local.00000000000000000001"
+    );
+    assert_eq!(started["site_policy"]["revision"], 1);
+    let pinned: Value = serde_json::from_slice(&fs::read(
+        rolling_root
+            .join("runs")
+            .join("000000")
+            .join("observed-policy.json"),
+    )?)?;
+    assert_eq!(pinned["site"], saved);
+    let base: Value = serde_json::from_slice(&fs::read(root.path().join("policy.json"))?)?;
+    assert_eq!(pinned["policy"], base["policy"]);
+    drop(_daemon);
+    peer.abort();
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_served_console_follows_rolling_runs_to_a_fresh_epoch() -> Result<(), Box<dyn Error>> {
     use eew_backend::{DEFAULT_MAX_FRAME_BYTES, read_frame};
