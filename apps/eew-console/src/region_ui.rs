@@ -105,6 +105,23 @@ impl RegionUi {
         Some((&region.label, region.extent))
     }
 
+    /// Screenshots only: treat `id` as the saved choice, since a capture
+    /// never reads preferences.
+    pub(super) fn assume_saved(&mut self, id: &str) {
+        if let Some(index) = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.regions.iter().position(|region| region.id == id))
+        {
+            self.saved = Some(index);
+        }
+    }
+
+    /// The chosen region's catalog identity, which names its live feed.
+    pub(super) fn chosen_id(&self, backend: &BackendView) -> Option<&str> {
+        Some(&self.catalog.as_ref()?.regions[self.chosen(backend)?].id)
+    }
+
     /// West, south, east, north of the admitted region, for ranking nearby places.
     pub(super) fn current_extent(&self, backend: &BackendView) -> Option<[f64; 4]> {
         let index = self.current(backend)?;

@@ -366,6 +366,12 @@ impl Setup {
             .as_ref()
             .map(|path| path.with_file_name("watch-site.json"))
     }
+    /// The saved answer to "Connect to live data" (ADR-0115).
+    pub(super) fn live_data_path(&self) -> Option<PathBuf> {
+        self.path
+            .as_ref()
+            .map(|path| path.with_file_name("live-data.json"))
+    }
     pub(super) fn region_preference_path(&self) -> Option<PathBuf> {
         self.path
             .as_ref()

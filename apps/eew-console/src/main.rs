@@ -12,6 +12,7 @@ mod brand;
 mod client;
 mod context;
 mod event_view;
+mod feeds;
 mod field_ui;
 mod frame_report;
 mod glyphs;
@@ -773,6 +774,11 @@ impl Console {
         );
         let home = setup.current();
         let site_ui = site_ui::State::with_watch_preference(setup.watch_site_path());
+        // Live data is on unless the user turned it off (ADR-0115).
+        let live_wanted = setup
+            .live_data_path()
+            .and_then(|path| setup::load_preference::<feeds::Choice>(&path).ok())
+            .is_none_or(|choice| choice.connect);
         let regions = region_ui::RegionUi::load(
             &std::env::args().skip(1).collect::<Vec<_>>(),
             setup.region_preference_path(),
@@ -837,7 +843,7 @@ impl Console {
             gazetteer: None,
             location_retry: None,
             location_session_only: false,
-            guide: setup_guide::Guide::default(),
+            guide: setup_guide::Guide::with_live_wanted(live_wanted),
             demo_restart: None,
             archive_inspector: archive_inspector::Inspector::default(),
         }
@@ -1624,6 +1630,14 @@ impl eframe::App for Console {
                     }
                     Some("guide") => self.guide.open_first_run(),
                     Some("guide-status") => self.guide.open_status(),
+                    Some(focus @ ("guide-live" | "guide-live-france")) => {
+                        self.regions.assume_saved(if focus == "guide-live" {
+                            "southern-california"
+                        } else {
+                            "metropolitan-france"
+                        });
+                        self.guide.open_first_run_at(setup_guide::Step::Live);
+                    }
                     Some("guide-region-night") => {
                         self.operator.dark = true;
                         self.guide.open_first_run_at(setup_guide::Step::Region);

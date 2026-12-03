@@ -1557,6 +1557,12 @@ impl Console {
             policy_active: self.projected.current_site_decision().is_some(),
             // The guide owns this setting and fills it in.
             on_top: false,
+            feed: self
+                .regions
+                .chosen_id(&self.backend)
+                .and_then(crate::feeds::for_region),
+            // The guide holds the live choice and fills it in.
+            live_wanted: false,
             demo_available: self.backend.connection.is_current()
                 && self.backend.position_s().is_some()
                 && crate::published_replay_duration(&self.backend, self.projected.session())
@@ -1618,6 +1624,18 @@ impl Console {
             }
             Action::DefaultView => self.setup.open(),
             Action::DeveloperReview => self.setup.open_personal_review(),
+            Action::LiveData(connect) => {
+                // Saved for the build that connects; a failed save keeps
+                // the choice for this session only.
+                if let Some(path) = self.setup.live_data_path() {
+                    drop(crate::setup::save_preference(
+                        &path,
+                        &crate::feeds::Choice::new(connect),
+                    ));
+                }
+            }
+            // The guide opens its own Live data step.
+            Action::OpenLive => {}
             Action::PlayDemo => {
                 if let Some(layout) = self.setup.finish_guided() {
                     self.operator.apply_startup_layout(layout);

@@ -24,15 +24,17 @@ use crate::{
 pub(crate) enum Step {
     Notice,
     Region,
+    Live,
     Location,
     Alerts,
     Status,
 }
 
 impl Step {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Notice,
         Self::Region,
+        Self::Live,
         Self::Location,
         Self::Alerts,
         Self::Status,
@@ -42,6 +44,7 @@ impl Step {
         match self {
             Self::Notice => "Before you start",
             Self::Region => "Region and data",
+            Self::Live => "Live data",
             Self::Location => "Your location",
             Self::Alerts => "How alerts appear",
             Self::Status => "Status",
@@ -52,6 +55,7 @@ impl Step {
         match self {
             Self::Notice => "Notice",
             Self::Region => "Region",
+            Self::Live => "Live data",
             Self::Location => "Location",
             Self::Alerts => "Alerts",
             Self::Status => "Status",
@@ -62,6 +66,7 @@ impl Step {
         match self {
             Self::Notice => "What ShakeMon is, and what it is not.",
             Self::Region => "Where ShakeMon watches, and where its data comes from.",
+            Self::Live => "The public feed for your region, and whether ShakeMon may connect.",
             Self::Location => "Alerts are estimated for one place you choose.",
             Self::Alerts => "What an alert looks like, and where it shows.",
             Self::Status => "What is set up, what is missing, and what this build cannot do.",
@@ -98,6 +103,10 @@ pub(crate) struct Inputs {
     pub(crate) on_top: bool,
     /// A recorded replay is open and can be restarted from its beginning.
     pub(crate) demo_available: bool,
+    /// The chosen region's public live feed.
+    pub(crate) feed: Option<&'static crate::feeds::Feed>,
+    /// The user's answer to "Connect to live data"; the guide holds it.
+    pub(crate) live_wanted: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -244,17 +253,21 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
         },
         Row {
             label: "Seismic data",
-            value: if live {
-                "Live public stations".to_owned()
-            } else {
-                "Recorded demos only".to_owned()
+            value: match (live, inputs.feed) {
+                (true, Some(feed)) => format!("Live · {}", feed.provider),
+                (true, None) => "Live public stations".to_owned(),
+                (false, _) if !inputs.live_wanted => "Recorded demos · live off".to_owned(),
+                (false, Some(_)) => "Recorded demos · live requested".to_owned(),
+                (false, None) => "Recorded demos only".to_owned(),
             },
             state: if live {
                 State::Done
-            } else {
+            } else if inputs.live_wanted {
                 State::Unavailable
+            } else {
+                State::Optional
             },
-            action: None,
+            action: (!live).then_some(("Set up", Action::OpenLive)),
         },
         Row {
             label: "Location",
@@ -313,6 +326,10 @@ pub(crate) enum Action {
     Finish,
     DefaultView,
     DeveloperReview,
+    /// "Connect to live data" changed; the console saves the answer.
+    LiveData(bool),
+    /// Open the Live data step; the guide handles it.
+    OpenLive,
     /// Restart the open recorded replay from its beginning and play it.
     PlayDemo,
 }
@@ -339,9 +356,18 @@ pub(crate) struct Guide {
     /// The first-run notice has been read with Next, so steps can be skipped.
     read_notice: bool,
     keep_on_top: bool,
+    live_wanted: bool,
 }
 
 impl Guide {
+    /// A guide that starts from the saved "Connect to live data" answer.
+    pub(crate) fn with_live_wanted(live_wanted: bool) -> Self {
+        Self {
+            live_wanted,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn open_first_run(&mut self) {
         self.open_first_run_at(Step::Notice);
     }
@@ -393,6 +419,7 @@ impl Guide {
         let width = (viewport.width() - 40.).clamp(280., 420.);
         let inputs = Inputs {
             on_top: self.keep_on_top,
+            live_wanted: self.live_wanted,
             ..inputs.clone()
         };
         let current = status(&inputs);
@@ -433,6 +460,7 @@ impl Guide {
                             let unfinished = [
                                 false,
                                 current.rows[0].state == State::Missing,
+                                false,
                                 current.rows[2].state == State::Missing,
                                 false,
                                 false,
@@ -455,6 +483,7 @@ impl Guide {
                             .show(ui, |ui| match step {
                                 Step::Notice => notice(ui, &inputs),
                                 Step::Region => region(ui, &inputs, &mut action),
+                                Step::Live => live(ui, &inputs, &mut self.live_wanted, &mut action),
                                 Step::Location => location(ui, &inputs, &mut action),
                                 Step::Alerts => alerts(ui, &mut self.keep_on_top, &mut action),
                                 Step::Status => {
@@ -467,6 +496,13 @@ impl Guide {
                             });
                         // Playing the demo clears the map: the panel closes and
                         // first-run setup counts as finished.
+                        // The status row's "Set up" opens the Live data step here.
+                        if action == Some(Action::OpenLive) {
+                            action = None;
+                            self.wizard = true;
+                            self.read_notice = true;
+                            move_to = Some(Step::Live);
+                        }
                         if action == Some(Action::PlayDemo) {
                             self.open = false;
                             self.first_run = false;
@@ -524,7 +560,7 @@ fn muted(ui: &mut Ui, text: &str) {
 /// A step already passed shows a tick, or an exclamation mark while its item
 /// is still missing. While `locked`, on first run before the notice is read
 /// with Next, the other steps cannot be jumped to.
-fn stepper(ui: &mut Ui, step: Step, unfinished: [bool; 5], locked: bool) -> Option<Step> {
+fn stepper(ui: &mut Ui, step: Step, unfinished: [bool; 6], locked: bool) -> Option<Step> {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, 44.), Sense::hover());
     #[expect(
@@ -574,8 +610,9 @@ fn stepper(ui: &mut Ui, step: Step, unfinished: [bool; 5], locked: bool) -> Opti
                 egui::WidgetType::Button,
                 enabled,
                 format!(
-                    "Step {} of 5: {}{}",
+                    "Step {} of {}: {}{}",
                     i + 1,
+                    Step::ALL.len(),
                     node.short(),
                     if missing { ", needs attention" } else { "" }
                 ),
@@ -892,6 +929,130 @@ fn region(ui: &mut Ui, inputs: &Inputs, action: &mut Option<Action>) {
     );
 }
 
+/// A link that reads as one in both palettes; its address shows on hover.
+fn link(ui: &mut Ui, text: &str, url: &str) {
+    ui.hyperlink_to(
+        RichText::new(text)
+            .size(12.5)
+            .underline()
+            .color(theme::paint(neutral::ACCENT)),
+        url,
+    )
+    .on_hover_text(url);
+}
+
+/// The region's public feed with its links, and the connect switch.
+fn live(ui: &mut Ui, inputs: &Inputs, wanted: &mut bool, action: &mut Option<Action>) {
+    let Some(feed) = inputs.feed else {
+        callout(
+            ui,
+            "Choose a region first",
+            "Each region has its own public feed. Go back to Region to choose one.",
+        );
+        return;
+    };
+    egui::Frame::new()
+        .fill(theme::paint(neutral::SURFACE_1))
+        .stroke(Stroke::new(1_f32, theme::paint(neutral::HAIRLINE)))
+        .corner_radius(8)
+        .inner_margin(12)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.;
+            ui.horizontal(|ui| {
+                glyph(ui, Glyph::Data, theme::paint(neutral::TEXT_PRIMARY));
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    ui.label(
+                        RichText::new(format!(
+                            "Public feed for {}",
+                            inputs.region.as_deref().unwrap_or("this region")
+                        ))
+                        .size(11.5)
+                        .color(theme::paint(neutral::TEXT_TERTIARY)),
+                    );
+                    ui.label(RichText::new(feed.provider).size(15.).strong());
+                });
+            });
+            egui::Grid::new("live feed facts")
+                .num_columns(2)
+                .spacing(vec2(12., 6.))
+                .show(ui, |ui| {
+                    let key = |ui: &mut Ui, text: &str| {
+                        ui.label(
+                            RichText::new(text)
+                                .size(12.5)
+                                .color(theme::paint(neutral::TEXT_SECONDARY)),
+                        );
+                    };
+                    key(ui, "Address");
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(feed.address).monospace().size(12.5));
+                        if theme::button(ui, "Copy", Emphasis::Plain, vec2(0., 26.), true).clicked()
+                        {
+                            ui.ctx().copy_text(feed.address.to_owned());
+                        }
+                    });
+                    ui.end_row();
+                    key(ui, "Protocol");
+                    ui.label(RichText::new(feed.protocol).size(12.5));
+                    ui.end_row();
+                    key(ui, "Stations");
+                    ui.label(
+                        RichText::new(format!(
+                            "{} stream in real time here (checked {})",
+                            feed.stations, feed.inventoried
+                        ))
+                        .size(12.5),
+                    );
+                    ui.end_row();
+                    key(ui, "Terms");
+                    link(ui, feed.terms.0, feed.terms.1);
+                    ui.end_row();
+                    key(ui, "Station data");
+                    link(ui, "Station metadata service", feed.metadata);
+                    ui.end_row();
+                    if let Some((credit, licence)) = feed.credit {
+                        key(ui, "Credit");
+                        link(ui, credit, licence);
+                        ui.end_row();
+                    }
+                });
+            muted(ui, feed.guidance);
+        });
+    egui::Frame::new()
+        .fill(theme::paint(neutral::SURFACE_1))
+        .stroke(Stroke::new(1_f32, theme::paint(neutral::HAIRLINE)))
+        .corner_radius(8)
+        .inner_margin(12)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    ui.label(RichText::new("Connect to live data").size(15.).strong());
+                    muted(
+                        ui,
+                        "One connection to this feed. Turn it off here at any time.",
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if toggle(ui, wanted, "Connect to live data").changed() {
+                        *action = Some(Action::LiveData(*wanted));
+                    }
+                });
+            });
+        });
+    if inputs.mode != Some(BackendMode::LiveShadow) {
+        callout(
+            ui,
+            "This test build cannot connect yet",
+            "Your choice is saved. A build with live data will connect to this feed, or stay \
+             off if you turned it off.",
+        );
+    }
+}
+
 fn location(ui: &mut Ui, inputs: &Inputs, action: &mut Option<Action>) {
     let region = inputs.region.as_deref().unwrap_or("the chosen region");
     let outside = format!("Outside {region}: you would not get alerts there.");
@@ -965,7 +1126,7 @@ fn alerts(ui: &mut Ui, keep_on_top: &mut bool, action: &mut Option<Action>) {
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if toggle(ui, keep_on_top).changed() {
+                    if toggle(ui, keep_on_top, "Keep ShakeMon on top").changed() {
                         *action = Some(Action::KeepOnTop(*keep_on_top));
                     }
                 });
@@ -975,20 +1136,14 @@ fn alerts(ui: &mut Ui, keep_on_top: &mut bool, action: &mut Option<Action>) {
 }
 
 /// A switch for an on/off setting.
-fn toggle(ui: &mut Ui, on: &mut bool) -> egui::Response {
+fn toggle(ui: &mut Ui, on: &mut bool, name: &str) -> egui::Response {
     let (rect, mut response) = ui.allocate_exact_size(vec2(40., 22.), Sense::click());
     if response.clicked() {
         *on = !*on;
         response.mark_changed();
     }
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::Checkbox,
-            true,
-            *on,
-            "Keep ShakeMon on top",
-        )
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *on, name));
     let how = ui.ctx().animate_bool_responsive(response.id, *on);
     let painter = ui.painter_at(rect.expand(2.));
     let track = if *on {
@@ -1173,6 +1328,8 @@ mod tests {
             policy_active: policy,
             on_top: false,
             demo_available: true,
+            feed: crate::feeds::for_region("southern-california"),
+            live_wanted: true,
         }
     }
 
@@ -1294,11 +1451,37 @@ mod tests {
         assert_eq!(guide.step(), Some(Step::Notice));
         assert!(guide.wizard && !guide.read_notice);
         assert_eq!(Step::Notice.next(), Some(Step::Region));
+        assert_eq!(Step::Region.next(), Some(Step::Live));
+        assert_eq!(Step::Live.next(), Some(Step::Location));
         assert_eq!(Step::Status.next(), None);
         assert_eq!(Step::Notice.previous(), None);
         guide.close();
         guide.open_status();
         assert_eq!(guide.step(), Some(Step::Status));
         assert!(!guide.wizard);
+        assert!(Guide::with_live_wanted(true).live_wanted);
+    }
+
+    #[test]
+    fn the_data_row_says_what_the_live_choice_means_in_this_build() {
+        let requested = status(&inputs(BackendMode::OfflineDemo, None, false));
+        assert_eq!(requested.rows[1].value, "Recorded demos · live requested");
+        assert_eq!(requested.rows[1].state, State::Unavailable);
+        assert_eq!(
+            requested.rows[1].action,
+            Some(("Set up", super::Action::OpenLive))
+        );
+        let mut off = inputs(BackendMode::OfflineDemo, None, false);
+        off.live_wanted = false;
+        let off = status(&off);
+        assert_eq!(off.rows[1].value, "Recorded demos · live off");
+        assert_eq!(off.rows[1].state, State::Optional);
+        let mut no_feed = inputs(BackendMode::OfflineDemo, None, false);
+        no_feed.feed = None;
+        assert_eq!(status(&no_feed).rows[1].value, "Recorded demos only");
+        let live = status(&inputs(BackendMode::LiveShadow, None, false));
+        assert_eq!(live.rows[1].value, "Live · EarthScope");
+        assert_eq!(live.rows[1].state, State::Done);
+        assert_eq!(live.rows[1].action, None);
     }
 }
