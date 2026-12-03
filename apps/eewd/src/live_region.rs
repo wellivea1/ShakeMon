@@ -101,6 +101,10 @@ const RETAINED_RUNS: u64 = 6;
 const JOURNAL_EPOCHS: u64 = 8;
 /// The journal segment size the daemon is started with (`--regional-journal-segment-bytes`).
 pub const JOURNAL_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
+// One grant admits up to 4,096 records. Scanning only the current 64-record
+// directory keeps the verified per-write storage accounting bounded as it fills.
+const CAPTURE_EPOCH_RECORDS: u32 = 64;
+const CAPTURE_EPOCHS: u32 = 64;
 const MAX_STATIONXML_BYTES: usize = 16 * 1024 * 1024;
 
 /// What `prepare` and `write` produced.
@@ -431,7 +435,7 @@ fn write_with_rolling_root(
         &serde_json::to_vec_pretty(&policy(region))?,
         &format!("shakemon.live.{}", region.id),
     )?;
-    let descriptor = json!({
+    let mut descriptor = json!({
         "schema_version": "eew.development-regional/1",
         "format": "mini_seed2",
         "connections": [{"id": "earthscope", "profiles": profiles}],
@@ -467,6 +471,9 @@ fn write_with_rolling_root(
         "verified_direct_motion": grid,
         "verified_observed_policy": policy,
     });
+    if region.id == SOUTHERN_CALIFORNIA.id {
+        set_installed_intake(&mut descriptor);
+    }
     let descriptor_path = base.join("regional.json");
     fs::write(&descriptor_path, serde_json::to_vec_pretty(&descriptor)?)?;
     let rolling_path = root.join("rolling.json");
@@ -489,6 +496,19 @@ fn write_with_rolling_root(
             .map(|station| (*station).to_owned())
             .collect(),
     })
+}
+
+fn set_installed_intake(descriptor: &mut Value) -> bool {
+    let epochs =
+        json!({"records_per_epoch": CAPTURE_EPOCH_RECORDS, "maximum_epochs": CAPTURE_EPOCHS});
+    if descriptor["verified_buffered_capture"] == true
+        && descriptor["verified_raw_capture_epochs"] == epochs
+    {
+        return false;
+    }
+    descriptor["verified_buffered_capture"] = json!(true);
+    descriptor["verified_raw_capture_epochs"] = epochs;
+    true
 }
 
 fn grid_cells(region: &Region) -> u64 {

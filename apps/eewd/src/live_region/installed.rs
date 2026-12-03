@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{Prepared, SOUTHERN_CALIFORNIA, sha256, station_sources};
@@ -126,7 +126,13 @@ fn generation_root(root: &Path, generation: i64) -> PathBuf {
     root.join(format!("metadata-{generation}"))
 }
 
-fn read_cache(root: &Path) -> Result<(PathBuf, PathBuf)> {
+struct CachedSetup {
+    descriptor: PathBuf,
+    original_bytes: Vec<u8>,
+    rolling: PathBuf,
+}
+
+fn read_cache(root: &Path) -> Result<CachedSetup> {
     let ready = root.join(READY);
     let age = fs::metadata(&ready)?.modified()?.elapsed()?;
     ensure!(
@@ -141,17 +147,57 @@ fn read_cache(root: &Path) -> Result<(PathBuf, PathBuf)> {
     let generation = generation_root(root, cache.generation);
     let descriptor = generation.join("base").join("regional.json");
     let rolling = generation.join("rolling.json");
+    let original_bytes = read_bounded(&descriptor, 1_048_576)?;
     ensure!(
-        sha256(&read_bounded(&descriptor, 1_048_576)?) == cache.descriptor_sha256
+        sha256(&original_bytes) == cache.descriptor_sha256
             && sha256(&read_bounded(&rolling, MAX_PREFERENCE_BYTES)?) == cache.rolling_sha256,
         "installed metadata cache pins did not match"
     );
-    Ok((descriptor, rolling))
+    Ok(CachedSetup {
+        descriptor,
+        original_bytes,
+        rolling,
+    })
+}
+
+/// Older installed caches can reuse their verified instrument metadata even
+/// during a provider outage. Publish an additive, content-addressed run
+/// descriptor so all earlier run and descriptor pins keep their meaning.
+fn installed_descriptor(original: PathBuf, bytes: &[u8]) -> Result<PathBuf> {
+    let mut descriptor: serde_json::Value = serde_json::from_slice(bytes)?;
+    ensure!(
+        descriptor.is_object(),
+        "invalid installed regional descriptor"
+    );
+    if !super::set_installed_intake(&mut descriptor) {
+        return Ok(original);
+    }
+    let bytes = serde_json::to_vec_pretty(&descriptor)?;
+    let digest = sha256(&bytes);
+    let target = original.with_file_name(format!("regional-{digest}.json"));
+    if target.try_exists()? {
+        ensure!(
+            sha256(&read_bounded(&target, 1_048_576)?) == digest,
+            "upgraded descriptor pin did not match"
+        );
+    } else {
+        use std::io::Write;
+        let mut temp = tempfile::NamedTempFile::new_in(
+            original
+                .parent()
+                .context("installed descriptor directory")?,
+        )?;
+        temp.write_all(&bytes)?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(&target)?;
+    }
+    Ok(target)
 }
 
 fn prepare_cache(root: &Path, now_unix_nanos: i64) -> Result<()> {
     let _owner = lock(root)?;
-    if read_cache(root).is_ok() {
+    if let Ok(cached) = read_cache(root) {
+        installed_descriptor(cached.descriptor, &cached.original_bytes)?;
         return Ok(());
     }
     // Fresh preparations have their own paths. Prior run descriptors still
@@ -223,12 +269,13 @@ pub fn open_installed(settings: &Path) -> Result<(File, PathBuf, PathBuf)> {
     );
     let root = live_root(settings);
     let owner = lock(&root)?;
-    let (descriptor, rolling) = read_cache(&root)?;
+    let cached = read_cache(&root)?;
+    let descriptor = installed_descriptor(cached.descriptor, &cached.original_bytes)?;
     ensure!(
         live_choice(settings) == SetupOutcome::Ready,
         "installed live station data preference changed during startup"
     );
-    Ok((owner, descriptor, rolling))
+    Ok((owner, descriptor, cached.rolling))
 }
 
 #[cfg(test)]
@@ -295,21 +342,32 @@ mod tests {
         fs::create_dir_all(generation.join("base"))?;
         let descriptor = generation.join("base").join("regional.json");
         let rolling = generation.join("rolling.json");
-        fs::write(&descriptor, b"descriptor")?;
+        let previous = br#"{"schema_version":"eew.development-regional/1","metadata":[{"sha256":"test pin"}]}"#;
+        fs::write(&descriptor, previous)?;
         fs::write(&rolling, b"rolling")?;
         fs::write(
             root.join(READY),
             serde_json::to_vec(&Cache {
                 schema_version: 1,
                 generation: 1,
-                descriptor_sha256: sha256(b"descriptor"),
+                descriptor_sha256: sha256(previous),
                 rolling_sha256: sha256(b"rolling"),
             })?,
         )?;
         let (owner, read_descriptor, read_rolling) = open_installed(settings)?;
+        assert_ne!(read_descriptor, descriptor);
+        assert_eq!(read_rolling, rolling);
+        assert_eq!(fs::read(&descriptor)?, previous);
+        let effective: serde_json::Value = serde_json::from_slice(&fs::read(&read_descriptor)?)?;
+        assert_eq!(effective["verified_buffered_capture"], true);
         assert_eq!(
-            (read_descriptor, read_rolling),
-            (descriptor.clone(), rolling)
+            effective["verified_raw_capture_epochs"]["records_per_epoch"],
+            64
+        );
+        assert_eq!(effective["metadata"][0]["sha256"], "test pin");
+        assert_eq!(
+            installed_descriptor(descriptor.clone(), previous)?,
+            read_descriptor
         );
         assert!(open_installed(settings).is_err());
         drop(owner);

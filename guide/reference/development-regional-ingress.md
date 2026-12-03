@@ -771,6 +771,11 @@ including record and byte limits, free-space stops, duration, and reconnects.
 The recorded regional reader and cold checkpoint recovery use the layout
 retained in the original `start.json`.
 
+The installed Southern California profile uses 48 capture slots and 64 records
+per raw directory, with up to 64 directories per bounded run. The installed
+launcher can reuse a valid earlier metadata cache with these settings. Earlier
+descriptors and recordings retain their original pins.
+
 For each station, the configured capacity of 1–64 waiting references applies
 separately to its configured primary, its verified standby (if present), and
 all other redundant routes combined. These limits preserve admission capacity

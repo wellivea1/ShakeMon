@@ -646,7 +646,14 @@ fn waiting_for_site_alert(
             .checked_sub(clock.writer_age)
             .filter(|delay| !delay.is_zero())
     }) else {
-        return Summary::unavailable("Waiting for a current update from the alert service.");
+        let detail = if reason == UnavailableReason::ParentUnavailable {
+            "The last assessment lacked usable shaking measurements near your location. Waiting for a current update from the alert service."
+        } else {
+            "Waiting for a current update from the alert service."
+        };
+        let mut unavailable = Summary::unavailable(detail);
+        unavailable.repaint_after = Some(receipt_remaining);
+        return unavailable;
     };
     let mut summary = if reason == UnavailableReason::ParentUnavailable {
         let mut waiting = Summary::inactive(
@@ -3016,6 +3023,16 @@ mod tests {
         assert_eq!(limited.title, "Waiting for usable shaking data");
         assert_eq!(limited.readiness, AlertReadiness::WaitingForMeasurements);
         assert!(!limited.show_site_evidence && limited.level.is_none());
+
+        let stale =
+            waiting_for_site_alert(activity, true, None, UnavailableReason::ParentUnavailable);
+        assert!(
+            stale
+                .detail
+                .contains("last assessment lacked usable shaking")
+        );
+        assert_eq!(stale.readiness, AlertReadiness::Unavailable);
+        assert_eq!(stale.repaint_after, Some(receipt));
 
         for (activity, selected, publication) in [
             (FeedActivity::Delayed, true, Some(publication)),
