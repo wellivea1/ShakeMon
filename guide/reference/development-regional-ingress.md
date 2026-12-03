@@ -1314,3 +1314,24 @@ fail to start or attach leaves the finished run's last state in place and is
 logged. `--regional-station-view` cannot be combined with rolling. Starting a
 rolling session from the installed launcher is a later ADR-0115 step.
 
+### Following the saved site
+
+With `"follow_saved_site": true` in the rolling configuration and a serving
+daemon with `--site-registry`, each run evaluates the user's saved site
+(ADR-0117). The saved site is the most recently updated active site kept in
+the local registry file; a session-only site is never written to disk. At each
+run start the supervisor copies the base descriptor's `verified_observed_policy`
+file, replaces its `site` with that saved site, writes it as
+`observed-policy.json` in the run folder and pins its SHA-256 in the run's
+descriptor. With no saved site, or one bound to a different decision profile,
+the run has no site policy and the console keeps saying alerts are not running.
+
+The daemon reads the registry once a second. When the saved site changes, the
+current run stops cleanly and its successor pins the new site, but never sooner
+than `minimum_site_rotation_millis` (default 60000, between 1000 and 3600000)
+after the run started, so repeated edits cannot burst reconnects. The ledger
+records each run's pinned site as identity, revision and policy digest, and
+each rotation as a `site_rotation` row; coordinates stay in the run folder and
+are deleted with it by the retention ring. Following needs `--serve`; without
+it the supervisor refuses to start.
+

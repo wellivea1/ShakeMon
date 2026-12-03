@@ -552,6 +552,43 @@ impl ReadyViews {
     }
 }
 
+/// The saved site a rolling run evaluates (ADR-0117), from this service's registry.
+fn saved_site(service: &BackendService) -> Option<eew_protocol::MonitoredSite> {
+    eewd::development_regional::rolling::eligible_site(service.site_registry().sites())
+}
+
+/// Reads the registry's saved site once a second through the owner and
+/// publishes a change to the rolling supervisor, which rotates the run.
+fn follow_saved_site(
+    execution: ExecutionHandle,
+    sender: std::sync::Arc<tokio::sync::watch::Sender<Option<eew_protocol::MonitoredSite>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let sender = sender.clone();
+            let read = execution
+                .change(move |service| {
+                    let site = saved_site(service);
+                    sender.send_if_modified(|current| {
+                        let changed = *current != site;
+                        if changed {
+                            *current = site;
+                        }
+                        changed
+                    });
+                    Ok(())
+                })
+                .await;
+            if read.is_err() {
+                break;
+            }
+        }
+    })
+}
+
 /// Serves one console across rolling regional runs (ADR-0116). The first
 /// run's views attach before serving starts; each successor's replace them at
 /// a fresh stream epoch, with its own source, direct-motion and site-decision
@@ -573,6 +610,10 @@ pub(crate) async fn run_rolling_regional_monitor(
     signing_key: Option<PathBuf>,
 ) -> Result<()> {
     use eewd::development_regional::RegionalRunAdmission;
+    anyhow::ensure!(
+        !rolling.follow_saved_site || site_registry_path.is_some(),
+        "following the saved site needs --site-registry"
+    );
     let signer = signing_key
         .as_deref()
         .map(load_development_signer)
@@ -588,16 +629,24 @@ pub(crate) async fn run_rolling_regional_monitor(
     )?;
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let (views, mut successors) = tokio::sync::mpsc::channel::<RunViews>(2);
+    // ADR-0117: the saved site each run evaluates, kept current from the
+    // registry this service owns.
+    let (site_sender, site_receiver) = if rolling.follow_saved_site {
+        let (sender, receiver) = tokio::sync::watch::channel(saved_site(&service));
+        (Some(std::sync::Arc::new(sender)), Some(receiver))
+    } else {
+        (None, None)
+    };
     let mut capture = tokio::spawn({
         let clock = clock.clone();
         async move {
-            let runs = stopped.clone();
             eewd::development_regional::run_rolling_with(
                 &path,
                 stopped,
                 options,
                 &rolling,
-                |descriptor, run_options| {
+                site_receiver,
+                |descriptor, run_options, run_stop| {
                     let (request, ready) = RunViews::request();
                     let admission = RegionalRunAdmission {
                         station_view: Some(request),
@@ -608,7 +657,7 @@ pub(crate) async fn run_rolling_regional_monitor(
                         &context,
                         producer.clone(),
                         clock.clone(),
-                        runs.clone(),
+                        run_stop,
                         views.clone(),
                     );
                     async move {
@@ -641,6 +690,7 @@ pub(crate) async fn run_rolling_regional_monitor(
             ready.ready().await?.attach(&mut service, false)?;
             let (execution, mut owner) = ExecutionHandle::spawn(service);
             let replacer = execution.clone();
+            let follower = site_sender.map(|sender| follow_saved_site(execution.clone(), sender));
             let mut owner_finished = false;
             let outcome = {
                 let clients = serve_clients(&mut listener, &execution, signer);
@@ -680,6 +730,10 @@ pub(crate) async fn run_rolling_regional_monitor(
             };
             stop.send_replace(true);
             drop(replacer);
+            if let Some(follower) = follower {
+                follower.abort();
+                drop(follower.await);
+            }
             if owner_finished {
                 outcome
             } else {

@@ -9331,6 +9331,8 @@ async fn rolling_successors_pin_each_finished_run_and_keep_a_bounded_ring()
         retained_runs: 2,
         failure_backoff_millis: 10,
         maximum_runs: Some(3),
+        follow_saved_site: false,
+        minimum_site_rotation_millis: 60_000,
     };
     let options = eewd::development_regional::RollingRunOptions {
         working_retirement: true,
