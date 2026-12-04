@@ -11,7 +11,7 @@ Java or separate ShakeMon checkout. The package also opens offline.
    PowerShell command.
 
    ~~~powershell
-   Get-FileHash .\ShakeMon-x64.msi -Algorithm SHA256
+   Get-FileHash .\ShakeMon-*-x64.msi -Algorithm SHA256
    ~~~
 
    The unsigned tester shows an unknown publisher. Follow the installation
@@ -58,10 +58,12 @@ System notifications, public distribution and automated protective action are di
 
 ## Restart, repair and removal
 
-Closing the map keeps the measurement service running. Opening the same
-version from Start reopens the map. For a full restart or before maintenance,
-ask that version's launcher to stop the background service. From PowerShell
-replace the example version with your installed version.
+Closing the map keeps the measurement service running. ShakeMon stays in
+the notification area while it runs. Select its icon or open the same version
+from Start to reopen the map. Choose **Quit ShakeMon** from the icon's menu to
+stop the background service. Before maintenance you can also ask that
+version's launcher to stop the service. From PowerShell replace the example
+version with your installed version.
 
 ~~~powershell
 $launcher = Join-Path $env:LOCALAPPDATA 'Programs\ShakeMon\Versions\0.1.11\ShakeMon.exe'

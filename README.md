@@ -19,7 +19,7 @@
 
 ## Try ShakeMon
 
-**Have a Windows x64 tester?** Check the MSI against the checksum supplied with your tester, then open it to install. Start the app from the versioned **ShakeMon** entry in Start. In the 0.1.14 tester, you can also leave **Open ShakeMon** selected on the Finish screen. The unsigned tester installs per user and includes the map, station service, and two recordings you can play offline. [Windows installation guide](guide/windows-install.md)
+**Have a Windows x64 PC?** Download the MSI and `SHA256SUMS.txt` from the [latest release](https://github.com/wellivea1/ShakeMon/releases/latest). Check the MSI against the checksum, then open it to install. Leave **Open ShakeMon** selected on the Finish screen, or start the app from the versioned **ShakeMon** entry in Start. The unsigned tester installs per user and includes the map, station service, and two recordings you can play offline. [Windows installation guide](guide/windows-install.md)
 
 <a id="historical-console"></a>
 <details>
@@ -67,6 +67,8 @@ In **Map + alert**, open **Details → Preview an alert**. Select **End test** t
 | **Live feed startup shows progress** | Open **Details → Setup and status → Seismic data**. ShakeMon prepares station responses, connects, and waits for data automatically while the map is open. Preparation can take a minute or more. **Receiving** counts stations with current verified data. **Station data delayed** appears when those readings age out. Use **Retry live data** after a reported startup failure. [Seismic data status](guide/console.md#set-up-shakemon) |
 | **Your saved location is easier to see at night** | Turn on **Night palette** under **Details → Map**. The **Your location** label has more space beside the marker and stays legible on the dark map. [Set your location](guide/console.md#set-your-location) |
 | **Clearer alert status in Windows tester 0.1.14** | The lower-left card says **No shaking alert** while ShakeMon is monitoring your location and there is no active alert. Open **Details → Setup and status → Alerts** for **On in this window**, **Waiting for usable measurements**, or the reason alerts are paused. [Map and alert guide](guide/console.md#watch-map) |
+| **ShakeMon keeps monitoring after you close the map** | Closing the map leaves the ShakeMon icon in the notification area. Select it to reopen the map, or open its menu and choose **Quit ShakeMon** to stop monitoring. [Restart and removal](guide/windows-install.md#restart-repair-and-removal) |
+| **A first install opens on the map** | The setup guide appears over a map without station or science panels. Your chosen layout returns after setup. [Set up ShakeMon](guide/console.md#set-up-shakemon) |
 | **Setup wizard in Windows tester 0.1.14** | Open the MSI to see the installation folder, review, progress, and Finish screens. Reopen the same version’s MSI for **Repair** or **Remove**. [Install and maintain ShakeMon](guide/windows-install.md#restart-repair-and-removal) |
 
 <a id="what-works"></a>
