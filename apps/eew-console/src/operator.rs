@@ -1389,7 +1389,7 @@ impl Console {
             mode(self.backend.mode),
             self.backend.connection.description(),
             personal.as_ref(),
-            !active_site_alert,
+            (!active_site_alert).then_some(&mut self.operator.monitor_test),
         );
         let layout = match applied {
             Some(Applied::Layout(layout)) => Some(layout),
