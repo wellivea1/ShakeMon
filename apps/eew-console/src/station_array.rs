@@ -1012,10 +1012,12 @@ pub(super) fn show(console: &mut Console, ui: &mut Ui, now: Instant) {
             ui.ctx(),
         );
     }
+    let wanted = console.requests.display_filter;
     console.array.ready = channels.is_empty()
-        || channels
-            .iter()
-            .all(|ch| raw_view(&console.projected, ch).is_some());
+        || channels.iter().all(|ch| {
+            raw_view(&console.projected, ch)
+                .is_some_and(|v| waveform_view::matches_display_filter(v, wanted))
+        });
     let cursor = cursor.or_else(|| {
         console
             .projected

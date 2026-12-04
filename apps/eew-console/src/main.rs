@@ -85,6 +85,12 @@ fn main() -> eframe::Result<()> {
             error,
         )))
     })?;
+    screenshot::display_filter(&std::env::args().skip(1).collect::<Vec<_>>()).map_err(|error| {
+        eframe::Error::AppCreation(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            error,
+        )))
+    })?;
     let context_glyph_review = context_glyph_review_argument();
     // A measurement run uses the size the budget is written against, so the
     // number answers the question planning document 14 asks rather than a
@@ -798,7 +804,14 @@ impl Console {
             screenshot: capture,
             alerts: alerts::Router::new(alerts::Preferences::default()),
             presentations: Vec::new(),
-            requests: requests::UiRequests::new(session),
+            requests: {
+                let mut requests = requests::UiRequests::new(session);
+                requests.display_filter =
+                    screenshot::display_filter(&std::env::args().skip(1).collect::<Vec<_>>())
+                        .ok()
+                        .flatten();
+                requests
+            },
             regions,
             selected_channel: None,
             reveal_waveform_channel: false,
@@ -1524,9 +1537,14 @@ impl eframe::App for Console {
                 session["channels"].as_array().is_some_and(|channels| {
                     !channels.is_empty()
                         && channels.iter().all(|channel| {
-                            channel
-                                .as_str()
-                                .is_some_and(|source| self.projected.viewport(source).is_some())
+                            channel.as_str().is_some_and(|source| {
+                                self.projected.viewport(source).is_some_and(|viewport| {
+                                    waveform_view::matches_display_filter(
+                                        viewport,
+                                        self.requests.display_filter,
+                                    )
+                                })
+                            })
                         })
                 })
             });

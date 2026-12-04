@@ -857,7 +857,7 @@ pub(super) fn show(
                     egui::Align2::LEFT_TOP,
                     format!(
                         "{} \u{b7} {}",
-                        values_label(trace.viewport),
+                        trace.viewport.units.as_deref().unwrap_or("unknown units"),
                         match trace.viewport.reduction {
                             eew_backend::Reduction::ExactSamples => "exact samples",
                             eew_backend::Reduction::MinMaxEnvelope => "min/max envelope",
@@ -866,8 +866,21 @@ pub(super) fn show(
                     FontId::new(theme::SMALL_PT, FontFamily::Proportional),
                     paint(neutral::TEXT_SECONDARY),
                 );
+                // The filter gets its own line: appended to the one above, it
+                // ran past the label inset into the trace.
+                let filtered = trace.viewport.display_filter.is_some();
+                let below = if filtered { 14.0 } else { 0.0 };
+                if filtered {
+                    painter.text(
+                        egui::pos2(available.min.x + 8.0, top + 34.0),
+                        egui::Align2::LEFT_TOP,
+                        DISPLAY_FILTER_NAME,
+                        FontId::new(theme::SMALL_PT, FontFamily::Proportional),
+                        paint(status::INFO),
+                    );
+                }
                 painter.text(
-                    egui::pos2(available.min.x + 8., top + 36.),
+                    egui::pos2(available.min.x + 8., top + 36. + below),
                     egui::Align2::LEFT_TOP,
                     amplitude_range(trace.viewport),
                     FontId::monospace(10.5),
@@ -875,7 +888,7 @@ pub(super) fn show(
                 );
                 if !trace.viewport.gaps.is_empty() {
                     painter.text(
-                        egui::pos2(available.min.x + 8.0, top + 50.0),
+                        egui::pos2(available.min.x + 8.0, top + 50.0 + below),
                         egui::Align2::LEFT_TOP,
                         format!("{} gap(s)", trace.viewport.gaps.len()),
                         FontId::new(theme::SMALL_PT, FontFamily::Proportional),
@@ -899,11 +912,12 @@ pub(super) fn show(
                 painter.text(
                     egui::pos2(
                         available.min.x + 8.0,
-                        top + if trace.viewport.gaps.is_empty() {
-                            52.0
-                        } else {
-                            66.0
-                        },
+                        top + below
+                            + if trace.viewport.gaps.is_empty() {
+                                52.0
+                            } else {
+                                66.0
+                            },
                     ),
                     egui::Align2::LEFT_TOP,
                     marker_count,
