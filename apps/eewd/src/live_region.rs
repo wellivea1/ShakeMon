@@ -88,6 +88,12 @@ pub fn region(id: &str) -> Option<&'static Region> {
 
 const COMPONENTS: [&str; 3] = ["E", "N", "Z"];
 const GRID_SPACING_DEG: f64 = 0.2;
+/// The longest wait the complete-triplet release allows
+/// (`TripletRelease::maximum_wait_nanos`).
+const TRIPLET_WAIT_NANOS: u64 = 8_000_000_000;
+const _: () = assert!(
+    TRIPLET_WAIT_NANOS == eew_core::TripletRelease::CompleteTripletOrDeadline.maximum_wait_nanos()
+);
 // Development capture caps a run at 300 s, 4096 records and 8192 files.
 const RUN_MILLIS: u64 = 300_000;
 // A five-minute run of 44 stations keeps about 160-300 MB on disk.
@@ -443,9 +449,10 @@ fn write_with_rolling_root(
         "metadata_rights_reference": region.rights_reference,
         "station_queue_capacity": 48,
         "verified_station_assembly": {"release": "complete_triplet_or_deadline",
-            "maximum_wait_nanos": 5_000_000_000_u64,
-            "triplets": stations.iter().map(|station| COMPONENTS.map(|component|
-                canonical(region, station, component))).collect::<Vec<_>>()},
+            "maximum_wait_nanos": eew_core::MAX_COMPONENT_REORDER_WINDOW_NANOS,
+            "triplets": stations.iter().map(|station| json!({
+                "sources": COMPONENTS.map(|component| canonical(region, station, component)),
+                "maximum_wait_nanos": TRIPLET_WAIT_NANOS})).collect::<Vec<_>>()},
         "verified_station_response_preparation_utc_nanos": retrieved_unix_nanos,
         "verified_station_diagnostics": false,
         // Measured live on 2026-12-03: 44 stations write about 3 MB/s of
@@ -494,16 +501,44 @@ fn write_with_rolling_root(
 }
 
 fn set_installed_intake(descriptor: &mut Value) -> bool {
+    let waits_changed = set_triplet_waits(descriptor);
     let epochs =
         json!({"records_per_epoch": CAPTURE_EPOCH_RECORDS, "maximum_epochs": CAPTURE_EPOCHS});
     if descriptor["verified_buffered_capture"] == true
         && descriptor["verified_raw_capture_epochs"] == epochs
     {
-        return false;
+        return waits_changed;
     }
     descriptor["verified_buffered_capture"] = json!(true);
     descriptor["verified_raw_capture_epochs"] = epochs;
     true
+}
+
+/// Quiet HN records span about 6-7 s, so a station's three components finish
+/// up to 6.8 s apart (live, 2026-12-04). The shared 5 s wait released 30% of
+/// windows with two components, which leaves no PGA and resets the motion
+/// filters. The shared wait stops at 5 s; each declared triplet may select
+/// the complete-triplet release's 8 s ceiling. Older caches list each triplet
+/// as a bare source array, which keeps the shared wait.
+fn set_triplet_waits(descriptor: &mut Value) -> bool {
+    let assembly = &mut descriptor["verified_station_assembly"];
+    if assembly["release"] != "complete_triplet_or_deadline" {
+        return false;
+    }
+    let Some(triplets) = assembly["triplets"].as_array_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for triplet in triplets {
+        if triplet.is_array() {
+            *triplet = json!({"sources": triplet.take()});
+        }
+        if triplet["maximum_wait_nanos"] != TRIPLET_WAIT_NANOS {
+            triplet["maximum_wait_nanos"] = json!(TRIPLET_WAIT_NANOS);
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn grid_cells(region: &Region) -> u64 {
@@ -568,4 +603,43 @@ fn prepare_for_rolling(
             &request.url,
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::regional_station::assembly::PhysicalAssembly;
+
+    #[test]
+    fn installed_triplets_wait_for_all_three_components() -> Result<()> {
+        let sources = [
+            "FDSN:CI_USC__H_N_E",
+            "FDSN:CI_USC__H_N_N",
+            "FDSN:CI_USC__H_N_Z",
+        ];
+        // An older installed cache: bare source arrays under the shared wait.
+        let mut descriptor = json!({"verified_station_assembly": {
+            "release": "complete_triplet_or_deadline",
+            "maximum_wait_nanos": eew_core::MAX_COMPONENT_REORDER_WINDOW_NANOS,
+            "triplets": [sources]}});
+        assert!(set_triplet_waits(&mut descriptor));
+        assert_eq!(
+            descriptor["verified_station_assembly"]["triplets"],
+            json!([{"sources": sources, "maximum_wait_nanos": TRIPLET_WAIT_NANOS}])
+        );
+        assert!(!set_triplet_waits(&mut descriptor));
+        let assembly = &descriptor["verified_station_assembly"];
+        serde_json::from_value::<PhysicalAssembly>(assembly.clone())?.resolve()?;
+
+        // The shared wait itself stays under its five-second ceiling.
+        let mut shared = assembly.clone();
+        shared["maximum_wait_nanos"] = json!(TRIPLET_WAIT_NANOS);
+        shared["triplets"] = json!([sources]);
+        assert!(
+            serde_json::from_value::<PhysicalAssembly>(shared)?
+                .resolve()
+                .is_err()
+        );
+        Ok(())
+    }
 }

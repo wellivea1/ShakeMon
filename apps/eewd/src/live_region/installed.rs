@@ -227,7 +227,11 @@ fn select_stations(descriptor: &mut serde_json::Value, choice: &StationCoverage)
         .as_array_mut()
         .context("installed component groups")?;
     groups.retain(|g| {
-        g[0].as_str()
+        // Older caches list bare source arrays; current ones use objects.
+        g.get("sources")
+            .unwrap_or(g)
+            .get(0)
+            .and_then(serde_json::Value::as_str)
             .and_then(|name| name.strip_prefix("FDSN:CI_")?.split_once('_'))
             .is_some_and(|(code, _)| selected.contains(code))
     });

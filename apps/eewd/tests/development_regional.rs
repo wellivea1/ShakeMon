@@ -9494,8 +9494,13 @@ async fn the_default_live_setup_runs_in_a_served_rolling_daemon() -> Result<(), 
         "gzip_compact_epoch"
     );
     assert_eq!(
-        descriptor["verified_station_assembly"]["triplets"][0][2],
+        descriptor["verified_station_assembly"]["triplets"][0]["sources"][2],
         "FDSN:XF_REG01_00_H_H_Z"
+    );
+    // Quiet records arrive up to about 7 s apart per component.
+    assert_eq!(
+        descriptor["verified_station_assembly"]["triplets"][0]["maximum_wait_nanos"],
+        8_000_000_000_u64
     );
     let profile = fs::read_to_string(
         descriptor["connections"][0]["profiles"][0]["path"]
