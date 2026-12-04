@@ -2340,6 +2340,7 @@ impl Console {
                         node.set_label("Waveform channel")
                     });
             }
+            waveform_view::display_filter_toggle(ui, &mut self.requests.display_filter);
             if ui.small_button("Station array").clicked() {
                 self.view = View::Array;
             }
@@ -2402,7 +2403,11 @@ impl Console {
                 .get("records_refused")
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0);
-            let mut strip = format!("{identity} · {} · raw counts", evidence.replace('_', " "));
+            let mut strip = format!(
+                "{identity} · {} · {}",
+                evidence.replace('_', " "),
+                waveform_view::drawn_counts(self.requests.display_filter)
+            );
             if refused > 0 {
                 // Said here rather than only in the status rail: a reader
                 // looking at a thin trace needs to know the thinness was
@@ -2424,6 +2429,7 @@ impl Console {
 
     /// Admit each channel independently and retain unqueued display intent.
     fn request_viewports(&mut self, channels: &[String], width: f32, ctx: &egui::Context) {
+        let wanted = self.requests.display_filter;
         if self.requests.viewports(
             &self.client,
             &self.backend,
@@ -2432,9 +2438,10 @@ impl Console {
             nanos_points(width),
             |source, points| {
                 (
-                    self.projected
-                        .viewport(source)
-                        .is_some_and(|v| v.envelope_bin_count.is_none_or(|n| n >= points)),
+                    self.projected.viewport(source).is_some_and(|v| {
+                        v.envelope_bin_count.is_none_or(|n| n >= points)
+                            && waveform_view::matches_display_filter(v, wanted)
+                    }),
                     None,
                 )
             },

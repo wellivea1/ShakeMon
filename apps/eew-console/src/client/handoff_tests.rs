@@ -21,6 +21,7 @@ fn populated() -> BackendView {
             start_utc: start,
             end_exclusive_utc: end,
             maximum_points: 8192,
+            display_filter: None,
         };
         let body = eew_backend::waveform::build_viewport(
             &request,

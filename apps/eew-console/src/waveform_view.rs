@@ -529,17 +529,110 @@ fn amplitude_range(v: &WaveformViewport) -> String {
     )
 }
 fn trace_description(trace: &Trace<'_>) -> String {
-    let units = trace.viewport.units.as_deref().unwrap_or("unknown units");
+    let values = values_label(trace.viewport);
     let reduction = match trace.viewport.reduction {
         Reduction::ExactSamples => "exact samples",
         Reduction::MinMaxEnvelope => "min/max envelope",
     };
+    let settling = trace
+        .viewport
+        .display_filter
+        .as_ref()
+        .map_or(String::new(), |applied| {
+            format!(
+                " The display filter changes only this drawing and is still settling in {} span(s).",
+                applied.warmup_spans.len()
+            )
+        });
     format!(
-        "Waveform {}. {units}; {reduction}; {} gap(s). Amplitude {}.",
+        "Waveform {}. {values}; {reduction}; {} gap(s). Amplitude {}.{settling}",
         trace.canonical_source,
         trace.viewport.gaps.len(),
         amplitude_range(trace.viewport)
     )
+}
+
+/// Whether a held viewport was drawn through the filter now requested.
+pub(crate) fn matches_display_filter(
+    viewport: &WaveformViewport,
+    wanted: Option<eew_protocol::WaveformDisplayFilter>,
+) -> bool {
+    matches!(
+        (
+            viewport
+                .display_filter
+                .as_ref()
+                .map(|applied| applied.filter),
+            wanted
+        ),
+        (None, None)
+            | (
+                Some(eew_backend::DisplayFilter::BandPass2To5Hz),
+                Some(eew_protocol::WaveformDisplayFilter::BandPass2To5Hz)
+            )
+    )
+}
+
+/// Name of the single registered display filter, as labels show it.
+pub(crate) const DISPLAY_FILTER_NAME: &str = "2\u{2013}5 Hz display filter";
+
+/// What a viewport's values are: its units, and the display filter the
+/// backend says it applied. Taken from the viewport, never from the current
+/// switch, so a trace drawn before the switch changed keeps its own label.
+pub(crate) fn values_label(viewport: &WaveformViewport) -> String {
+    let units = viewport.units.as_deref().unwrap_or("unknown units");
+    if viewport.display_filter.is_some() {
+        format!("{units} \u{b7} {DISPLAY_FILTER_NAME}")
+    } else {
+        units.to_owned()
+    }
+}
+
+/// How the requested traces are drawn, for a view's caption.
+pub(crate) const fn drawn_counts(
+    filter: Option<eew_protocol::WaveformDisplayFilter>,
+) -> &'static str {
+    match filter {
+        None => "raw counts",
+        Some(eew_protocol::WaveformDisplayFilter::BandPass2To5Hz) => {
+            "counts through the 2\u{2013}5 Hz display filter"
+        }
+    }
+}
+
+/// Translucent tint for spans where the display filter is still settling.
+pub(crate) fn settling_fill() -> egui::Color32 {
+    paint(status::INFO).linear_multiply(SETTLING_ALPHA)
+}
+
+const SETTLING_ALPHA: f32 = 0.14;
+
+/// The console-wide switch for drawing station traces through the registered
+/// causal 2–5 Hz band-pass. Detection, motion and alerts never read it.
+pub(crate) fn display_filter_toggle(
+    ui: &mut egui::Ui,
+    filter: &mut Option<eew_protocol::WaveformDisplayFilter>,
+) {
+    let on = filter.is_some();
+    let response = ui.selectable_label(on, "2\u{2013}5 Hz").on_hover_text(
+        "Draw station traces through a causal 2\u{2013}5 Hz Butterworth band-pass. \
+         Display only: detection, motion and alerts use the original samples. \
+         The filter restarts after every gap; tinted spans are still settling.",
+    );
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_label(if on {
+            "2 to 5 hertz display filter, on"
+        } else {
+            "2 to 5 hertz display filter, off"
+        });
+    });
+    if response.clicked() {
+        *filter = if on {
+            None
+        } else {
+            Some(eew_protocol::WaveformDisplayFilter::BandPass2To5Hz)
+        };
+    }
 }
 
 /// Registers one selectable, named widget per painted lane.
@@ -764,7 +857,7 @@ pub(super) fn show(
                     egui::Align2::LEFT_TOP,
                     format!(
                         "{} \u{b7} {}",
-                        trace.viewport.units.as_deref().unwrap_or("unknown units"),
+                        values_label(trace.viewport),
                         match trace.viewport.reduction {
                             eew_backend::Reduction::ExactSamples => "exact samples",
                             eew_backend::Reduction::MinMaxEnvelope => "min/max envelope",
@@ -1087,6 +1180,29 @@ pub fn build(
                     // read one as the other.
                     pitch: 6.0,
                     rising: true,
+                });
+            }
+        }
+
+        // Where a display filter restarted, its first second is still
+        // settling. Tint it rather than hide it: the values are drawn, and a
+        // reader should not take the transient for ground motion.
+        for span in trace
+            .viewport
+            .display_filter
+            .iter()
+            .flat_map(|applied| &applied.warmup_spans)
+        {
+            let left = x_for(span.start_unix_nanos);
+            let right = x_for(span.end_exclusive_unix_nanos);
+            if right > left {
+                scene.push(Command::FilledRect {
+                    x: left,
+                    y: lane.top,
+                    width: right - left,
+                    height: lane.height,
+                    colour: status::INFO,
+                    alpha: SETTLING_ALPHA,
                 });
             }
         }
@@ -1581,6 +1697,7 @@ mod tests {
             columns,
             gaps: Vec::new(),
             reduction_method: eew_backend::ENVELOPE_METHOD.to_owned(),
+            display_filter: None,
         }
     }
 
@@ -1756,6 +1873,89 @@ mod tests {
         assert_eq!(scene.width(), 800);
         assert_eq!(scene.height(), 400);
         assert!(scene.commands().is_empty());
+    }
+
+    fn filtered(warmup: Vec<GapSpan>) -> WaveformViewport {
+        WaveformViewport {
+            display_filter: Some(eew_backend::AppliedDisplayFilter {
+                filter: eew_backend::DisplayFilter::BandPass2To5Hz,
+                method: "eew-core/causal-butterworth-passband/1".to_owned(),
+                high_pass_hz: 2.0,
+                low_pass_hz: 5.0,
+                preroll_nanos: eew_backend::DISPLAY_FILTER_PREROLL_NANOS,
+                warmup_nanos: eew_backend::DISPLAY_FILTER_WARMUP_NANOS,
+                warmup_spans: warmup,
+            }),
+            ..viewport(Reduction::ExactSamples)
+        }
+    }
+
+    fn settling_bands(viewport: &WaveformViewport) -> Vec<(f32, f32)> {
+        let scene = build(
+            &[Trace {
+                canonical_source: "FDSN:XF_TEST_00_H_H_Z",
+                viewport,
+            }],
+            &MarkerProjection::default(),
+            Rect::new(0.0, 0.0, 800.0, 400.0),
+            None,
+            None,
+        );
+        scene
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                eew_viz::raster::Command::FilledRect {
+                    x, width, colour, ..
+                } if *colour == eew_viz::tokens::status::INFO => Some((*x, *width)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_display_filter_tints_its_settling_span_and_names_itself() {
+        let raw = viewport(Reduction::ExactSamples);
+        assert!(settling_bands(&raw).is_empty());
+        assert_eq!(super::values_label(&raw), "counts");
+
+        let settled = filtered(Vec::new());
+        assert!(settling_bands(&settled).is_empty());
+        assert_eq!(
+            super::values_label(&settled),
+            "counts \u{b7} 2\u{2013}5 Hz display filter"
+        );
+
+        let restarted = filtered(vec![GapSpan {
+            start_unix_nanos: ORIGIN + 500_000_000,
+            end_exclusive_unix_nanos: ORIGIN + 1_000_000_000,
+        }]);
+        let bands = settling_bands(&restarted);
+        assert_eq!(bands.len(), 1);
+        let plot = 800.0 - super::LABEL_W;
+        assert!((bands[0].0 - (super::LABEL_W + plot * 0.5)).abs() < 0.1);
+        assert!((bands[0].1 - plot * 0.5).abs() < 0.1);
+        let label = lane_accessible_label(
+            &Trace {
+                canonical_source: "FDSN:XF_TEST_00_H_H_Z",
+                viewport: &restarted,
+            },
+            &MarkerProjection::default(),
+            None,
+        );
+        assert!(label.contains("2\u{2013}5 Hz display filter"), "{label}");
+        assert!(label.contains("still settling in 1 span(s)"), "{label}");
+    }
+
+    #[test]
+    fn a_held_viewport_satisfies_only_the_filter_it_was_drawn_through() {
+        let wanted = Some(eew_protocol::WaveformDisplayFilter::BandPass2To5Hz);
+        let raw = viewport(Reduction::ExactSamples);
+        let filtered = filtered(Vec::new());
+        assert!(super::matches_display_filter(&raw, None));
+        assert!(!super::matches_display_filter(&raw, wanted));
+        assert!(super::matches_display_filter(&filtered, wanted));
+        assert!(!super::matches_display_filter(&filtered, None));
     }
 
     #[test]

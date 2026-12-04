@@ -1388,6 +1388,7 @@ mod tests {
                 )
                 .expect("the end is valid"),
                 maximum_points: 300,
+                display_filter: None,
             },
             &[eew_backend::SampleRun {
                 start_utc: origin,

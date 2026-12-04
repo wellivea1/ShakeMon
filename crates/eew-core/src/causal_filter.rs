@@ -248,6 +248,21 @@ impl CausalPassbandDesign {
     }
 }
 
+/// Runs the registered two-section recurrence from rest over one contiguous
+/// run of samples. It uses the same coefficients and state update as the
+/// stream analyzer but keeps no state between calls, so a caller restarts it
+/// at every gap. Display paths use it; it publishes no scientific product.
+///
+/// # Errors
+///
+/// Returns [`CausalPassbandError`] for a non-finite input or output.
+pub fn filter_contiguous_from_rest(
+    design: CausalPassbandDesign,
+    values: &[f64],
+) -> Result<Vec<f64>, CausalPassbandError> {
+    StreamFilterState::new(design).process(values)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct CausalPassbandFrequencyResponse {
     pub frequency_hz: f64,

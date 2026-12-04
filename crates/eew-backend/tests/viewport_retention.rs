@@ -141,6 +141,7 @@ fn retained_development_viewport_memory_probe() -> Result<(), Box<dyn Error>> {
                             start_utc: timestamp(left),
                             end_utc: timestamp(left + window),
                             maximum_points: 8192,
+                            display_filter: None,
                         }),
                         ..Default::default()
                     },

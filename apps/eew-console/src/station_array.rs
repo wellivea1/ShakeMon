@@ -349,6 +349,7 @@ pub(super) fn admit_traces(
     ) {
         ctx.request_repaint_after(delay);
     }
+    let wanted = console.requests.display_filter;
     if console.requests.viewports(
         &console.client,
         &console.backend,
@@ -363,6 +364,7 @@ pub(super) fn admit_traces(
                         v.requested_end_exclusive_unix_nanos,
                     ) == window
                         && v.envelope_bin_count.is_none_or(|n| n >= points)
+                        && waveform_view::matches_display_filter(v, wanted)
                 }),
                 console
                     .projected
@@ -582,6 +584,18 @@ pub(super) fn trace(
                 );
             }
         }
+        // A display filter's first second after a restart is still settling.
+        for span in v.display_filter.iter().flat_map(|f| &f.warmup_spans) {
+            let l = x(span.start_unix_nanos.max(a));
+            let r = x(span.end_exclusive_unix_nanos.min(b));
+            if r > l {
+                p.rect_filled(
+                    Rect::from_min_max(pos2(l, rect.top()), pos2(r, rect.bottom())),
+                    0.,
+                    waveform_view::settling_fill(),
+                );
+            }
+        }
         let columns = sample_columns(v, a, b, (rect.width().ceil() as usize).clamp(1, 1600));
         let range = columns
             .iter()
@@ -643,7 +657,7 @@ pub(super) fn trace(
                     "{} – {} {}",
                     amplitude(range.0),
                     amplitude(range.1),
-                    v.units.as_deref().unwrap_or("units unknown")
+                    waveform_view::values_label(v)
                 );
                 let painter = ui.painter_at(header);
                 let galley = painter.layout_no_wrap(label, FontId::monospace(10.), secondary);
@@ -720,9 +734,7 @@ pub(super) fn trace(
                 "{source} · {} to {} UTC · {}",
                 time_label(a),
                 time_label(b),
-                viewport
-                    .and_then(|v| v.units.as_deref())
-                    .unwrap_or("no samples")
+                viewport.map_or_else(|| "no samples".to_owned(), waveform_view::values_label)
             ),
         )
     });
@@ -1021,7 +1033,11 @@ pub(super) fn show(console: &mut Console, ui: &mut Ui, now: Instant) {
             } else if let Some(t) = cursor {
                 ui.monospace(format!("{} UTC", time_label(t)));
             }
-            ui.weak("Sample time · raw counts · independent channel scales");
+            waveform_view::display_filter_toggle(ui, &mut console.requests.display_filter);
+            ui.weak(format!(
+                "Sample time · {} · independent channel scales",
+                waveform_view::drawn_counts(console.requests.display_filter)
+            ));
         });
     });
     let axis_filter = console.array.axis;
@@ -1291,7 +1307,7 @@ fn instrument_record(console: &mut Console, ui: &mut Ui, station: &Station) {
                     ui.weak(format!(
                         "{} Hz · {} · {}–{} UTC",
                         v.sample_rate_hz,
-                        v.units.as_deref().unwrap_or("units unknown"),
+                        waveform_view::values_label(v),
                         time_label(v.returned_start_unix_nanos),
                         time_label(v.returned_end_exclusive_unix_nanos)
                     ));
@@ -1548,9 +1564,10 @@ pub(super) fn dock(console: &mut Console, ui: &mut Ui, beside: bool) {
     };
     if let Some((a, b)) = span {
         ui.small(format!(
-            "{}–{} UTC · raw counts",
+            "{}–{} UTC · {}",
             time_label(a),
-            time_label(b)
+            time_label(b),
+            waveform_view::drawn_counts(console.requests.display_filter)
         ));
     }
     if beside {
@@ -1663,6 +1680,7 @@ mod tests {
             samples:vec![1.,2.,80.,100.],columns:vec![],
             gaps:serde_json::from_value(serde_json::json!([{"start_unix_nanos":2000000000i64,"end_exclusive_unix_nanos":8000000000i64}])).unwrap(),
             reduction_method:"exact".into(),
+            display_filter: None,
         }
     }
     #[test]

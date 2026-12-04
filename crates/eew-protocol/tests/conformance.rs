@@ -19,7 +19,7 @@ use eew_protocol::{
     OpaqueId, PROTOCOL_VERSION, PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2, ProtocolErrorMessage,
     ProtocolTimestamp, Rate, Recovery, ReducerError, ReplaceMonitoredSite, Revision,
     SNAPSHOT_SCHEMA_V2, Sequence, ServerHello, Sha256Hex, SitePersistencePolicy, SitePrivacyPolicy,
-    Snapshot, WaveformRepresentation, WaveformViewportRequest,
+    Snapshot, WaveformDisplayFilter, WaveformRepresentation, WaveformViewportRequest,
 };
 use jsonschema::{Draft, JSONSchema};
 use serde_json::Value;
@@ -477,6 +477,7 @@ fn every_rust_command_shape_matches_the_canonical_schema() -> Result<(), Box<dyn
                     start_utc: ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
                     end_utc: ProtocolTimestamp::parse("2026-08-20T00:00:10Z")?,
                     maximum_points: 1_024,
+                    display_filter: None,
                 }),
                 ..empty.clone()
             },
@@ -527,6 +528,47 @@ fn every_rust_command_shape_matches_the_canonical_schema() -> Result<(), Box<dyn
             command.command_type
         );
     }
+    Ok(())
+}
+
+#[test]
+fn viewport_display_filter_is_optional_and_registered() -> Result<(), Box<dyn Error>> {
+    let mut request = command(
+        CommandType::RequestWaveformViewport,
+        CommandArguments {
+            viewport: Some(WaveformViewportRequest {
+                request_id: id("viewport.filtered")?,
+                canonical_source: "FDSN:XF_TEST_00_H_H_Z".to_owned(),
+                representation: WaveformRepresentation::RawCounts,
+                start_utc: ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
+                end_utc: ProtocolTimestamp::parse("2026-08-20T00:00:10Z")?,
+                maximum_points: 1_024,
+                display_filter: None,
+            }),
+            ..CommandArguments::default()
+        },
+    )?;
+    // An unfiltered request keeps its earlier wire form.
+    let old = serde_json::to_value(&request)?;
+    assert!(old["arguments"]["viewport"].get("display_filter").is_none());
+    assert!(current_schema_accepts("command", &old)?);
+
+    if let Some(viewport) = request.arguments.viewport.as_mut() {
+        viewport.display_filter = Some(WaveformDisplayFilter::BandPass2To5Hz);
+    }
+    request.validate(limits())?;
+    let mut wire = serde_json::to_value(&request)?;
+    assert_eq!(
+        wire["arguments"]["viewport"]["display_filter"],
+        "band_pass_2_to_5_hz"
+    );
+    assert!(current_schema_accepts("command", &wire)?);
+    assert_eq!(serde_json::from_value::<Command>(wire.clone())?, request);
+
+    // Only registered filters exist; a client cannot name its own band.
+    wire["arguments"]["viewport"]["display_filter"] = serde_json::json!("band_pass_1_to_10_hz");
+    assert!(serde_json::from_value::<Command>(wire.clone()).is_err());
+    assert!(!current_schema_accepts("command", &wire)?);
     Ok(())
 }
 
