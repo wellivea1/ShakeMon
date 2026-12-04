@@ -16,23 +16,49 @@ use serde::{Deserialize, Serialize};
 pub(crate) enum Cue {
     #[default]
     Off,
-    Chime,
-    TwoNote,
+    /// Saved as "chime" before its rename; a saved "two_note", now removed,
+    /// plays this instead of failing to load.
+    #[serde(rename = "chime", alias = "two_note")]
+    Electro,
+    Tap,
+    Blip,
+    Triad,
+    Rise,
+    Pulse,
 }
 
 impl Cue {
+    /// Every cue in the order setup lists them: off, short, then long.
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Off,
+        Self::Tap,
+        Self::Blip,
+        Self::Electro,
+        Self::Triad,
+        Self::Rise,
+        Self::Pulse,
+    ];
+
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
-            Self::Chime => "Chime",
-            Self::TwoNote => "Two-note",
+            Self::Electro => "Electro",
+            Self::Tap => "Tap",
+            Self::Blip => "Blip",
+            Self::Triad => "Triad",
+            Self::Rise => "Rise",
+            Self::Pulse => "Pulse",
         }
     }
     fn samples(self) -> Option<SamplesBuffer> {
         let bytes: &[u8] = match self {
             Self::Off => return None,
-            Self::Chime => include_bytes!("../../../assets/alert-sounds/chime.wav"),
-            Self::TwoNote => include_bytes!("../../../assets/alert-sounds/two-note.wav"),
+            Self::Electro => include_bytes!("../../../assets/alert-sounds/electro.wav"),
+            Self::Tap => include_bytes!("../../../assets/alert-sounds/tap.wav"),
+            Self::Blip => include_bytes!("../../../assets/alert-sounds/blip.wav"),
+            Self::Triad => include_bytes!("../../../assets/alert-sounds/triad.wav"),
+            Self::Rise => include_bytes!("../../../assets/alert-sounds/rise.wav"),
+            Self::Pulse => include_bytes!("../../../assets/alert-sounds/pulse.wav"),
         };
         let mut file = hound::WavReader::new(Cursor::new(bytes)).ok()?;
         let spec = file.spec();
@@ -229,23 +255,47 @@ mod tests {
     use rodio::Source;
 
     #[test]
-    fn bundled_cues_are_short_audible_mono_and_preferences_survive_restart()
+    fn bundled_cues_are_audible_mono_and_span_short_to_long()
     -> Result<(), Box<dyn std::error::Error>> {
-        for cue in [Cue::Chime, Cue::TwoNote] {
+        let mut durations = Vec::new();
+        for cue in Cue::ALL.into_iter().filter(|cue| *cue != Cue::Off) {
             let source = cue.samples().ok_or("missing waveform")?;
             assert_eq!(source.channels(), 1);
             assert_eq!(source.sample_rate(), 44_100);
             let duration = source.total_duration().ok_or("duration")?;
-            assert!((Duration::from_millis(400)..Duration::from_secs(1)).contains(&duration));
+            assert!(
+                (Duration::from_millis(200)..Duration::from_secs(4)).contains(&duration),
+                "{cue:?} lasts {duration:?}"
+            );
             let peak = source.fold(0_f32, |p, s| p.max(s.abs()));
-            assert!((0.70..0.74).contains(&peak));
+            assert!((0.70..0.74).contains(&peak), "{cue:?} peaks at {peak}");
+            durations.push(duration);
         }
+        // Shorter and longer choices than the original half-second chime.
+        assert!(durations.iter().any(|d| *d < Duration::from_millis(400)));
+        assert!(durations.iter().any(|d| *d > Duration::from_secs(1)));
+        assert!(durations.iter().any(|d| *d > Duration::from_secs(3)));
+        Ok(())
+    }
+
+    #[test]
+    fn saved_sounds_survive_restart_and_the_rename() -> Result<(), Box<dyn std::error::Error>> {
         let home = tempfile::tempdir()?;
         let path = Some(home.path().join("alert-sound.json"));
         let mut sound = Sound::load(path.clone());
         assert_eq!(sound.cue, Cue::Off);
-        sound.select(Cue::Chime);
-        assert_eq!(Sound::load(path).cue, Cue::Chime);
+        sound.select(Cue::Pulse);
+        assert_eq!(Sound::load(path.clone()).cue, Cue::Pulse);
+        // Earlier builds saved "chime" and "two_note".
+        for saved in ["\"chime\"", "\"two_note\""] {
+            std::fs::write(path.as_ref().ok_or("path")?, saved)?;
+            assert_eq!(Sound::load(path.clone()).cue, Cue::Electro);
+        }
+        sound.select(Cue::Electro);
+        assert_eq!(
+            std::fs::read_to_string(path.as_ref().ok_or("path")?)?.trim(),
+            "\"chime\""
+        );
         Ok(())
     }
 

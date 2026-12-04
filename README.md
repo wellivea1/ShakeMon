@@ -47,7 +47,7 @@ In the Windows tester, open **Tools → Station coverage**. Expand a preset to i
 
 Open **Your location** and search for a place, pick a point on the map, or enter coordinates. Select **Save location** to store it privately on this computer. [Set your location](guide/console.md#set-your-location)
 
-Move the pointer to the top center of either map, or press **F10**, to open the program menu. **Workspaces** opens the station and network views. Under **Tools → Alert display and sound**, choose **Chime** or **Two-note** and select **Test sound** to hear it. New installations start with sound off.
+Move the pointer to the top center of either map, or press **F10**, to open the program menu. **Workspaces** opens the station and network views. Under **Tools → Alert display and sound**, choose a sound and select **Test sound** to hear it: **Tap** and **Blip** are short, **Electro** is half a second, **Triad** and **Rise** last about a second and **Pulse** repeats for over three seconds. New installations start with sound off.
 
 ### Preview a sample alert
 

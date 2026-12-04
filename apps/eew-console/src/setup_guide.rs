@@ -845,7 +845,7 @@ fn alerts(ui: &mut Ui, inputs: &Inputs, keep_on_top: &mut bool, action: &mut Opt
     ui.strong("Alert sound");
     let mut choice = inputs.cue;
     ui.horizontal_wrapped(|ui| {
-        for cue in [Cue::Off, Cue::Chime, Cue::TwoNote] {
+        for cue in Cue::ALL {
             if ui.radio_value(&mut choice, cue, cue.label()).changed() {
                 *action = Some(Action::SetSound(cue));
             }
