@@ -40,6 +40,9 @@ An object entry can override the shared wait for that triplet with
 `maximum_wait_nanos`. The shared wait and deadline-only release accept up to
 five seconds. An explicit triplet using `complete_triplet_or_deadline` or
 `precision_aligned_triplet_or_deadline` can select up to fifteen seconds.
+A window opened before all three components have arrived waits at most
+eight seconds, so stations starting together do not release their held
+windows at once.
 The precision-aligned setting uses the assembled window's existing timing
 basis and precision limits to accept contiguous, uniquely owned coverage.
 Late delivery and incomplete, conflicting or discontinuous coverage retain
