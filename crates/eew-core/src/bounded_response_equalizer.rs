@@ -583,13 +583,15 @@ fn design_bounded_full_response_scoped(
     } else {
         &[FULL_RESPONSE_TARGET_DELAY_SAMPLES]
     };
+    let design_grid = SweepGrid::new(&context, FULL_RESPONSE_DESIGN_POINTS);
+    let validation_grid = SweepGrid::new(&context, FULL_RESPONSE_VALIDATION_POINTS);
     let mut selected = None;
     'delays: for &target_delay_samples in delays {
         let target_delay = bounded_index_as_f64(target_delay_samples);
         let (gram, vector) = if rpv_phase_slope {
-            rpv_phase_slope_system::build_phase_slope_system(&context)?
+            rpv_phase_slope_system::build_phase_slope_system(&context, &design_grid)?
         } else {
-            build_normal_system(&context, compensated, target_delay)?
+            build_normal_system(&context, &design_grid, compensated, target_delay)?
         };
         let target_delay_seconds = target_delay / sample_rate_hz;
         for &tap_count in tap_counts {
@@ -603,8 +605,8 @@ fn design_bounded_full_response_scoped(
                     ) => continue,
                     Err(error) => return Err(error),
                 };
-                let check = evaluate_sweep(&context, &taps, FULL_RESPONSE_DESIGN_POINTS)?;
-                let fine = evaluate_sweep(&context, &taps, FULL_RESPONSE_VALIDATION_POINTS)?;
+                let check = evaluate_sweep_on(&context, &design_grid, &taps)?;
+                let fine = evaluate_sweep_on(&context, &validation_grid, &taps)?;
                 let resolution = match resolution_check(check, fine) {
                     Ok(value) => value,
                     Err(BoundedResponseCorrectionRejection::ResolutionDidNotConverge {
@@ -1366,33 +1368,25 @@ fn expand_gram_diagonals(diagonals: &[f64; GRAM_DIAGONAL_COUNT]) -> Vec<f64> {
 
 fn build_normal_system(
     context: &ResponseContext<'_>,
+    grid: &SweepGrid,
     compensated: bool,
     target_delay_samples: f64,
 ) -> Result<(Vec<f64>, Vec<f64>), BoundedResponseCorrectionRejection> {
+    debug_assert_eq!(grid.frequencies.len(), FULL_RESPONSE_DESIGN_POINTS);
     let mut diagonals = [0.0_f64; GRAM_DIAGONAL_COUNT];
     let mut vector = vec![0.0_f64; FULL_RESPONSE_MAX_TAPS];
     let mut diagonal_errors = [0.0_f64; GRAM_DIAGONAL_COUNT];
     let mut vector_errors = vec![0.0_f64; vector.len()];
     for point in 0..FULL_RESPONSE_DESIGN_POINTS {
-        let frequency_hz = frequency_at(
-            context.passband_low_hz,
-            context.passband_high_hz,
-            point,
-            FULL_RESPONSE_DESIGN_POINTS,
-        );
+        let frequency_hz = grid.frequencies[point];
         let omega = std::f64::consts::TAU * frequency_hz / context.sample_rate_hz;
-        let q = context
-            .actual_response(frequency_hz)
-            .and_then(|value| Some(value.multiply(context.base_response(frequency_hz)?)))
+        let (q, target) = grid.responses[point]
             .ok_or(BoundedResponseCorrectionRejection::NonFiniteDerivedResponse)?;
-        let target = context
-            .target_response(frequency_hz)
-            .map(|value| {
-                let angle = -omega * target_delay_samples;
-                let (sine, cosine) = angle.sin_cos();
-                value.multiply(Complex::new(cosine, sine))
-            })
-            .ok_or(BoundedResponseCorrectionRejection::NonFiniteDerivedResponse)?;
+        let target = {
+            let angle = -omega * target_delay_samples;
+            let (sine, cosine) = angle.sin_cos();
+            target.multiply(Complex::new(cosine, sine))
+        };
         let q_magnitude_squared = q.real.mul_add(q.real, q.imaginary * q.imaginary);
         let q_conjugate_target = q.conjugate().multiply(target);
         for row in 0..FULL_RESPONSE_MAX_TAPS {
@@ -1513,28 +1507,87 @@ fn solve_candidate(
     Ok(rhs)
 }
 
+/// The parts of a sweep that do not depend on the residual FIR: the grid
+/// frequencies, `actual × base` and the target at each one, and each tap's
+/// `(sin, cos)` of `-omega * index`, computed exactly as `fir_response` does.
+/// Every candidate and delay of one design shares them. A non-finite point is
+/// kept as `None` and refused where a sweep or normal system reaches it.
+struct SweepGrid {
+    frequencies: Vec<f64>,
+    responses: Vec<Option<(Complex, Complex)>>,
+    tap_phasors: Vec<(f64, f64)>,
+}
+
+impl SweepGrid {
+    fn new(context: &ResponseContext<'_>, points: usize) -> Self {
+        let (low, high) = (context.passband_low_hz, context.passband_high_hz);
+        let frequencies = (0..points)
+            .map(|point| frequency_at(low, high, point, points))
+            .collect::<Vec<_>>();
+        let responses = frequencies
+            .iter()
+            .map(|&frequency_hz| {
+                let actual = context
+                    .actual_response(frequency_hz)
+                    .and_then(|value| Some(value.multiply(context.base_response(frequency_hz)?)))?;
+                Some((actual, context.target_response(frequency_hz)?))
+            })
+            .collect();
+        let mut tap_phasors = Vec::with_capacity(points * FULL_RESPONSE_MAX_TAPS);
+        for &frequency_hz in &frequencies {
+            let omega = std::f64::consts::TAU * frequency_hz / context.sample_rate_hz;
+            for index in 0..FULL_RESPONSE_MAX_TAPS {
+                let angle = -omega * bounded_index_as_f64(index);
+                tap_phasors.push(angle.sin_cos());
+            }
+        }
+        Self {
+            frequencies,
+            responses,
+            tap_phasors,
+        }
+    }
+
+    /// `fir_response` at one grid point, from the shared phasors.
+    fn fir_response(&self, point: usize, taps: &[f64], sample_rate_hz: f64) -> Option<Complex> {
+        if taps.len() > FULL_RESPONSE_MAX_TAPS {
+            return fir_response(taps, self.frequencies[point], sample_rate_hz);
+        }
+        let start = point * FULL_RESPONSE_MAX_TAPS;
+        let mut response = Complex::new(0.0, 0.0);
+        for (tap, &(sine, cosine)) in taps.iter().zip(&self.tap_phasors[start..]) {
+            response = response.add(Complex::new(*tap * cosine, *tap * sine));
+        }
+        response.is_finite().then_some(response)
+    }
+}
+
 fn evaluate_sweep(
     context: &ResponseContext<'_>,
     taps: &[f64],
     points: usize,
 ) -> Result<SweepMetrics, BoundedResponseCorrectionRejection> {
+    evaluate_sweep_on(context, &SweepGrid::new(context, points), taps)
+}
+
+fn evaluate_sweep_on(
+    context: &ResponseContext<'_>,
+    grid: &SweepGrid,
+    taps: &[f64],
+) -> Result<SweepMetrics, BoundedResponseCorrectionRejection> {
     let low = context.passband_low_hz;
     let high = context.passband_high_hz;
+    let points = grid.frequencies.len();
     let mut phases = Vec::with_capacity(points);
     let mut magnitudes = Vec::with_capacity(points);
     let mut maximum_fir_gain = 0.0_f64;
     for point in 0..points {
-        let frequency_hz = frequency_at(low, high, point, points);
-        let actual = context
-            .actual_response(frequency_hz)
-            .and_then(|value| Some(value.multiply(context.base_response(frequency_hz)?)))
+        let (actual, target) = grid.responses[point]
             .ok_or(BoundedResponseCorrectionRejection::NonFiniteDerivedResponse)?;
-        let fir = fir_response(taps, frequency_hz, context.sample_rate_hz)
+        let fir = grid
+            .fir_response(point, taps, context.sample_rate_hz)
             .ok_or(BoundedResponseCorrectionRejection::NonFiniteDerivedResponse)?;
         maximum_fir_gain = maximum_fir_gain.max(fir.magnitude());
-        let target = context
-            .target_response(frequency_hz)
-            .ok_or(BoundedResponseCorrectionRejection::NonFiniteDerivedResponse)?;
         let ratio = actual
             .multiply(fir)
             .divide(target)
