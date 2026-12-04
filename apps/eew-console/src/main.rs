@@ -814,6 +814,9 @@ impl Console {
             operator: {
                 let mut w = operator::Workspace::default();
                 w.apply_startup_layout(home);
+                if setup.first_run() {
+                    w.map_only();
+                }
                 w.current_capture = std::env::args().any(|s| s == "--screenshot-at-current");
                 w
             },
@@ -1834,6 +1837,9 @@ impl eframe::App for Console {
         }
         self.show_location_sheet(ctx);
         self.show_setup_guide(ctx);
+        if !self.setup.is_open() && !self.guide.is_open() {
+            self.operator.end_map_only();
+        }
         // Text fields and controls resolve focus and consume input before the
         // canvas/global bindings run. A click-and-type frame must not leak a
         // space into replay control or a letter into a layer toggle.

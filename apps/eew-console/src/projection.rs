@@ -327,6 +327,11 @@ fn original_arrival_parent<'a>(
     })
 }
 
+/// Onset of weak shaking (intensity II): 0.17 %g, Wald et al. (1999).
+pub(crate) const PERCEPTIBLE_PGA_SI: f64 = 0.0017 * 9.806_65;
+/// Onset of weak shaking (intensity II): 0.1 cm/s, Wald et al. (1999).
+pub(crate) const PERCEPTIBLE_PGV_SI: f64 = 0.001;
+
 impl Projected {
     pub fn from_backend(backend: &crate::client::BackendView, now: std::time::Instant) -> Self {
         let source_now = backend.publication_monotonic_at(now);
@@ -2260,6 +2265,23 @@ impl Projected {
         self.motions
             .iter()
             .find(|f| measure.legacy_unit_scale(&f.measure, &f.units).is_some())
+    }
+
+    /// Whether the selected direct-motion field shows shaking a person could
+    /// feel: some cell at or above the onset of intensity II in the Wald et
+    /// al. (1999) instrumental tables, 0.17 %g PGA or 0.1 cm/s PGV. Station
+    /// noise sits far below it, so Map + alert draws nothing at quiet times.
+    pub(crate) fn direct_field_perceptible(&self, measure: eew_viz::ramp::Measure) -> bool {
+        let floor = match measure {
+            eew_viz::ramp::Measure::Pga => PERCEPTIBLE_PGA_SI,
+            eew_viz::ramp::Measure::Pgv => PERCEPTIBLE_PGV_SI,
+        };
+        self.direct_nowcast(measure).is_some_and(|frame| {
+            frame
+                .cells
+                .iter()
+                .any(|cell| cell.value_si.is_some_and(|value| value >= floor))
+        })
     }
 
     pub(crate) fn map_prefers_direct(&self) -> bool {
@@ -5797,6 +5819,101 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn map_alert_draws_a_direct_field_only_once_shaking_is_perceptible() {
+        use eew_products::direct_motion::{
+            self, DirectMotionNowcast, MotionMeasure, NowcastConfig, NowcastInput,
+        };
+        let build = |peak: f64| {
+            let mut parent = motion_fixture();
+            parent.payload["location"] =
+                serde_json::json!({"latitude_deg":35.0,"longitude_deg":-117.05,"depth_km":0.0});
+            for axis in [
+                "z_up",
+                "north",
+                "east",
+                "horizontal_vector",
+                "three_component_vector",
+            ] {
+                parent.payload["pga"]["peaks"][axis] = serde_json::json!(peak);
+            }
+            let motion: eew_products::ground_motion_v2::StationMotionObservation =
+                serde_json::from_value(parent.payload.clone()).unwrap();
+            let now = parent.created_utc.unix_nanos();
+            let config = NowcastConfig {
+                grid: eew_products::grid::Grid::new(
+                    "direct-fixture",
+                    34.9,
+                    35.1,
+                    -117.1,
+                    -116.9,
+                    1,
+                    2,
+                )
+                .unwrap(),
+                radius_km: 1.0,
+                decay_exponent: 1.2,
+                extrapolation_radius_km: 1.0,
+                maximum_data_age_nanos: 10_000_000_000,
+            };
+            let inputs = vec![NowcastInput {
+                site_id: "test.station".to_owned(),
+                motion,
+                revision: 1,
+                payload_sha256: "f".repeat(64),
+                expiry_unix_nanos: now + 10_000_000_000,
+            }];
+            let frame = DirectMotionNowcast {
+                live_timing: None,
+                schema_version: direct_motion::SCHEMA.to_owned(),
+                product_id: "direct.fixture".to_owned(),
+                revision: 1,
+                model_id: direct_motion::MODEL_ID.to_owned(),
+                configuration_sha256: "a".repeat(64),
+                cells: direct_motion::compute_cells(
+                    &config,
+                    MotionMeasure::Pga,
+                    now,
+                    &inputs,
+                    false,
+                )
+                .unwrap(),
+                config,
+                measure: MotionMeasure::Pga,
+                session_start_unix_nanos: now,
+                available_at_unix_nanos: now,
+                expiry_unix_nanos: now + 10_000_000_000,
+                inputs,
+                include_mmi: false,
+                mmi_coefficient_bits_sha256: None,
+                experimental: true,
+                warning_capability: false,
+                qualification: direct_motion::QUALIFICATION.to_owned(),
+            };
+            let mut item = envelope(
+                "direct.fixture",
+                ProductKind::GroundMotionGrid,
+                Lifecycle::Active,
+                serde_json::to_value(&frame).unwrap(),
+            );
+            item.payload_schema_version = direct_motion::SCHEMA.to_owned();
+            item.producer.configuration_sha256 = Sha256Hex::parse(&"a".repeat(64)).unwrap();
+            item.expiry_utc = Some(ProtocolTimestamp::from_utc(
+                UtcTimestamp::from_unix_nanos(frame.expiry_unix_nanos).unwrap(),
+            ));
+            Projected::from_envelopes(std::slice::from_ref(&item))
+        };
+        // Station noise of 0.1 cm/s2 is far below weak shaking.
+        let quiet = build(0.001);
+        assert_eq!(quiet.direct_nowcasts().len(), 1);
+        assert!(!quiet.direct_field_perceptible(eew_viz::ramp::Measure::Pga));
+        // 0.05 m/s2 (about 0.5 %g) is weak, felt shaking.
+        let felt = build(0.05);
+        assert!(felt.direct_field_perceptible(eew_viz::ramp::Measure::Pga));
+        assert!(!felt.direct_field_perceptible(eew_viz::ramp::Measure::Pgv));
+        assert!((super::PERCEPTIBLE_PGA_SI - 0.016_67).abs() < 0.000_01);
+    }
+
     #[test]
     fn direct_motion_reader_map_inspector_and_accessibility_keep_zero_missing_and_unknown() {
         use eew_products::direct_motion::{

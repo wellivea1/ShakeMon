@@ -560,6 +560,11 @@ impl Setup {
         self.current
     }
 
+    /// A fresh install: no saved layout yet, and setup opened by itself.
+    pub(super) fn first_run(&self) -> bool {
+        !self.completed && self.draft.as_ref().is_some_and(|draft| draft.automatic)
+    }
+
     pub(super) fn watch_site_path(&self) -> Option<PathBuf> {
         self.path
             .as_ref()
@@ -1024,6 +1029,34 @@ fn layout_preview(ui: &mut Ui, layout: StartupLayout) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_fresh_install_opens_on_a_bare_map() -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("startup-layout.json");
+        assert!(Setup::from_path(Some(path.clone()), true).first_run());
+        // A capture or a requested session never counts as a first run.
+        assert!(!Setup::from_path(Some(path.clone()), false).first_run());
+        assert!(!Setup::isolated().first_run());
+        save_preference(&path, &StartupLayout::default())?;
+        assert!(!Setup::from_path(Some(path), true).first_run());
+
+        let mut workspace = crate::operator::Workspace::default();
+        workspace.apply_startup_layout(StartupLayout::default());
+        assert!(workspace.watch_stations);
+        workspace.map_only();
+        assert!(!workspace.watch_stations && !workspace.linked_dock);
+        // Closing setup without finishing brings the stations back.
+        workspace.end_map_only();
+        assert!(workspace.watch_stations);
+        // Finishing setup applies its layout, and closing then changes nothing.
+        workspace.map_only();
+        workspace.apply_startup_layout(StartupLayout::default());
+        workspace.watch_stations = false;
+        workspace.end_map_only();
+        assert!(!workspace.watch_stations);
+        Ok(())
+    }
 
     #[test]
     fn preparing_an_installed_feed_withholds_offline_map_products_until_a_live_snapshot() {

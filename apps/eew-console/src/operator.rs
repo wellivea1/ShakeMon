@@ -99,11 +99,35 @@ pub(super) struct Workspace {
     pub focus_trace: bool,
     pub capture_alert_update: bool,
     site_time: crate::client::SitePublicationGuard,
+    /// Stations, published layers and trace dock hidden under the first-run
+    /// setup overlay, restored if setup closes without applying a layout.
+    bare_map: Option<(bool, bool, bool)>,
 }
 
 impl Workspace {
+    /// On a fresh install the map stays bare under the setup overlay: no
+    /// stations, no published layers and no trace dock.
+    pub(super) fn map_only(&mut self) {
+        self.bare_map
+            .get_or_insert((self.watch_stations, self.watch_science, self.linked_dock));
+        self.watch_stations = false;
+        self.watch_science = false;
+        self.linked_dock = false;
+    }
+
+    /// Restores the map once the setup overlay is gone, for example after
+    /// Escape or an alert that defers setup.
+    pub(super) fn end_map_only(&mut self) {
+        if let Some((stations, science, dock)) = self.bare_map.take() {
+            self.watch_stations = stations;
+            self.watch_science = science;
+            self.linked_dock = dock;
+        }
+    }
+
     pub(super) fn apply_startup_layout(&mut self, layout: crate::setup::StartupLayout) {
         use crate::setup::TraceDock;
+        self.bare_map = None;
         self.dismiss();
         self.watch_stations = true;
         self.watch_science = true;
@@ -2031,6 +2055,8 @@ impl Console {
             && !self.operator.details
             && self.has_scalar_data()
             && (self.operator.intensity || self.projected.map_field_info(self.measure).is_some())
+            && (!self.projected.map_prefers_direct()
+                || self.projected.direct_field_perceptible(self.measure))
         {
             let (corner, offset) = if viewport.width() > 850. {
                 (Align2::RIGHT_BOTTOM, vec2(-12., -12.))
@@ -2489,7 +2515,13 @@ impl Console {
         let mut layers = self.layers;
         layers.set(Layer::Stations, false);
         layers.set(Layer::Source, false);
-        if self.operator.intensity {
+        // Map + alert shows a direct-motion field only once it reaches
+        // shaking a person could feel; quiet-time station noise stays off it.
+        if self.operator.intensity
+            || (watch
+                && self.projected.map_prefers_direct()
+                && !self.projected.direct_field_perceptible(self.measure))
+        {
             layers.set(Layer::Field, false);
         }
         // Map + alert always marks a saved location, even with the optional
