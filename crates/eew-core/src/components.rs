@@ -886,12 +886,21 @@ pub enum TripletRelease {
 
 impl TripletRelease {
     /// Upper bound for the wait selected by a declared physical triplet.
+    ///
+    /// The precision-aligned release closes a window as soon as all three
+    /// components cover it, so there the bound only lengthens the wait for a
+    /// window that would otherwise close with a component missing. The
+    /// exact-phase release also holds a covered window to its deadline when a
+    /// record join differs by representational jitter. Live stations with
+    /// 6-7 s records completed windows up to 13.3 s after first observation on
+    /// the processing clock (2026-12-04), and each window closed short resets
+    /// the station's correction warm-up.
     #[must_use]
     pub const fn maximum_wait_nanos(self) -> u64 {
         match self {
             Self::Deadline => MAX_COMPONENT_REORDER_WINDOW_NANOS,
             Self::CompleteTripletOrDeadline | Self::PrecisionAlignedTripletOrDeadline => {
-                8_000_000_000
+                15_000_000_000
             }
         }
     }
