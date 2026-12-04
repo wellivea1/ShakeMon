@@ -102,8 +102,10 @@ If intake reaches a different epoch without a prepared response, the affected
 channel reports
 `displacement_response_not_prepared`. Response design happens during the bounded
 preparation stage. Identical response and filter inputs can share a design.
-The `station_response_preparation.reused_designs` count records those shared
-calculations. Each channel retains its own snapshot and epoch identity.
+Successive runs of one rolling supervisor also share designs while the declared
+station set is unchanged. The `station_response_preparation.reused_designs`
+count records the shared calculations in that run. Each channel retains its own
+snapshot and epoch identity.
 The measurement remains experimental.
 
 In working-state mode, a processed station input records `assembly_started_at`

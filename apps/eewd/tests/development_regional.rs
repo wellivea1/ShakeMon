@@ -1301,6 +1301,7 @@ async fn interrupted_checkpoint_case(
                 result: selected.clone(),
                 sha256: selected_hash.clone(),
             }),
+            ..Default::default()
         },
     )
     .await
@@ -1538,6 +1539,7 @@ async fn interrupted_checkpoint_case(
                     result: path,
                     sha256: format!("{:x}", Sha256::digest(&altered)),
                 }),
+                ..Default::default()
             },
         )
         .await
