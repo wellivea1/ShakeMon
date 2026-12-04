@@ -163,7 +163,7 @@ pub enum RecordedTripletResponse {
     #[default]
     CompensatedAnchorV5,
     NyquistRegularizedV6,
-    /// Compensated anchors with the registered seven-to-ten-sample delay search.
+    /// Compensated anchors with the registered seven-to-fifty-sample delay search.
     CompensatedDelaySearchV7,
 }
 

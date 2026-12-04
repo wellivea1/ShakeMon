@@ -4,6 +4,8 @@
 //! has no waveform, network, clock, or provider-specific table access. The
 //! resulting SOS plus FIR design is applied by `response_correction`.
 
+use std::ops::RangeInclusive;
+
 use eew_domain::ContentHash;
 use eew_ingest::{AdmittedInstrumentResponse, AdmittedPoleZero};
 use serde::Serialize;
@@ -41,12 +43,14 @@ pub const BOUNDED_FULL_RESPONSE_EXTREMA_SEMANTICS: &str =
 pub const FULL_RESPONSE_TARGET_HIGH_PASS_ORDER: usize = 4;
 pub const FULL_RESPONSE_TARGET_LOW_PASS_ORDER: usize = 4;
 pub const FULL_RESPONSE_TARGET_DELAY_SAMPLES: usize = 7;
-/// Registered equalization delays for generation /5, tried in this order.
-/// The first is the fixed delay of generations /1 through /4, so a response
-/// that passes there keeps the same design. Each later delay gives the causal
-/// residual one more sample to equalize a longer digital filter; every
-/// accuracy, gain, L1 and transient limit is unchanged.
-pub const FULL_RESPONSE_DELAY_SEARCH_SAMPLES: [usize; 4] = [7, 8, 9, 10];
+/// Registered equalization delays for generation /5, tried in order from the
+/// first to the ceiling. The first is the fixed delay of generations /1
+/// through /4, so a response that passes there keeps the same design. Each
+/// later delay gives the causal residual one more sample to equalize a longer
+/// digital filter, such as a linear-phase datalogger FIR; every accuracy, gain,
+/// L1 and transient limit is unchanged. The ceiling bounds the added latency at
+/// half a second for 100 Hz channels.
+pub const FULL_RESPONSE_DELAY_SEARCH_SAMPLES: RangeInclusive<usize> = 7..=50;
 pub const FULL_RESPONSE_DESIGN_POINTS: usize = 4_097;
 pub const FULL_RESPONSE_VALIDATION_POINTS: usize = 16_385;
 pub const FULL_RESPONSE_MAX_TAPS: usize = 65;
@@ -578,15 +582,15 @@ fn design_bounded_full_response_scoped(
     } else {
         (&TAP_COUNTS, &RIDGE_EXPONENTS)
     };
-    let delays: &[usize] = if delay_search {
-        &FULL_RESPONSE_DELAY_SEARCH_SAMPLES
+    let delays = if delay_search {
+        FULL_RESPONSE_DELAY_SEARCH_SAMPLES
     } else {
-        &[FULL_RESPONSE_TARGET_DELAY_SAMPLES]
+        FULL_RESPONSE_TARGET_DELAY_SAMPLES..=FULL_RESPONSE_TARGET_DELAY_SAMPLES
     };
     let design_grid = SweepGrid::new(&context, FULL_RESPONSE_DESIGN_POINTS);
     let validation_grid = SweepGrid::new(&context, FULL_RESPONSE_VALIDATION_POINTS);
     let mut selected = None;
-    'delays: for &target_delay_samples in delays {
+    'delays: for target_delay_samples in delays {
         let target_delay = bounded_index_as_f64(target_delay_samples);
         let (gram, vector) = if rpv_phase_slope {
             rpv_phase_slope_system::build_phase_slope_system(&context, &design_grid)?

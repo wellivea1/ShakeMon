@@ -2069,7 +2069,7 @@ impl CausalResponseCorrectionAnalyzer {
             } else if self.profile == ResponseCorrectionProfile::NyquistRegularizedV6 {
                 "versioned complete-anchor correction restricted to the explicitly Nyquist-regularized two-origin-zero/six-zero/eleven-pole subset; previous root families are refused; unchanged fitted target, causal residual and transient limits; not generic evalresp equivalence, scientific accuracy, or operational qualification"
             } else if self.profile == ResponseCorrectionProfile::CompensatedDelaySearchV7 {
-                "versioned complete-anchor correction including bounded two-zero/five-pole responses; each channel selects the smallest registered equalization delay of seven to ten samples that meets the unchanged causal residual and transient limits; not generic evalresp equivalence, scientific accuracy, or operational qualification"
+                "versioned complete-anchor correction including bounded two-zero/five-pole responses; each channel selects the smallest registered equalization delay of seven to fifty samples that meets the unchanged causal residual and transient limits; not generic evalresp equivalence, scientific accuracy, or operational qualification"
             } else {
                 "versioned complete-anchor correction including bounded two-zero/five-pole responses; unchanged causal residual and transient limits; not generic evalresp equivalence, scientific accuracy, or operational qualification"
             },
@@ -2363,7 +2363,7 @@ impl CausalResponseCorrectionAnalyzer {
                     ResponseCorrectionImplementation::BoundedFull { .. }
                         if self.profile == ResponseCorrectionProfile::CompensatedDelaySearchV7 =>
                     {
-                        "fourth_order_highpass+fourth_order_lowpass_frequency_dependent_phase_plus_declared_seven_to_ten_sample_equalization_delay_with_bounded_residual"
+                        "fourth_order_highpass+fourth_order_lowpass_frequency_dependent_phase_plus_declared_seven_to_fifty_sample_equalization_delay_with_bounded_residual"
                     }
                     ResponseCorrectionImplementation::BoundedFull { .. }
                     | ResponseCorrectionImplementation::PdrFixed { .. } => {

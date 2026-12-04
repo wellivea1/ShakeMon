@@ -1,6 +1,7 @@
 //! Generation /7 searches the registered equalization delays smallest first.
 //! A longer causal digital filter needs more delay before the residual FIR can
 //! equalize it; the accuracy, gain, L1 and transient limits do not change.
+//! The authored 4/6 family needs five samples more than its added filter delay.
 use super::nyquist::{bounded, design};
 use super::*;
 use crate::bounded_response_equalizer::FULL_RESPONSE_DELAY_SEARCH_SAMPLES;
@@ -130,7 +131,8 @@ fn delay_search_keeps_the_fixed_delay_design_when_it_already_passes() -> Result<
 #[test]
 fn longer_digital_filter_is_recovered_at_the_smallest_passing_delay() -> Result<(), Box<dyn Error>>
 {
-    for (name, shift, expected) in [("4/6", 3, 8), ("0/4", 4, 10)] {
+    // The 32-sample case stands in for a linear-phase datalogger filter.
+    for (name, shift, expected) in [("4/6", 3, 8), ("0/4", 4, 10), ("4/6", 32, 37)] {
         let source = shifted(&family(name), shift);
         refused_without_candidate(design(
             &source,
@@ -155,9 +157,9 @@ fn longer_digital_filter_is_recovered_at_the_smallest_passing_delay() -> Result<
 
 #[test]
 fn delay_search_refuses_a_filter_beyond_the_registered_ceiling() {
-    let ceiling = FULL_RESPONSE_DELAY_SEARCH_SAMPLES[FULL_RESPONSE_DELAY_SEARCH_SAMPLES.len() - 1];
-    assert_eq!(ceiling, 10);
-    let source = shifted(&family("4/6"), 8);
+    assert_eq!(*FULL_RESPONSE_DELAY_SEARCH_SAMPLES.end(), 50);
+    // Needs 51 samples, one past the ceiling.
+    let source = shifted(&family("4/6"), 46);
     refused_without_candidate(design(
         &source,
         ResponseCorrectionProfile::CompensatedDelaySearchV7,

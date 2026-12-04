@@ -1626,7 +1626,7 @@ fn delay_search_v7_recovers_a_station_the_fixed_delay_refuses() -> Result<(), Bo
                 corrected
                     .basis()
                     .phase_semantics
-                    .contains("declared_seven_to_ten_sample_equalization_delay")
+                    .contains("declared_seven_to_fifty_sample_equalization_delay")
             );
         }
         if frame.canonical().is_some() {
