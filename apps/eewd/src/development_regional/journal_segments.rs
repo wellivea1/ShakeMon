@@ -43,6 +43,11 @@ const TERMINAL_FILE: &str = "finalization.jsonl";
 // from the bounded data queue and the data file count.
 const TERMINAL_RESERVE_BYTES: usize = MAX_JOURNAL_LINE_BYTES;
 const MAX_DATA_BYTES: usize = MAX_JOURNAL_BYTES - TERMINAL_RESERVE_BYTES;
+// A free-space query can take milliseconds on Windows, longer than the rest of
+// an append. Each reading is reused for this long, less the bytes written since.
+// Other writers on the volume are seen at the next query; a refusal is decided
+// only on a fresh reading.
+const FREE_SPACE_REFRESH: Duration = Duration::from_secs(1);
 
 pub(super) fn validate(segment_bytes: usize) -> Result<()> {
     ensure!(
@@ -470,6 +475,7 @@ pub(super) fn start(
         Writer {
             directory,
             minimum_free_bytes,
+            free_space: FreeSpace::default(),
             segment_bytes,
             encoding,
             epochs,
@@ -492,6 +498,7 @@ struct Writer {
     restored_bytes: usize,
     directory: PathBuf,
     minimum_free_bytes: u64,
+    free_space: FreeSpace,
     segment_bytes: usize,
     segments: Vec<Receipt>,
     active: Option<Segment>,
@@ -630,6 +637,8 @@ impl Writer {
         } else {
             self.encoding.checkpoint_schema()
         };
+        // Checkpoint files are written outside this writer's byte accounting.
+        self.free_space = FreeSpace::default();
         writer.publish_segments(
             schema,
             prefix,
@@ -709,6 +718,7 @@ impl Writer {
             .active
             .as_mut()
             .context("regional journal segment disappeared")?;
+        self.free_space.consume(line.len());
         if let Err(error) = active.file.write(&line) {
             // The file may contain a partial write and cannot be sealed.
             self.active = None;
@@ -752,6 +762,7 @@ impl Writer {
             JournalPressure::byte_limit("regional journal stored seal byte capacity")
         );
         self.check_space(seal.len() + TERMINAL_RESERVE_BYTES)?;
+        self.free_space.consume(seal.len());
         segment.file.write(&seal)?;
         segment.digest.update(&seal);
         segment.file.promote()?;
@@ -800,6 +811,7 @@ impl Writer {
             )
         );
         self.check_space(bytes.len())?;
+        self.free_space.consume(bytes.len());
         let mut terminal = ImmutableObjectWriter::create(&self.directory, TERMINAL_FILE)?;
         terminal.write(&bytes)?;
         terminal.promote()?;
@@ -839,6 +851,7 @@ impl Writer {
             JournalPressure::byte_limit("regional journal epoch aggregate byte capacity")
         );
         self.check_space(manifest.len() + next_event_bytes + TERMINAL_RESERVE_BYTES)?;
+        self.free_space.consume(manifest.len());
         let epochs = self
             .epochs
             .as_mut()
@@ -856,15 +869,46 @@ impl Writer {
         Ok(())
     }
 
-    fn check_space(&self, requested: usize) -> Result<()> {
+    fn check_space(&mut self, requested: usize) -> Result<()> {
         let needed = self
             .minimum_free_bytes
             .saturating_add(u64::try_from(requested)?);
+        if self.free_space.covers(needed, Instant::now()) {
+            return Ok(());
+        }
+        let available = fs4::available_space(&self.directory)?;
+        self.free_space.observe(available, Instant::now());
         ensure!(
-            fs4::available_space(&self.directory)? >= needed,
+            available >= needed,
             JournalPressure::free_space("regional segmented journal storage pressure")
         );
         Ok(())
+    }
+}
+
+/// The last free-space reading, less the bytes this writer has written since.
+#[derive(Default)]
+struct FreeSpace {
+    observed_at: Option<Instant>,
+    remaining: u64,
+}
+
+impl FreeSpace {
+    fn covers(&self, needed: u64, now: Instant) -> bool {
+        self.observed_at
+            .is_some_and(|at| now.saturating_duration_since(at) < FREE_SPACE_REFRESH)
+            && self.remaining >= needed
+    }
+
+    fn observe(&mut self, available: u64, now: Instant) {
+        self.observed_at = Some(now);
+        self.remaining = available;
+    }
+
+    fn consume(&mut self, bytes: usize) {
+        self.remaining = self
+            .remaining
+            .saturating_sub(u64::try_from(bytes).unwrap_or(u64::MAX));
     }
 }
 
@@ -1028,6 +1072,7 @@ mod tests {
             restored_bytes: 0,
             directory: root.path().to_path_buf(),
             minimum_free_bytes: 0,
+            free_space: FreeSpace::default(),
             segment_bytes: MIN_SEGMENT_BYTES,
             segments: Vec::new(),
             active: None,
@@ -1052,6 +1097,54 @@ mod tests {
                 .contains("aggregate data byte capacity")
         );
         assert_eq!(fs::read_dir(root.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn free_space_reading_is_reused_only_while_fresh_and_less_bytes_written() {
+        let start = Instant::now();
+        let mut space = FreeSpace::default();
+        assert!(!space.covers(0, start), "no reading yet");
+        space.observe(1_000, start);
+        assert!(space.covers(1_000, start));
+        space.consume(400);
+        assert!(space.covers(600, start));
+        assert!(!space.covers(601, start), "written bytes are charged");
+        assert!(!space.covers(0, start + FREE_SPACE_REFRESH), "stale reading");
+        space.consume(usize::MAX);
+        assert!(!space.covers(1, start));
+    }
+
+    #[test]
+    fn segmented_writer_queries_free_space_again_before_refusing() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut writer = Writer {
+            epochs: None,
+            encoding: Encoding::Jsonl,
+            decoded_bytes: 0,
+            restored_bytes: 0,
+            directory: root.path().to_path_buf(),
+            minimum_free_bytes: 0,
+            free_space: FreeSpace::default(),
+            segment_bytes: MIN_SEGMENT_BYTES,
+            segments: Vec::new(),
+            active: None,
+            confirmed_bytes: 0,
+            confirmed_events: 0,
+        };
+        // A reading that is too small but fresh must not refuse by itself.
+        writer.free_space.observe(0, Instant::now());
+        writer.append(&json!({"sequence":1}))?;
+        // The floor is still enforced on a fresh query.
+        writer.minimum_free_bytes = u64::MAX;
+        writer.free_space = FreeSpace::default();
+        assert!(
+            writer
+                .append(&json!({"sequence":2}))
+                .unwrap_err()
+                .to_string()
+                .contains("storage pressure")
+        );
         Ok(())
     }
 

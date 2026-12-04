@@ -90,7 +90,10 @@ const MAX_CONNECTIONS: usize = 8;
 const MAX_PROFILES: usize = 128;
 const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
-const JOURNAL_QUEUE_CAPACITY: usize = 128;
+// A run starts with one large product per station within about a second; a
+// two-core host needed over 1.6 s to write that burst. A writer that stays
+// behind still fills the queue and stops the run.
+const JOURNAL_QUEUE_CAPACITY: usize = 1024;
 pub(crate) const MAX_JOURNAL_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_JOURNAL_LINE_BYTES: usize = 8 * 1024 * 1024;
 const SCIENTIFIC_WORKERS: usize = 2;
