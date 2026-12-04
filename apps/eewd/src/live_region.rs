@@ -94,6 +94,11 @@ const TRIPLET_WAIT_NANOS: u64 = 8_000_000_000;
 const _: () = assert!(
     TRIPLET_WAIT_NANOS == eew_core::TripletRelease::CompleteTripletOrDeadline.maximum_wait_nanos()
 );
+/// Newer datalogger filters in the default network need one to three more
+/// samples of equalization delay than the fixed seven-sample /5 correction
+/// allows; /7 searches that registered ladder with unchanged limits.
+const TRIPLET_RESPONSE: eew_backend::live_station::RecordedTripletResponse =
+    eew_backend::live_station::RecordedTripletResponse::CompensatedDelaySearchV7;
 // Development capture caps a run at 300 s, 4096 records and 8192 files.
 const RUN_MILLIS: u64 = 300_000;
 // A five-minute run of 44 stations keeps about 160-300 MB on disk.
@@ -452,6 +457,7 @@ fn write_with_rolling_root(
             "maximum_wait_nanos": eew_core::MAX_COMPONENT_REORDER_WINDOW_NANOS,
             "triplets": stations.iter().map(|station| json!({
                 "sources": COMPONENTS.map(|component| canonical(region, station, component)),
+                "response_profile": TRIPLET_RESPONSE,
                 "maximum_wait_nanos": TRIPLET_WAIT_NANOS})).collect::<Vec<_>>()},
         "verified_station_response_preparation_utc_nanos": retrieved_unix_nanos,
         "verified_station_diagnostics": false,
@@ -501,7 +507,7 @@ fn write_with_rolling_root(
 }
 
 fn set_installed_intake(descriptor: &mut Value) -> bool {
-    let waits_changed = set_triplet_waits(descriptor);
+    let waits_changed = set_installed_triplets(descriptor);
     let epochs =
         json!({"records_per_epoch": CAPTURE_EPOCH_RECORDS, "maximum_epochs": CAPTURE_EPOCHS});
     if descriptor["verified_buffered_capture"] == true
@@ -519,8 +525,10 @@ fn set_installed_intake(descriptor: &mut Value) -> bool {
 /// windows with two components, which leaves no PGA and resets the motion
 /// filters. The shared wait stops at 5 s; each declared triplet may select
 /// the complete-triplet release's 8 s ceiling. Older caches list each triplet
-/// as a bare source array, which keeps the shared wait.
-fn set_triplet_waits(descriptor: &mut Value) -> bool {
+/// as a bare source array, which keeps the shared wait. Each triplet also
+/// selects the installed response generation; older caches used the /5
+/// default, which refuses most of the default network's newer dataloggers.
+fn set_installed_triplets(descriptor: &mut Value) -> bool {
     let assembly = &mut descriptor["verified_station_assembly"];
     if assembly["release"] != "complete_triplet_or_deadline" {
         return false;
@@ -535,6 +543,10 @@ fn set_triplet_waits(descriptor: &mut Value) -> bool {
         }
         if triplet["maximum_wait_nanos"] != TRIPLET_WAIT_NANOS {
             triplet["maximum_wait_nanos"] = json!(TRIPLET_WAIT_NANOS);
+            changed = true;
+        }
+        if triplet["response_profile"] != json!(TRIPLET_RESPONSE) {
+            triplet["response_profile"] = json!(TRIPLET_RESPONSE);
             changed = true;
         }
     }
@@ -611,7 +623,7 @@ mod tests {
     use crate::regional_station::assembly::PhysicalAssembly;
 
     #[test]
-    fn installed_triplets_wait_for_all_three_components() -> Result<()> {
+    fn installed_triplets_wait_for_all_three_components_and_search_response_delay() -> Result<()> {
         let sources = [
             "FDSN:CI_USC__H_N_E",
             "FDSN:CI_USC__H_N_N",
@@ -622,14 +634,28 @@ mod tests {
             "release": "complete_triplet_or_deadline",
             "maximum_wait_nanos": eew_core::MAX_COMPONENT_REORDER_WINDOW_NANOS,
             "triplets": [sources]}});
-        assert!(set_triplet_waits(&mut descriptor));
+        assert!(set_installed_triplets(&mut descriptor));
         assert_eq!(
             descriptor["verified_station_assembly"]["triplets"],
-            json!([{"sources": sources, "maximum_wait_nanos": TRIPLET_WAIT_NANOS}])
+            json!([{"sources": sources, "maximum_wait_nanos": TRIPLET_WAIT_NANOS,
+                "response_profile": "compensated_delay_search_v7"}])
         );
-        assert!(!set_triplet_waits(&mut descriptor));
+        assert!(!set_installed_triplets(&mut descriptor));
         let assembly = &descriptor["verified_station_assembly"];
-        serde_json::from_value::<PhysicalAssembly>(assembly.clone())?.resolve()?;
+        let resolved = serde_json::from_value::<PhysicalAssembly>(assembly.clone())?.resolve()?;
+        assert!(
+            resolved
+                .values()
+                .all(|triplet| triplet.response() == TRIPLET_RESPONSE)
+        );
+
+        // A cache from the earlier wait upgrade keeps its wait and gains /7.
+        let mut waited = json!({"verified_station_assembly": {
+            "release": "complete_triplet_or_deadline",
+            "maximum_wait_nanos": eew_core::MAX_COMPONENT_REORDER_WINDOW_NANOS,
+            "triplets": [{"sources": sources, "maximum_wait_nanos": TRIPLET_WAIT_NANOS}]}});
+        assert!(set_installed_triplets(&mut waited));
+        assert_eq!(waited, descriptor);
 
         // The shared wait itself stays under its five-second ceiling.
         let mut shared = assembly.clone();

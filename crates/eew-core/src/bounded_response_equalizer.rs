@@ -30,6 +30,8 @@ pub const BOUNDED_FULL_RESPONSE_COMPENSATED_IDENTITY: &str =
     "eew-core/bounded-rational-fir-full-response-correction/3";
 pub const BOUNDED_FULL_RESPONSE_NYQUIST_REGULARIZED_IDENTITY: &str =
     "eew-core/bounded-rational-fir-full-response-correction/4";
+pub const BOUNDED_FULL_RESPONSE_DELAY_SEARCH_IDENTITY: &str =
+    "eew-core/bounded-rational-fir-full-response-correction/5";
 pub const BOUNDED_FULL_RESPONSE_REFERENCE_IDENTITY: &str =
     "scipy.signal.butter+bilinear_zpk+zpk2sos+sosfilt+lfilter/1.18.0";
 pub const BOUNDED_FULL_RESPONSE_EVALUATION_IDENTITY: &str =
@@ -39,6 +41,12 @@ pub const BOUNDED_FULL_RESPONSE_EXTREMA_SEMANTICS: &str =
 pub const FULL_RESPONSE_TARGET_HIGH_PASS_ORDER: usize = 4;
 pub const FULL_RESPONSE_TARGET_LOW_PASS_ORDER: usize = 4;
 pub const FULL_RESPONSE_TARGET_DELAY_SAMPLES: usize = 7;
+/// Registered equalization delays for generation /5, tried in this order.
+/// The first is the fixed delay of generations /1 through /4, so a response
+/// that passes there keeps the same design. Each later delay gives the causal
+/// residual one more sample to equalize a longer digital filter; every
+/// accuracy, gain, L1 and transient limit is unchanged.
+pub const FULL_RESPONSE_DELAY_SEARCH_SAMPLES: [usize; 4] = [7, 8, 9, 10];
 pub const FULL_RESPONSE_DESIGN_POINTS: usize = 4_097;
 pub const FULL_RESPONSE_VALIDATION_POINTS: usize = 16_385;
 pub const FULL_RESPONSE_MAX_TAPS: usize = 65;
@@ -371,6 +379,12 @@ pub(crate) fn design_bounded_full_response_v4(
     design_bounded_full_response_scoped(request, DesignGeneration::NyquistRegularized)
 }
 
+pub(crate) fn design_bounded_full_response_v5(
+    request: BoundedResponseDesignRequest<'_>,
+) -> Result<BoundedFullResponseCorrectionDesign, BoundedResponseCorrectionRejection> {
+    design_bounded_full_response_scoped(request, DesignGeneration::DelaySearch)
+}
+
 pub(crate) fn design_bounded_full_response_rpv_phase_slope(
     request: BoundedResponseDesignRequest<'_>,
 ) -> Result<BoundedFullResponseCorrectionDesign, BoundedResponseCorrectionRejection> {
@@ -384,6 +398,8 @@ enum DesignGeneration {
     Compensated,
     NyquistRegularized,
     RpvPhaseSlope,
+    /// Compensated complete-anchor fitting over the registered delay ladder.
+    DelaySearch,
 }
 
 fn design_bounded_full_response_scoped(
@@ -396,8 +412,11 @@ fn design_bounded_full_response_scoped(
     let compensated = rpv_phase_slope
         || matches!(
             generation,
-            DesignGeneration::Compensated | DesignGeneration::NyquistRegularized
+            DesignGeneration::Compensated
+                | DesignGeneration::NyquistRegularized
+                | DesignGeneration::DelaySearch
         );
+    let delay_search = generation == DesignGeneration::DelaySearch;
     let BoundedResponseDesignRequest {
         config,
         sample_rate_hz,
@@ -554,54 +573,70 @@ fn design_bounded_full_response_scoped(
         base_sections: &base_sections,
         target_sections: &target_sections,
     };
-    let (gram, vector) = if rpv_phase_slope {
-        rpv_phase_slope_system::build_phase_slope_system(&context)?
-    } else {
-        build_normal_system(&context, compensated)?
-    };
     let (tap_counts, ridge_exponents): (&[usize], &[u32]) = if rpv_phase_slope {
         (&[33], &[24])
     } else {
         (&TAP_COUNTS, &RIDGE_EXPONENTS)
     };
+    let delays: &[usize] = if delay_search {
+        &FULL_RESPONSE_DELAY_SEARCH_SAMPLES
+    } else {
+        &[FULL_RESPONSE_TARGET_DELAY_SAMPLES]
+    };
     let mut selected = None;
-    for &tap_count in tap_counts {
-        for &ridge_exponent in ridge_exponents {
-            let ridge = 2.0_f64.powi(-i32::try_from(ridge_exponent).unwrap_or(i32::MAX));
-            let taps = match solve_candidate(&gram, &vector, tap_count, ridge) {
-                Ok(value) => value,
-                Err(
-                    BoundedResponseCorrectionRejection::LinearSystemNotPositiveDefinite
-                    | BoundedResponseCorrectionRejection::LinearSystemPivotTooSmall,
-                ) => continue,
-                Err(error) => return Err(error),
-            };
-            let check = evaluate_sweep(&context, &taps, FULL_RESPONSE_DESIGN_POINTS)?;
-            let fine = evaluate_sweep(&context, &taps, FULL_RESPONSE_VALIDATION_POINTS)?;
-            let resolution = match resolution_check(check, fine) {
-                Ok(value) => value,
-                Err(BoundedResponseCorrectionRejection::ResolutionDidNotConverge { .. }) => {
-                    continue;
+    'delays: for &target_delay_samples in delays {
+        let target_delay = bounded_index_as_f64(target_delay_samples);
+        let (gram, vector) = if rpv_phase_slope {
+            rpv_phase_slope_system::build_phase_slope_system(&context)?
+        } else {
+            build_normal_system(&context, compensated, target_delay)?
+        };
+        let target_delay_seconds = target_delay / sample_rate_hz;
+        for &tap_count in tap_counts {
+            for &ridge_exponent in ridge_exponents {
+                let ridge = 2.0_f64.powi(-i32::try_from(ridge_exponent).unwrap_or(i32::MAX));
+                let taps = match solve_candidate(&gram, &vector, tap_count, ridge) {
+                    Ok(value) => value,
+                    Err(
+                        BoundedResponseCorrectionRejection::LinearSystemNotPositiveDefinite
+                        | BoundedResponseCorrectionRejection::LinearSystemPivotTooSmall,
+                    ) => continue,
+                    Err(error) => return Err(error),
+                };
+                let check = evaluate_sweep(&context, &taps, FULL_RESPONSE_DESIGN_POINTS)?;
+                let fine = evaluate_sweep(&context, &taps, FULL_RESPONSE_VALIDATION_POINTS)?;
+                let resolution = match resolution_check(check, fine) {
+                    Ok(value) => value,
+                    Err(BoundedResponseCorrectionRejection::ResolutionDidNotConverge {
+                        ..
+                    }) => {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                let l1 = taps.iter().map(|value| value.abs()).sum::<f64>();
+                if passes_sweep_limits(
+                    fine,
+                    resolution,
+                    (fine.mean_delay_seconds - target_delay_seconds).abs(),
+                    l1,
+                ) {
+                    selected = Some((
+                        target_delay_samples,
+                        taps,
+                        ridge_exponent,
+                        ridge,
+                        fine,
+                        resolution,
+                        l1,
+                    ));
+                    break 'delays;
                 }
-                Err(error) => return Err(error),
-            };
-            let l1 = taps.iter().map(|value| value.abs()).sum::<f64>();
-            let target_delay_seconds = FULL_RESPONSE_TARGET_DELAY_SAMPLES_F64 / sample_rate_hz;
-            if passes_sweep_limits(
-                fine,
-                resolution,
-                (fine.mean_delay_seconds - target_delay_seconds).abs(),
-                l1,
-            ) {
-                selected = Some((taps, ridge_exponent, ridge, fine, resolution, l1));
-                break;
             }
-        }
-        if selected.is_some() {
-            break;
         }
     }
     let Some((
+        target_delay_samples,
         residual_fir_taps,
         selected_ridge_exponent,
         selected_ridge,
@@ -627,7 +662,7 @@ fn design_bounded_full_response_scoped(
     let sos_sha256 = section_hash(&base_sections);
     let residual_fir_sha256 = tap_hash(&residual_fir_taps);
     let coefficient_sha256 = combined_hash(sos_sha256, residual_fir_sha256);
-    let equalization_delay_seconds = FULL_RESPONSE_TARGET_DELAY_SAMPLES_F64 / sample_rate_hz;
+    let equalization_delay_seconds = bounded_index_as_f64(target_delay_samples) / sample_rate_hz;
     let known_residual_delay_seconds = equalization_delay_seconds - declared_correction_seconds;
     if !known_residual_delay_seconds.is_finite() {
         return Err(BoundedResponseCorrectionRejection::ArithmeticOverflow);
@@ -635,6 +670,8 @@ fn design_bounded_full_response_scoped(
     Ok(BoundedFullResponseCorrectionDesign {
         identity: if rpv_phase_slope {
             "eew-core/rpv-phase-slope-development-fit/1"
+        } else if delay_search {
+            BOUNDED_FULL_RESPONSE_DELAY_SEARCH_IDENTITY
         } else if regularized {
             BOUNDED_FULL_RESPONSE_NYQUIST_REGULARIZED_IDENTITY
         } else if compensated {
@@ -648,7 +685,7 @@ fn design_bounded_full_response_scoped(
         target_identity: "digital-butterworth-highpass4+lowpass4/1",
         target_high_pass_order: FULL_RESPONSE_TARGET_HIGH_PASS_ORDER,
         target_low_pass_order: FULL_RESPONSE_TARGET_LOW_PASS_ORDER,
-        target_delay_samples: FULL_RESPONSE_TARGET_DELAY_SAMPLES,
+        target_delay_samples,
         analog_zeros,
         analog_poles,
         sos_sections: base_sections,
@@ -1330,6 +1367,7 @@ fn expand_gram_diagonals(diagonals: &[f64; GRAM_DIAGONAL_COUNT]) -> Vec<f64> {
 fn build_normal_system(
     context: &ResponseContext<'_>,
     compensated: bool,
+    target_delay_samples: f64,
 ) -> Result<(Vec<f64>, Vec<f64>), BoundedResponseCorrectionRejection> {
     let mut diagonals = [0.0_f64; GRAM_DIAGONAL_COUNT];
     let mut vector = vec![0.0_f64; FULL_RESPONSE_MAX_TAPS];
@@ -1350,7 +1388,7 @@ fn build_normal_system(
         let target = context
             .target_response(frequency_hz)
             .map(|value| {
-                let angle = -omega * FULL_RESPONSE_TARGET_DELAY_SAMPLES_F64;
+                let angle = -omega * target_delay_samples;
                 let (sine, cosine) = angle.sin_cos();
                 value.multiply(Complex::new(cosine, sine))
             })

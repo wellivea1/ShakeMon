@@ -31,8 +31,9 @@ use crate::{
     bounded_response_equalizer::{
         BoundedResponseDesignRequest, design_bounded_full_response,
         design_bounded_full_response_rpv_phase_slope, design_bounded_full_response_v2,
-        design_bounded_full_response_v3, design_bounded_full_response_v4, section_hash,
-        validate_pdr_fixed_response, validate_transient_in_steps,
+        design_bounded_full_response_v3, design_bounded_full_response_v4,
+        design_bounded_full_response_v5, section_hash, validate_pdr_fixed_response,
+        validate_transient_in_steps,
     },
 };
 
@@ -83,6 +84,8 @@ pub const CAUSAL_RESPONSE_CORRECTION_COMPENSATED_IDENTITY: &str =
     "eew-core/causal-sensitivity-anchored-pz-correction/5";
 pub const CAUSAL_RESPONSE_CORRECTION_NYQUIST_REGULARIZED_IDENTITY: &str =
     "eew-core/causal-sensitivity-anchored-pz-correction/6";
+pub const CAUSAL_RESPONSE_CORRECTION_DELAY_SEARCH_IDENTITY: &str =
+    "eew-core/causal-sensitivity-anchored-pz-correction/7";
 
 /// Explicit admission generation; existing constructors retain released v3.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
@@ -101,6 +104,10 @@ pub enum ResponseCorrectionProfile {
     RpvPhaseSlopeDevelopment,
     /// Experimental fixed-response correction for three exact archived PDR epochs.
     PdrFixedDevelopment,
+    /// Compensated complete-anchor fitting that may delay the equalized output
+    /// by up to three more samples when the fixed delay cannot meet the
+    /// unchanged limits. Each design records the delay it selected.
+    CompensatedDelaySearchV7,
 }
 
 impl ResponseCorrectionProfile {
@@ -137,6 +144,7 @@ impl ResponseCorrectionProfile {
             Self::NyquistRegularizedV6 => CAUSAL_RESPONSE_CORRECTION_NYQUIST_REGULARIZED_IDENTITY,
             Self::RpvPhaseSlopeDevelopment => "eew-core/rpv-phase-slope-development/1",
             Self::PdrFixedDevelopment => "eew-core/pdr-fixed-development/1",
+            Self::CompensatedDelaySearchV7 => CAUSAL_RESPONSE_CORRECTION_DELAY_SEARCH_IDENTITY,
         }
     }
 
@@ -149,6 +157,7 @@ impl ResponseCorrectionProfile {
             }
             Self::NyquistRegularizedV6 => "eew.causal-response-correction-channel.summary/6",
             Self::PdrFixedDevelopment => "eew.causal-response-correction-channel.summary/7",
+            Self::CompensatedDelaySearchV7 => "eew.causal-response-correction-channel.summary/8",
         }
     }
 
@@ -164,6 +173,9 @@ impl ResponseCorrectionProfile {
             }
             Self::PdrFixedDevelopment => {
                 "eew.causal-response-correction-component-window.summary/7"
+            }
+            Self::CompensatedDelaySearchV7 => {
+                "eew.causal-response-correction-component-window.summary/8"
             }
         }
     }
@@ -841,6 +853,9 @@ impl CausalResponseCorrectionDesign {
                     }
                     ResponseCorrectionProfile::NyquistRegularizedV6 => {
                         design_bounded_full_response_v4(request)
+                    }
+                    ResponseCorrectionProfile::CompensatedDelaySearchV7 => {
+                        design_bounded_full_response_v5(request)
                     }
                     ResponseCorrectionProfile::RpvPhaseSlopeDevelopment => {
                         design_bounded_full_response_rpv_phase_slope(request)
@@ -2053,6 +2068,8 @@ impl CausalResponseCorrectionAnalyzer {
                 "bounded causal passband-limited correction for registered legacy two-zero/two-pole and ADR-0038 full-response subsets only; not generic evalresp equivalence, scientific accuracy, or operational qualification"
             } else if self.profile == ResponseCorrectionProfile::NyquistRegularizedV6 {
                 "versioned complete-anchor correction restricted to the explicitly Nyquist-regularized two-origin-zero/six-zero/eleven-pole subset; previous root families are refused; unchanged fitted target, causal residual and transient limits; not generic evalresp equivalence, scientific accuracy, or operational qualification"
+            } else if self.profile == ResponseCorrectionProfile::CompensatedDelaySearchV7 {
+                "versioned complete-anchor correction including bounded two-zero/five-pole responses; each channel selects the smallest registered equalization delay of seven to ten samples that meets the unchanged causal residual and transient limits; not generic evalresp equivalence, scientific accuracy, or operational qualification"
             } else {
                 "versioned complete-anchor correction including bounded two-zero/five-pole responses; unchanged causal residual and transient limits; not generic evalresp equivalence, scientific accuracy, or operational qualification"
             },
@@ -2342,6 +2359,11 @@ impl CausalResponseCorrectionAnalyzer {
                 phase_semantics: match &design.implementation {
                     ResponseCorrectionImplementation::LegacyNarrow { .. } => {
                         "frequency_dependent_causal_iir_no_constant_group_delay_claim"
+                    }
+                    ResponseCorrectionImplementation::BoundedFull { .. }
+                        if self.profile == ResponseCorrectionProfile::CompensatedDelaySearchV7 =>
+                    {
+                        "fourth_order_highpass+fourth_order_lowpass_frequency_dependent_phase_plus_declared_seven_to_ten_sample_equalization_delay_with_bounded_residual"
                     }
                     ResponseCorrectionImplementation::BoundedFull { .. }
                     | ResponseCorrectionImplementation::PdrFixed { .. } => {
@@ -2841,8 +2863,16 @@ pub(crate) fn nyquist_response_test_fixture() -> String {
     tests::nyquist::document(false).expect("authored degree-five fixture")
 }
 
+/// The authored four-zero/six-pole response with its digital filter delayed
+/// three samples: /5 refuses it and /7 selects an eight-sample delay.
+#[cfg(test)]
+pub(crate) fn delay_search_response_test_fixture() -> String {
+    tests::delay_search::shifted(&tests::bounded_full_response_stationxml(), 3)
+}
+
 #[cfg(test)]
 mod tests {
+    pub(super) mod delay_search;
     pub(super) mod nyquist;
     mod pdr_fixed;
     use std::sync::Arc;
@@ -3173,7 +3203,7 @@ mod tests {
         document
     }
 
-    fn bounded_full_response_stationxml() -> String {
+    pub(super) fn bounded_full_response_stationxml() -> String {
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
   <Source>project-authored-bounded-response-fixture</Source><Created>2026-08-20T00:00:00Z</Created>

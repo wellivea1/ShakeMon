@@ -163,6 +163,8 @@ pub enum RecordedTripletResponse {
     #[default]
     CompensatedAnchorV5,
     NyquistRegularizedV6,
+    /// Compensated anchors with the registered seven-to-ten-sample delay search.
+    CompensatedDelaySearchV7,
 }
 
 impl RecordedTripletResponse {
@@ -170,6 +172,9 @@ impl RecordedTripletResponse {
         match self {
             Self::CompensatedAnchorV5 => eew_core::ResponseCorrectionProfile::CompensatedAnchorV5,
             Self::NyquistRegularizedV6 => eew_core::ResponseCorrectionProfile::NyquistRegularizedV6,
+            Self::CompensatedDelaySearchV7 => {
+                eew_core::ResponseCorrectionProfile::CompensatedDelaySearchV7
+            }
         }
     }
 }

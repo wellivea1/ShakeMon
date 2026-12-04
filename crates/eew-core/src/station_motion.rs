@@ -201,6 +201,14 @@ impl StationMotionObserver {
         )
     }
 
+    /// Observes only canonical frames from the explicitly selected /7 correction.
+    pub fn for_delay_search_response(maximum_groups: usize) -> Result<Self, StationMotionError> {
+        Self::with_expected_response(
+            maximum_groups,
+            ResponseCorrectionProfile::CompensatedDelaySearchV7,
+        )
+    }
+
     /// Observes canonical frames from the experimental archived RPV correction.
     pub fn for_rpv_phase_slope_response(maximum_groups: usize) -> Result<Self, StationMotionError> {
         Self::with_expected_response(

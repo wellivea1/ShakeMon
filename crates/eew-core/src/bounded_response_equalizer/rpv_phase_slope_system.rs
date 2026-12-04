@@ -15,7 +15,8 @@ fn neighboring_points(index: usize, points: usize) -> (usize, usize, f64) {
 pub(super) fn build_phase_slope_system(
     context: &ResponseContext<'_>,
 ) -> Result<(Vec<f64>, Vec<f64>), Rejection> {
-    let (mut gram, rhs) = build_normal_system(context, true)?;
+    let (mut gram, rhs) =
+        build_normal_system(context, true, FULL_RESPONSE_TARGET_DELAY_SAMPLES_F64)?;
     let mut phase_coordinates = Vec::with_capacity(FULL_RESPONSE_DESIGN_POINTS);
     let mut weights = Vec::with_capacity(FULL_RESPONSE_DESIGN_POINTS);
     for point in 0..FULL_RESPONSE_DESIGN_POINTS {

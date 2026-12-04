@@ -46,6 +46,15 @@ Late delivery and incomplete, conflicting or discontinuous coverage retain
 the deadline behavior. An object entry can omit `response_profile` to
 use compensated-anchor /5.
 
+`compensated_delay_search_v7` selects correction /7 (ADR-0118). It keeps the
+/5 design for a response that /5 already corrects. For a longer datalogger
+filter it tries equalization delays of 8, 9 and 10 samples and uses the
+smallest one that meets the unchanged accuracy, gain and transient limits.
+Each channel's design records the delay it selected, and the frame's residual
+delay includes it. A frame reports a residual delay only when its three
+channels agree on it. Installed Southern California setups select /7 for
+every triplet; an older installed setup gains it on its next start.
+
 The assembly object can select `detector` as `baer_kradolfer` for a fixed
 unselected comparison on the same declared triplets. The default
 `recursive_sta_lta` uses the existing producer identities. The alternate
