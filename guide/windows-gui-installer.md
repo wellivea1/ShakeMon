@@ -88,10 +88,14 @@ and catalog. `ShakeMon.exe --check-payload` verifies those installed bytes
 without opening a window or starting the pair. Opening `ShakeMon.exe` starts
 the offline daemon and verifies that its owned process is serving the new
 local pipe before opening the console. The console receives the absolute
-catalog path and its original digest. Closing the console leaves the offline
-daemon available. Opening `ShakeMon.exe` again uses the same owner for that
-Windows user, session and version directory. `ShakeMon.exe --stop`
-terminates that owner's offline process group.
+catalog path and its original digest. The console starts without a
+terminal window. While the owner runs, ShakeMon shows an icon in the
+notification area. Its menu opens the map or quits ShakeMon, which stops
+the service the same way as `--stop`. Closing the console leaves the
+daemon available and, once per session, says so in a notification.
+Opening `ShakeMon.exe` again uses the same owner for that Windows user,
+session and version directory and brings an open map to the front.
+`ShakeMon.exe --stop` terminates that owner's offline process group.
 
 An offline rehearsal stage compiles an offline-only launcher. A bounded
 regional development tester stage also starts the offline service and opens
