@@ -752,9 +752,9 @@ impl Setup {
                 // Back from the review ends a sample it started.
                 if reviewing
                     && draft.step == Step::Layout
-                    && let Some(open) = sample_alert.as_deref_mut()
+                    && let Some(open) = sample_alert.as_mut()
                 {
-                    *open = false;
+                    **open = false;
                 }
             });
         match decision {
@@ -1190,7 +1190,7 @@ mod tests {
                 .nodes
                 .iter()
                 .find_map(|(id, node)| (node.label() == Some(label)).then_some(*id))
-                .unwrap_or_else(|| panic!("{label} button"));
+                .expect("labelled button");
             vec![egui::Event::AccessKitActionRequest(
                 accesskit::ActionRequest {
                     action: accesskit::Action::Click,
