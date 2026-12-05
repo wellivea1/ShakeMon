@@ -1110,7 +1110,10 @@ mod tests {
         space.consume(400);
         assert!(space.covers(600, start));
         assert!(!space.covers(601, start), "written bytes are charged");
-        assert!(!space.covers(0, start + FREE_SPACE_REFRESH), "stale reading");
+        assert!(
+            !space.covers(0, start + FREE_SPACE_REFRESH),
+            "stale reading"
+        );
         space.consume(usize::MAX);
         assert!(!space.covers(1, start));
     }
