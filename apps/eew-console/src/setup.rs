@@ -1601,7 +1601,14 @@ mod tests {
                             .show(ctx, |ui| ui.button("Details"))
                             .inner,
                     );
-                    setup.show(ctx, None, "Live shadow", "Connected", None, Some(&mut false));
+                    setup.show(
+                        ctx,
+                        None,
+                        "Live shadow",
+                        "Connected",
+                        None,
+                        Some(&mut false),
+                    );
                 },
             ));
             details.expect("background details was laid out")
