@@ -1,6 +1,7 @@
 //! Desktop relay for the original regional direct-observed projector.
 
 use eew_core::ClockReading;
+use eew_domain::MonotonicTimestamp;
 use eew_products::direct_motion::{DirectMotionNowcast, LIVE_SCHEMA, MotionMeasure, NowcastConfig};
 use eew_protocol::{
     Lifecycle, ProducerIdentity, ProductEnvelope, ProductKind, Revision, store::ProductStore,
@@ -51,6 +52,9 @@ pub struct RegionalNowcastReceiver {
     owner: Owner,
     pub(crate) cuts: AdmittedCuts,
     pub(crate) stopped: bool,
+    /// An admitted cut waiting briefly for the site status evaluated on it,
+    /// and when it started waiting.
+    pub(crate) held: Option<(Vec<ProductEnvelope>, MonotonicTimestamp)>,
 }
 
 impl Publisher {
@@ -97,6 +101,7 @@ impl Publisher {
                 owner,
                 cuts,
                 stopped: false,
+                held: None,
             },
         ))
     }

@@ -38,6 +38,12 @@ const PENDING_CUTS: usize = 8;
 const HEARTBEAT_INTERVAL_NANOS: u64 = 250_000_000;
 pub const PUBLICATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 pub(crate) const MAX_WORKER_SILENCE_NANOS: u64 = 1_000_000_000;
+/// How long a new grid revision waits for the worker's status for it, and a
+/// status waits for its grid, so that both are published in one delta. The
+/// worker evaluates a grid only after the grid is admitted, so its status
+/// otherwise reaches the console after the grid it supersedes and the site
+/// briefly shows its decision as unavailable.
+pub(crate) const PARENT_PAIRING_NANOS: u64 = 400_000_000;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -152,6 +158,18 @@ impl CurrentSiteDecision {
     }
 }
 
+impl CurrentSiteDecisionStatus {
+    /// The grid revision an assessment was evaluated on.
+    pub fn parent(&self) -> Option<&DirectMotionParent> {
+        match self {
+            Self::Active { parent, .. } | Self::EvaluatedBelowThreshold { parent, .. } => {
+                Some(parent)
+            }
+            Self::Terminal { .. } | Self::Unavailable { .. } => None,
+        }
+    }
+}
+
 pub fn below_issue_threshold(score: f64, issue_score: f64) -> bool {
     score.is_finite() && score >= 0.0 && issue_score.is_finite() && score < issue_score
 }
@@ -178,6 +196,10 @@ pub struct RegionalDecisionReceiver {
     pub(crate) latest: Option<CurrentSiteDecisionStatus>,
     pub(crate) checked_parent: Option<DirectMotionParent>,
     last_heartbeat: MonotonicTimestamp,
+    /// The worker's next status, read before it is applied.
+    front: Option<CurrentSiteDecisionStatus>,
+    /// When the front status was first left waiting for its grid revision.
+    deferred_since: Option<MonotonicTimestamp>,
 }
 
 /// One optional observer of a configured policy owner in this clock domain.
@@ -208,6 +230,8 @@ pub fn regional_publication_channel(
             latest: None,
             checked_parent: None,
             last_heartbeat: started,
+            front: None,
+            deferred_since: None,
         },
     )
 }
@@ -233,7 +257,48 @@ impl RegionalDecisionSender {
 
 impl RegionalDecisionReceiver {
     pub(crate) fn next(&mut self) -> Option<CurrentSiteDecisionStatus> {
-        self.rx.try_recv().ok()
+        self.deferred_since = None;
+        self.front.take().or_else(|| self.rx.try_recv().ok())
+    }
+
+    /// The worker's next status without applying it.
+    pub(crate) fn peek(&mut self) -> Option<&CurrentSiteDecisionStatus> {
+        if self.front.is_none() {
+            self.front = self.rx.try_recv().ok();
+        }
+        self.front.as_ref()
+    }
+
+    /// Whether the next status should wait for the grid revision it was
+    /// evaluated on, which `published` gives for its product. The wait is
+    /// bounded; a status still waiting after that interval is applied as before.
+    pub(crate) fn defers_next(
+        &mut self,
+        published: impl Fn(&OpaqueId) -> Option<Revision>,
+        now: MonotonicTimestamp,
+    ) -> bool {
+        let ahead = self
+            .peek()
+            .and_then(CurrentSiteDecisionStatus::parent)
+            .is_some_and(|parent| {
+                published(&parent.product_id).is_none_or(|at| at < parent.revision)
+            });
+        if !ahead {
+            return false;
+        }
+        let since = *self.deferred_since.get_or_insert(now);
+        now.nanos().saturating_sub(since.nanos()) < PARENT_PAIRING_NANOS
+    }
+
+    /// The grid revision the current status was evaluated on.
+    pub(crate) fn latest_parent(&self) -> Option<&DirectMotionParent> {
+        self.latest
+            .as_ref()
+            .and_then(CurrentSiteDecisionStatus::parent)
+    }
+
+    pub(crate) fn healthy(&self, now: MonotonicTimestamp) -> bool {
+        !self.failed() && !self.closed() && self.progressing(now)
     }
 
     pub(crate) fn failed(&self) -> bool {

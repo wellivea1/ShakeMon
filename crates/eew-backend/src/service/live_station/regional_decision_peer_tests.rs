@@ -1,7 +1,10 @@
 //! Authored ordinary desktop relay coverage after a site decision is withdrawn.
 use crate::{
     LinkState,
-    live_station::{monitor::Subscription, nowcast::tests::regional_desktop_motion_fixture},
+    live_station::{
+        monitor::Subscription,
+        nowcast::{Publisher, tests::regional_desktop_motion_fixture},
+    },
     site::policy::{HostAssessment, HostObservedPolicy, current::regional_publication_channel},
     waveform::LiveWaveformHistory,
 };
@@ -329,5 +332,158 @@ fn current_site_can_follow_a_new_quiet_grid_after_a_recorded_cancellation()
         Some(&cancelled)
     );
     assert_eq!(current_status(&mut service)?, expected);
+    Ok(())
+}
+
+#[test]
+fn a_grid_and_the_site_status_evaluated_on_it_are_published_together() -> Result<(), Box<dyn Error>>
+{
+    let (mut service, clock, station) = super::super::tests::fixture()?;
+    let (mut publisher, [mut healthy, _, _]) = regional_desktop_motion_fixture(&clock)?;
+    weak_motion(&mut healthy)?;
+    healthy.payload["evidence_class"] = json!(EvidenceClass::ComponentOnly);
+    let mut station = station;
+    station.health.channels.clear();
+    station.health.configured_sources = vec!["FDSN:XF_AUTH1_00_H_H_Z".to_owned()];
+    let (_station_tx, receiver) = tokio::sync::watch::channel(Arc::new(station));
+    service.attach_development_regional_station_monitor(vec![Subscription {
+        station: SeedLinkStationKey::new("XF", "AUTH1")?,
+        receiver,
+        waveforms: LiveWaveformHistory::default(),
+    }])?;
+    let started = clock.now()?;
+    let time = ProtocolTimestamp::from_utc(started.utc.utc());
+    let site = service.sites.create(
+        MonitoredSiteDraft {
+            label: "Authored paired site".to_owned(),
+            latitude_degrees: 35.0,
+            longitude_degrees: -117.0,
+            elevation_metres: None,
+            horizontal_uncertainty_metres: 0.0,
+            location_source: LocationSource::Manual,
+            location_provider: None,
+            acquired_utc: time,
+            persistence: SitePersistencePolicy::SessionOnly,
+            privacy: SitePrivacyPolicy::PrivateLocalExact,
+            active: true,
+            local_decision_profile_id: Some(OpaqueId::new(
+                "local_decision_profile_id",
+                "test.peak",
+            )?),
+        },
+        time,
+    )?;
+    let policy = HostObservedPolicy::new(
+        &serde_json::to_vec(&json!({
+            "site":site,
+            "policy":{"profiles":[{"policy_id":"test.peak","policy_class":"human","measure":"pga",
+                "rule":{"kind":"observed_finite_window"},
+                "levels":[{"ordinal":1,"issue_score":1.0,"retain_score":0.8}],
+                "maximum_lease_nanos":2_000_000_000_u64}]},
+            "evidence_class":"component_only",
+        }))?,
+        started,
+    )?;
+    let (grid_tx, grid_rx) = publisher.regional_publication_channel()?;
+    service.attach_development_regional_nowcast(grid_rx)?;
+    let decisions = DecisionLifecycleOwner::new(
+        ContentHash::from_bytes([1; 32]),
+        ContentHash::from_bytes([2; 32]),
+        EvidenceClass::ComponentOnly,
+        DecisionLifecycleLimits::new(1, 1, 2, 0)?,
+    );
+    let (decision_tx, decision_rx) =
+        regional_publication_channel(&policy, &decisions, started.monotonic);
+    service.attach_development_regional_decision(decision_rx)?;
+
+    // Each step is a fresh observation, a new grid revision and its quiet status.
+    let step =
+        |publisher: &mut Publisher, healthy: &mut ProductEnvelope| -> Result<_, Box<dyn Error>> {
+            clock.advance(DurationNanos::from_nanos(100_000_000))?;
+            let now = clock.now()?;
+            decision_tx.progress(now.monotonic);
+            healthy.revision = healthy.revision.next().ok_or("observation revision")?;
+            complete_motion(healthy, now)?;
+            let grids = publisher.update(std::slice::from_ref(healthy), &clock)?;
+            let grid = grids.first().ok_or("PGA grid")?.clone();
+            let (_, evaluated) = policy.assess(&grids, now)?;
+            let score = evaluated.score.value.ok_or("supported assessment")?;
+            assert!(below_issue_threshold(score, 1.0));
+            let quiet = Status::EvaluatedBelowThreshold {
+                parent: DirectMotionParent::of(&grid)?,
+                cut_sha256: ContentHash::from_bytes([5; 32]),
+                evaluation_sha256: assessment_hash(&evaluated)?,
+                score,
+                issue_score: 1.0,
+                evaluated_at: now,
+                valid_until_monotonic: evaluated.valid_until_monotonic.ok_or("lease")?,
+                valid_until_utc_nanos: evaluated.valid_until_utc_nanos.ok_or("UTC lease")?,
+            };
+            Ok((grids, grid, quiet))
+        };
+    let in_delta = |delta: &eew_protocol::Delta, id: &str| {
+        delta
+            .changes
+            .iter()
+            .any(|change| change.product.product_id.as_str() == id)
+    };
+
+    let (grids, first, quiet) = step(&mut publisher, &mut healthy)?;
+    grid_tx.offer_admitted(&publisher, &grids)?;
+    decision_tx.offer_admitted(quiet.clone());
+    let delta = service
+        .poll_development_regional_nowcast()?
+        .ok_or("first grid")?;
+    assert!(in_delta(&delta, first.product_id.as_str()) && in_delta(&delta, PRODUCT_ID));
+    assert_eq!(current_status(&mut service)?, quiet);
+
+    // The grid is admitted before the worker has evaluated it. It waits, and
+    // the console keeps the previous consistent pair.
+    let (grids, second, second_quiet) = step(&mut publisher, &mut healthy)?;
+    grid_tx.offer_admitted(&publisher, &grids)?;
+    assert!(service.poll_development_regional_nowcast()?.is_none());
+    assert_eq!(service.store.get(&first.product_id), Some(&first));
+    assert!(
+        service
+            .poll_development_regional_decision()?
+            .is_none_or(|delta| delta.changes.is_empty())
+    );
+    assert_eq!(current_status(&mut service)?, quiet);
+
+    // The status arrives; the decision poll leaves it for its grid, and the
+    // next nowcast poll publishes both in one delta.
+    decision_tx.offer_admitted(second_quiet.clone());
+    assert!(
+        service
+            .poll_development_regional_decision()?
+            .is_none_or(|delta| delta.changes.is_empty())
+    );
+    assert_eq!(current_status(&mut service)?, quiet);
+    let delta = service
+        .poll_development_regional_nowcast()?
+        .ok_or("paired grid")?;
+    assert!(in_delta(&delta, second.product_id.as_str()) && in_delta(&delta, PRODUCT_ID));
+    assert_eq!(service.store.get(&second.product_id), Some(&second));
+    assert_eq!(current_status(&mut service)?, second_quiet);
+
+    // The wait is bounded: a grid whose status does not arrive is published
+    // after the pairing interval, and the stale status is then unavailable.
+    let (grids, third, _) = step(&mut publisher, &mut healthy)?;
+    grid_tx.offer_admitted(&publisher, &grids)?;
+    assert!(service.poll_development_regional_nowcast()?.is_none());
+    clock.advance(DurationNanos::from_nanos(
+        crate::site::policy::current::PARENT_PAIRING_NANOS,
+    ))?;
+    decision_tx.progress(clock.now()?.monotonic);
+    let delta = service
+        .poll_development_regional_nowcast()?
+        .ok_or("unpaired grid after the pairing interval")?;
+    assert!(in_delta(&delta, third.product_id.as_str()));
+    assert_eq!(
+        current_status(&mut service)?,
+        Status::Unavailable {
+            reason: Reason::ParentUnavailable
+        }
+    );
     Ok(())
 }
