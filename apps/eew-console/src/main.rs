@@ -812,6 +812,7 @@ impl Console {
                 let mut w = operator::Workspace::default();
                 w.apply_startup_layout(home);
                 w.current_capture = std::env::args().any(|s| s == "--screenshot-at-current");
+                w.detector_ratio = std::env::args().any(|s| s == "--screenshot-detector-ratio");
                 w
             },
             array: station_array::Array::default(),
