@@ -100,6 +100,14 @@ const RUN_MILLIS: u64 = 300_000;
 const RETAINED_RUNS: u64 = 6;
 /// Sealed journal epochs a run may use; each holds about three minutes.
 const JOURNAL_EPOCHS: u64 = 8;
+/// Each observed-policy cut retains the grid it evaluated: about 277 KB live on
+/// 2026-12-03 and 316 KB on 2026-12-04. A publication epoch holds 64 MiB and its
+/// writer keeps 4 MiB free, so 200-cut epochs ran out at cut 199 and stopped the
+/// site's alert status for the rest of each run. 90 cuts leave room for cuts of
+/// about 700 KB, and 16 epochs hold 1440 cuts, over twice a 300 s run of
+/// half-second grids.
+const POLICY_CUTS_PER_EPOCH: u16 = 90;
+const POLICY_EPOCHS: u8 = 16;
 /// The journal segment size the daemon is started with (`--regional-journal-segment-bytes`).
 pub const JOURNAL_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
 // One grant admits up to 4,096 records. Scanning only the current 64-record
@@ -466,10 +474,7 @@ fn write_with_rolling_root(
         // One projection per batch fell behind with 44 stations; collect
         // batches for half a second per projection instead.
         "verified_direct_motion_interval_millis": 500,
-        // A policy cut was about 277 KB live, so 200 cuts keep each
-        // publication epoch under its 64 MiB limit.
-        "verified_observed_policy_publication_epochs": {"maximum_epochs": 16,
-            "cuts_per_epoch": 200},
+        "verified_observed_policy_publication_epochs": policy_publication_epochs(),
         "verified_direct_motion": grid,
         "verified_observed_policy": policy,
     });
@@ -501,7 +506,7 @@ fn write_with_rolling_root(
 }
 
 fn set_installed_intake(descriptor: &mut Value) -> bool {
-    let waits_changed = set_triplet_waits(descriptor);
+    let waits_changed = set_triplet_waits(descriptor) | set_policy_epochs(descriptor);
     let epochs =
         json!({"records_per_epoch": CAPTURE_EPOCH_RECORDS, "maximum_epochs": CAPTURE_EPOCHS});
     if descriptor["verified_buffered_capture"] == true
@@ -539,6 +544,23 @@ fn set_triplet_waits(descriptor: &mut Value) -> bool {
         }
     }
     changed
+}
+
+fn policy_publication_epochs() -> Value {
+    json!({"maximum_epochs": POLICY_EPOCHS, "cuts_per_epoch": POLICY_CUTS_PER_EPOCH})
+}
+
+/// Older caches keep 200 cuts per policy epoch; a cache without an epoch
+/// layout keeps its legacy single publication.
+fn set_policy_epochs(descriptor: &mut Value) -> bool {
+    let layout = policy_publication_epochs();
+    match descriptor.get_mut("verified_observed_policy_publication_epochs") {
+        Some(epochs) if *epochs != layout => {
+            *epochs = layout;
+            true
+        }
+        _ => false,
+    }
 }
 
 fn grid_cells(region: &Region) -> u64 {
@@ -640,6 +662,34 @@ mod tests {
                 .resolve()
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn installed_policy_epochs_fit_live_cuts_and_upgrade_older_caches() -> Result<()> {
+        // The observed-policy writer's epoch budget and per-object headroom.
+        const EPOCH_BYTES: u64 = 64 * 1024 * 1024;
+        const HEADROOM_BYTES: u64 = 4 * 1024 * 1024;
+        const LIVE_CUT_BYTES: u64 = 316_000;
+        let per_cut = (EPOCH_BYTES - HEADROOM_BYTES) / u64::from(POLICY_CUTS_PER_EPOCH);
+        assert!(per_cut >= 2 * LIVE_CUT_BYTES, "{per_cut} bytes per cut");
+        let run_grids = RUN_MILLIS / 500;
+        assert!(u64::from(POLICY_EPOCHS) * u64::from(POLICY_CUTS_PER_EPOCH) >= 2 * run_grids);
+        let layout: crate::regional_policy_publication::PublicationEpochs =
+            serde_json::from_value(policy_publication_epochs())?;
+        layout.validate()?;
+
+        let mut older = json!({"verified_observed_policy_publication_epochs":
+            {"maximum_epochs": 16, "cuts_per_epoch": 200}});
+        assert!(set_policy_epochs(&mut older));
+        assert_eq!(
+            older["verified_observed_policy_publication_epochs"],
+            policy_publication_epochs()
+        );
+        assert!(!set_policy_epochs(&mut older));
+        let mut legacy = json!({"verified_observed_policy": {}});
+        assert!(!set_policy_epochs(&mut legacy));
+        assert_eq!(legacy, json!({"verified_observed_policy": {}}));
         Ok(())
     }
 }
