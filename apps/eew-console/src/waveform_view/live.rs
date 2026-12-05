@@ -6,7 +6,7 @@ use std::{
 };
 
 use eew_backend::{
-    FEED_HEALTH_SCHEMA, FeedHealth, LinkState, Representation, WaveformViewport,
+    FEED_HEALTH_SCHEMA, FeedHealth, LinkState, WaveformViewport,
     live_station::{
         count_window::Lane,
         view::{Channel, Health},
@@ -285,7 +285,7 @@ fn show_count_window(
 pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
     ui.horizontal(|ui| {
         ui.heading("Live waveforms");
-        super::display_filter_toggle(ui, &mut console.requests.display_filter);
+        super::display_filter_choice(ui, &mut console.requests.display_filter);
     });
     ui.label(format!(
         "Experimental station input · {} · host clock unqualified",
@@ -366,10 +366,7 @@ pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
     let retained = console
         .projected
         .viewport_with_capture_parents(source)
-        .filter(|(viewport, _)| {
-            viewport.representation == Representation::RawCounts
-                && viewport.units.as_deref() == Some("counts")
-        });
+        .filter(|(viewport, _)| super::drawn_from_counts(viewport));
     if let Some((window, repaint_after)) =
         latest_end.and_then(|end| live.request_window(backend, source, latest_window(end), now))
     {
@@ -478,6 +475,7 @@ mod tests {
         client::Connection,
         projection::{Projected, authored_motion_fixture, development_station_health_for_tests},
     };
+    use eew_backend::Representation;
     use eew_backend::waveform::{SampleRun, ViewportRequest, build_viewport};
     use eew_domain::{MonotonicTimestamp, UtcTimestamp};
     use eew_protocol::{LineageKind, OpaqueId, ProductEnvelope, Revision};

@@ -201,10 +201,8 @@ pub(super) enum Coverage {
     Gap,
 }
 pub(super) fn raw_view<'a>(p: &'a Projected, source: &str) -> Option<&'a WaveformViewport> {
-    p.viewport(source).filter(|v| {
-        v.representation == eew_backend::Representation::RawCounts
-            && v.units.as_deref() == Some("counts")
-    })
+    p.viewport(source)
+        .filter(|v| waveform_view::drawn_from_counts(v))
 }
 fn known_sample(v: &WaveformViewport, t: i64) -> Option<bool> {
     if t < v.requested_start_unix_nanos || t >= v.requested_end_exclusive_unix_nanos {
@@ -604,9 +602,14 @@ pub(super) fn trace(
                 (l.min(lo), h.max(hi))
             });
         if range.0.is_finite() {
-            let dy = (range.1 - range.0).max(1.);
-            let y =
-                |n: f64| rect.bottom() - 2. - ((n - range.0) / dy) as f32 * (rect.height() - 4.);
+            // The header below reports the values sent; only drawing uses the
+            // drawn (for a ratio, logarithmic) range.
+            let drawn = waveform_view::drawn_range(v, range);
+            let dy = (drawn.1 - drawn.0).max(1.);
+            let y = |n: f64| {
+                let fraction = ((waveform_view::drawn_value(v, n) - drawn.0) / dy).clamp(0., 1.);
+                rect.bottom() - 2. - fraction as f32 * (rect.height() - 4.)
+            };
             let colour = component_color(source, dark);
             let step = rect.width() / columns.len() as f32;
             match v.reduction {
@@ -1035,7 +1038,7 @@ pub(super) fn show(console: &mut Console, ui: &mut Ui, now: Instant) {
             } else if let Some(t) = cursor {
                 ui.monospace(format!("{} UTC", time_label(t)));
             }
-            waveform_view::display_filter_toggle(ui, &mut console.requests.display_filter);
+            waveform_view::display_filter_choice(ui, &mut console.requests.display_filter);
             ui.weak(format!(
                 "Sample time · {} · independent channel scales",
                 waveform_view::drawn_counts(console.requests.display_filter)

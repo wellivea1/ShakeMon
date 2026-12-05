@@ -1892,6 +1892,9 @@ impl BackendService {
                 eew_protocol::WaveformDisplayFilter::BandPass2To5Hz => {
                     crate::waveform::DisplayFilter::BandPass2To5Hz
                 }
+                eew_protocol::WaveformDisplayFilter::ShortLongRatio2To5Hz => {
+                    crate::waveform::DisplayFilter::ShortLongRatio2To5Hz
+                }
             }),
         };
         let product_id = format!("viewport.{}", request.canonical_source);

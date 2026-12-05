@@ -52,6 +52,12 @@ pub enum DisplayFilter {
     /// detector examines this band; the recurrence is ShakeMon's own.
     #[serde(rename = "band_pass_2_to_5_hz")]
     BandPass2To5Hz,
+    /// The same band-pass, then the ratio of a 0.5 s average of its magnitude
+    /// to a 200 s average, the ratio the archived GlobalQuake 0.11.0 station
+    /// detector tests. The long average stops learning while the ratio is at
+    /// least [`RATIO_HOLD`], so an arrival does not raise its own reference.
+    #[serde(rename = "short_long_ratio_2_to_5_hz")]
+    ShortLongRatio2To5Hz,
 }
 
 impl DisplayFilter {
@@ -59,19 +65,63 @@ impl DisplayFilter {
     #[must_use]
     pub const fn band_hz(self) -> (f64, f64) {
         match self {
-            Self::BandPass2To5Hz => (2.0, 5.0),
+            Self::BandPass2To5Hz | Self::ShortLongRatio2To5Hz => (2.0, 5.0),
         }
+    }
+
+    /// How long after a start, at the first sample or after a gap, values are
+    /// still settling.
+    #[must_use]
+    pub const fn warmup_nanos(self) -> i64 {
+        match self {
+            Self::BandPass2To5Hz => DISPLAY_FILTER_WARMUP_NANOS,
+            Self::ShortLongRatio2To5Hz => DISPLAY_FILTER_WARMUP_NANOS + RATIO_LONG_WINDOW_NANOS,
+        }
+    }
+
+    /// How far before the requested start the filter begins, when samples
+    /// exist, so an unbroken trace arrives already settled.
+    #[must_use]
+    pub const fn preroll_nanos(self) -> i64 {
+        match self {
+            Self::BandPass2To5Hz => DISPLAY_FILTER_PREROLL_NANOS,
+            Self::ShortLongRatio2To5Hz => DISPLAY_FILTER_PREROLL_NANOS + RATIO_LONG_WINDOW_NANOS,
+        }
+    }
+
+    /// Whether the drawn values are the short/long ratio rather than filtered
+    /// amplitudes.
+    #[must_use]
+    pub const fn is_ratio(self) -> bool {
+        matches!(self, Self::ShortLongRatio2To5Hz)
     }
 }
 
-/// Filtered values this soon after the filter starts, at the first sample or
+/// Band-passed values this soon after the filter starts, at the first sample or
 /// after a gap, are still settling. From rest, the 2–5 Hz band-pass falls below
 /// 0.1% of its impulse and step peaks within 0.95 s at 20 to 200 Hz.
 pub const DISPLAY_FILTER_WARMUP_NANOS: i64 = 1_000_000_000;
 
-/// How far before the requested start the filter begins, when samples exist,
-/// so an unbroken trace arrives already settled.
+/// How far before the requested start the band-pass begins, when samples
+/// exist, so an unbroken trace arrives already settled.
 pub const DISPLAY_FILTER_PREROLL_NANOS: i64 = 2 * DISPLAY_FILTER_WARMUP_NANOS;
+
+/// The short average's time constant.
+pub const RATIO_SHORT_WINDOW_NANOS: i64 = 500_000_000;
+
+/// The long average's time constant. For its first window after the band-pass
+/// settles the long average is the plain mean of the magnitudes seen so far,
+/// which is why the ratio's warm-up includes a whole long window.
+pub const RATIO_LONG_WINDOW_NANOS: i64 = 200_000_000_000;
+
+/// The ratio at and above which the long average holds its value.
+pub const RATIO_HOLD: f64 = 4.0;
+
+/// The ratio recurrence, named in every viewport drawn through it.
+pub const RATIO_METHOD: &str = "eew.waveform.short-long-magnitude-ratio/1";
+
+/// The units a ratio viewport reports for its values.
+pub const RATIO_UNITS: &str = "ratio";
 
 /// The display filter a viewport was drawn through.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -85,6 +135,20 @@ pub struct AppliedDisplayFilter {
     pub warmup_nanos: i64,
     /// Parts of the returned range within the warm-up of a filter start.
     pub warmup_spans: Vec<GapSpan>,
+    /// Present when the values are the short/long ratio of the band-pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<AppliedRatio>,
+}
+
+/// The short/long ratio a viewport was drawn through.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AppliedRatio {
+    /// The recurrence, named so it can be reproduced.
+    pub method: String,
+    pub short_window_nanos: i64,
+    pub long_window_nanos: i64,
+    /// The long average holds while the ratio is at least this.
+    pub hold_ratio: f64,
 }
 
 /// One contiguous run of samples at a known start and rate.
@@ -302,11 +366,9 @@ fn build_from_runs<'a>(
     // Every sample inside the range, with its instant, in time order. Runs may
     // arrive in any order and may overlap the range partially. A display filter
     // also takes the samples of its pre-roll, which are dropped after filtering.
-    let lower = if request.display_filter.is_some() {
-        start.saturating_sub(DISPLAY_FILTER_PREROLL_NANOS)
-    } else {
-        start
-    };
+    let lower = request
+        .display_filter
+        .map_or(start, |filter| start.saturating_sub(filter.preroll_nanos()));
     let mut selected: Vec<(i64, f64)> = Vec::new();
     let mut first = None;
     let mut covered = Vec::new();
@@ -422,13 +484,58 @@ fn build_from_runs<'a>(
         output_point_count,
         envelope_bin_count: (reduction == Reduction::MinMaxEnvelope)
             .then_some(request.maximum_points),
-        units: units.or_else(|| request.representation.nominal_units().map(str::to_owned)),
+        units: if display_filter
+            .as_ref()
+            .is_some_and(|applied| applied.ratio.is_some())
+        {
+            Some(RATIO_UNITS.to_owned())
+        } else {
+            units.or_else(|| request.representation.nominal_units().map(str::to_owned))
+        },
         samples,
         columns,
         gaps,
         reduction_method: ENVELOPE_METHOD.to_owned(),
         display_filter,
     })
+}
+
+/// Replaces band-passed values with the ratio of a short to a long running
+/// average of their magnitude, over one contiguous segment.
+///
+/// Values inside the band-pass warm-up are set to zero and feed neither
+/// average: the start-up transient of a trace with an offset would otherwise
+/// sit in the long average for minutes. The short average starts at the first
+/// settled magnitude; the long one is the running mean of settled magnitudes
+/// for its first window, then an exponential average with the long time
+/// constant. Where the long average is not positive the ratio is zero.
+fn short_long_ratio(segment: &mut [(i64, f64)], sample_rate_hz: f64) {
+    // Both windows are whole milliseconds, which convert exactly.
+    let seconds =
+        |nanos: i64| f64::from(i32::try_from(nanos / 1_000_000).unwrap_or(i32::MAX)) / 1_000.0;
+    let short_divisor = (seconds(RATIO_SHORT_WINDOW_NANOS) * sample_rate_hz).max(1.0);
+    let long_divisor = (seconds(RATIO_LONG_WINDOW_NANOS) * sample_rate_hz).max(1.0);
+    let Some(&(begins, _)) = segment.first() else {
+        return;
+    };
+    let settled = begins.saturating_add(DISPLAY_FILTER_WARMUP_NANOS);
+    let mut short: Option<f64> = None;
+    let mut long = 0.0_f64;
+    let mut learned = 0.0_f64;
+    for (instant, value) in segment.iter_mut() {
+        if *instant < settled {
+            *value = 0.0;
+            continue;
+        }
+        let magnitude = value.abs();
+        let short_now = short.map_or(magnitude, |held| held + (magnitude - held) / short_divisor);
+        short = Some(short_now);
+        if long <= 0.0 || short_now / long < RATIO_HOLD {
+            learned += 1.0;
+            long += (magnitude - long) / learned.min(long_divisor);
+        }
+        *value = if long > 0.0 { short_now / long } else { 0.0 };
+    }
 }
 
 /// Filters time-ordered samples in place, from rest at the first sample and
@@ -468,8 +575,11 @@ fn apply_display_filter(
         for ((_, value), output) in segment.iter_mut().zip(filtered) {
             *value = output;
         }
+        if filter.is_ratio() {
+            short_long_ratio(segment, sample_rate_hz);
+        }
         let begins = segment[0].0;
-        let settled = begins.saturating_add(DISPLAY_FILTER_WARMUP_NANOS);
+        let settled = begins.saturating_add(filter.warmup_nanos());
         let last_end = segment[segment.len() - 1].0.saturating_add(period);
         let span_start = begins.max(start);
         let span_end = settled.min(last_end).min(end);
@@ -486,9 +596,15 @@ fn apply_display_filter(
         method: eew_core::CAUSAL_PASSBAND_FILTER_IDENTITY.to_owned(),
         high_pass_hz,
         low_pass_hz,
-        preroll_nanos: DISPLAY_FILTER_PREROLL_NANOS,
-        warmup_nanos: DISPLAY_FILTER_WARMUP_NANOS,
+        preroll_nanos: filter.preroll_nanos(),
+        warmup_nanos: filter.warmup_nanos(),
         warmup_spans,
+        ratio: filter.is_ratio().then(|| AppliedRatio {
+            method: RATIO_METHOD.to_owned(),
+            short_window_nanos: RATIO_SHORT_WINDOW_NANOS,
+            long_window_nanos: RATIO_LONG_WINDOW_NANOS,
+            hold_ratio: RATIO_HOLD,
+        }),
     })
 }
 
@@ -585,8 +701,10 @@ fn envelope(selected: &[(i64, f64)], start: i64, end: i64, columns: u32) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::{
-        DISPLAY_FILTER_WARMUP_NANOS, DisplayFilter, GapSpan, MAX_VIEWPORT_POINTS, Reduction,
-        Representation, SampleRun, ViewportError, ViewportRequest, build_viewport,
+        AppliedRatio, DISPLAY_FILTER_WARMUP_NANOS, DisplayFilter, GapSpan, MAX_VIEWPORT_POINTS,
+        RATIO_HOLD, RATIO_LONG_WINDOW_NANOS, RATIO_METHOD, RATIO_SHORT_WINDOW_NANOS, RATIO_UNITS,
+        Reduction, Representation, SampleRun, ViewportError, ViewportRequest, WaveformViewport,
+        build_viewport,
     };
     use eew_domain::UtcTimestamp;
 
@@ -974,5 +1092,142 @@ mod tests {
             error,
             ViewportError::DisplayFilterUnavailable { .. }
         ));
+    }
+
+    fn ratio_request(start_s: i64, end_s: i64) -> ViewportRequest {
+        ViewportRequest {
+            display_filter: Some(DisplayFilter::ShortLongRatio2To5Hz),
+            ..filtered(start_s * SECOND, end_s * SECOND, 8_192)
+        }
+    }
+
+    /// In-band background at 100 Hz on an offset, with an optional 3 Hz burst
+    /// twenty times its size over `[burst_from_s, burst_to_s)`.
+    fn background(seconds: u32, burst: Option<(u32, u32)>) -> Vec<f64> {
+        (0..seconds * 100)
+            .map(|n| {
+                let t = f64::from(n) / 100.0;
+                let tone = |hz: f64| 10.0 * (std::f64::consts::TAU * hz * t).sin();
+                let quiet = tone(2.3) + tone(3.1) + tone(4.4) + 4000.0;
+                match burst {
+                    Some((from, to)) if (from * 100..to * 100).contains(&n) => {
+                        quiet + 20.0 * tone(3.0)
+                    }
+                    _ => quiet,
+                }
+            })
+            .collect()
+    }
+
+    fn ratio_at(viewport: &WaveformViewport, from_s: i64, to_s: i64) -> Vec<f64> {
+        let first = (viewport.returned_start_unix_nanos - ORIGIN) / (SECOND / 100);
+        viewport
+            .samples
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                let at = first + i64::try_from(*index).expect("an index");
+                (from_s * 100..to_s * 100).contains(&at)
+            })
+            .map(|(_, value)| *value)
+            .collect()
+    }
+
+    #[test]
+    fn a_ratio_view_rises_at_an_arrival_and_holds_its_long_average() {
+        let viewport = build_viewport(
+            &ratio_request(250, 280),
+            &[run(0, background(300, Some((260, 270))))],
+            None,
+        )
+        .expect("a ratio viewport");
+        assert_eq!(viewport.reduction, Reduction::ExactSamples);
+        assert_eq!(viewport.units.as_deref(), Some(RATIO_UNITS));
+        let applied = viewport
+            .display_filter
+            .as_ref()
+            .expect("the applied filter is named");
+        assert_eq!(applied.filter, DisplayFilter::ShortLongRatio2To5Hz);
+        assert_eq!(applied.method, eew_core::CAUSAL_PASSBAND_FILTER_IDENTITY);
+        assert_eq!(
+            applied.ratio,
+            Some(AppliedRatio {
+                method: RATIO_METHOD.to_owned(),
+                short_window_nanos: RATIO_SHORT_WINDOW_NANOS,
+                long_window_nanos: RATIO_LONG_WINDOW_NANOS,
+                hold_ratio: RATIO_HOLD,
+            })
+        );
+        assert_eq!(applied.preroll_nanos, 202 * SECOND);
+        assert_eq!(applied.warmup_nanos, 201 * SECOND);
+        // The pre-roll reached back to 48 s, so the range starts settled.
+        assert!(applied.warmup_spans.is_empty());
+        let quiet = |values: Vec<f64>| values.iter().all(|ratio| (0.6..1.6).contains(ratio));
+        assert!(quiet(ratio_at(&viewport, 250, 260)));
+        // The arrival lifts the ratio to about thirteen within a second and,
+        // with the long average held, keeps it there to the end of the burst.
+        // A long average that learned the burst would have fallen to about
+        // eight by then.
+        assert!(
+            ratio_at(&viewport, 261, 262)
+                .iter()
+                .all(|ratio| *ratio > 10.0)
+        );
+        assert!(
+            ratio_at(&viewport, 269, 270)
+                .iter()
+                .all(|ratio| *ratio > 12.0)
+        );
+        // Learning the burst would also leave the ratio near six tenths
+        // afterwards; the held one returns it to the background.
+        assert!(quiet(ratio_at(&viewport, 273, 280)));
+    }
+
+    #[test]
+    fn a_ratio_restarts_at_a_gap_and_settles_over_its_long_window() {
+        let runs = [
+            run(0, background(100, None)),
+            run(110 * SECOND, background(290, None)),
+        ];
+        let restart = build_viewport(&ratio_request(105, 115), &runs, None).expect("a viewport");
+        let applied = restart.display_filter.expect("the applied filter is named");
+        assert_eq!(
+            applied.warmup_spans,
+            vec![GapSpan {
+                start_unix_nanos: ORIGIN + 110 * SECOND,
+                end_exclusive_unix_nanos: ORIGIN + 115 * SECOND,
+            }]
+        );
+        // The band-pass's own warm-up is drawn as zero, not as a ratio.
+        assert_eq!(restart.returned_start_unix_nanos, ORIGIN + 110 * SECOND);
+        assert_eq!(restart.samples.len(), 500);
+        assert!(restart.samples[..100].iter().all(|ratio| *ratio == 0.0));
+        assert!(restart.samples[100..].iter().all(|ratio| *ratio > 0.0));
+
+        // Two hundred and one seconds after the restart the ratio is settled.
+        let later = build_viewport(&ratio_request(300, 400), &runs, None).expect("a viewport");
+        let applied = later
+            .display_filter
+            .as_ref()
+            .expect("the applied filter is named");
+        assert_eq!(
+            applied.warmup_spans,
+            vec![GapSpan {
+                start_unix_nanos: ORIGIN + 300 * SECOND,
+                end_exclusive_unix_nanos: ORIGIN + 311 * SECOND,
+            }]
+        );
+        assert!(
+            ratio_at(&later, 311, 400)
+                .iter()
+                .all(|ratio| (0.6..1.6).contains(ratio))
+        );
+    }
+
+    #[test]
+    fn a_ratio_of_a_silent_channel_is_zero_not_undefined() {
+        let viewport = build_viewport(&ratio_request(2, 5), &[run(0, vec![0.0; 500])], None)
+            .expect("a ratio viewport");
+        assert_eq!(viewport.samples, vec![0.0; 300]);
     }
 }

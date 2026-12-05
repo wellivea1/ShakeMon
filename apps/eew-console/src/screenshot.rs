@@ -73,7 +73,8 @@ pub(crate) fn include_private_sites(arguments: &[String]) -> Result<bool, &'stat
     Ok(count == 1)
 }
 
-/// The trace display filter a capture asks for: `--screenshot-display-filter 2-5hz`.
+/// The trace display filter a capture asks for: `--screenshot-display-filter`
+/// with `2-5hz` for the band-pass or `ratio` for its short/long ratio.
 ///
 /// Absent means unfiltered traces. Any other value, or the option outside a
 /// screenshot run, is refused before launch rather than drawn unfiltered.
@@ -91,7 +92,12 @@ pub(crate) fn display_filter(
         .any(|pair| pair[0] == "--screenshot" && !pair[1].starts_with("--"));
     match arguments.get(position + 1).map(String::as_str) {
         Some("2-5hz") if captures => Ok(Some(eew_protocol::WaveformDisplayFilter::BandPass2To5Hz)),
-        _ => Err("--screenshot-display-filter accepts 2-5hz with one screenshot output path"),
+        Some("ratio") if captures => Ok(Some(
+            eew_protocol::WaveformDisplayFilter::ShortLongRatio2To5Hz,
+        )),
+        _ => Err(
+            "--screenshot-display-filter accepts 2-5hz or ratio with one screenshot output path",
+        ),
     }
 }
 
@@ -589,6 +595,17 @@ mod tests {
                 "1-5hz"
             ])
             .is_err()
+        );
+        assert_eq!(
+            parse(&[
+                "--screenshot",
+                "a.png",
+                "--screenshot-display-filter",
+                "ratio"
+            ]),
+            Ok(Some(
+                eew_protocol::WaveformDisplayFilter::ShortLongRatio2To5Hz
+            )),
         );
         assert!(parse(&["--screenshot", "a.png", "--screenshot-display-filter"]).is_err());
         assert!(parse(&["--screenshot-display-filter", "2-5hz"]).is_err());

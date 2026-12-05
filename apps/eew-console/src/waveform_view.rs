@@ -557,34 +557,94 @@ pub(crate) fn matches_display_filter(
     viewport: &WaveformViewport,
     wanted: Option<eew_protocol::WaveformDisplayFilter>,
 ) -> bool {
-    matches!(
-        (
-            viewport
-                .display_filter
-                .as_ref()
-                .map(|applied| applied.filter),
-            wanted
-        ),
-        (None, None)
-            | (
-                Some(eew_backend::DisplayFilter::BandPass2To5Hz),
-                Some(eew_protocol::WaveformDisplayFilter::BandPass2To5Hz)
-            )
-    )
+    viewport
+        .display_filter
+        .as_ref()
+        .map(|applied| requested_as(applied.filter))
+        == wanted
 }
 
-/// Name of the single registered display filter, as labels show it.
-pub(crate) const DISPLAY_FILTER_NAME: &str = "2\u{2013}5 Hz display filter";
+/// The request that names a filter the backend reports it applied.
+const fn requested_as(filter: eew_backend::DisplayFilter) -> eew_protocol::WaveformDisplayFilter {
+    match filter {
+        eew_backend::DisplayFilter::BandPass2To5Hz => {
+            eew_protocol::WaveformDisplayFilter::BandPass2To5Hz
+        }
+        eew_backend::DisplayFilter::ShortLongRatio2To5Hz => {
+            eew_protocol::WaveformDisplayFilter::ShortLongRatio2To5Hz
+        }
+    }
+}
+
+/// Name of a registered display filter, as labels show it.
+pub(crate) const fn display_filter_name(filter: eew_backend::DisplayFilter) -> &'static str {
+    match filter {
+        eew_backend::DisplayFilter::BandPass2To5Hz => "2\u{2013}5 Hz display filter",
+        eew_backend::DisplayFilter::ShortLongRatio2To5Hz => {
+            "2\u{2013}5 Hz short/long \u{b7} log scale"
+        }
+    }
+}
+
+/// A ratio lane's lowest drawn ratio. Lower values, including the zeros of a
+/// band-pass warm-up, rest on the lane's floor.
+const RATIO_SCALE_FLOOR: f64 = 0.5;
+
+/// A ratio lane reaches at least this ratio, so steady background near one is
+/// not stretched across the lane as if it were an arrival.
+const RATIO_SCALE_CEILING: f64 = 20.0;
+
+fn draws_ratio(viewport: &WaveformViewport) -> bool {
+    viewport
+        .display_filter
+        .as_ref()
+        .is_some_and(|applied| applied.filter.is_ratio())
+}
+
+/// Whether a viewport was drawn from raw counts: the counts themselves, their
+/// display band-pass, or that band-pass's short/long ratio, whose values carry
+/// ratio units instead.
+pub(crate) fn drawn_from_counts(viewport: &WaveformViewport) -> bool {
+    let units = if draws_ratio(viewport) {
+        eew_backend::RATIO_UNITS
+    } else {
+        "counts"
+    };
+    viewport.representation == eew_backend::Representation::RawCounts
+        && viewport.units.as_deref() == Some(units)
+}
+
+/// The value a lane positions. A short/long ratio is drawn by its base-10
+/// logarithm, so background near one and an arrival thousands of times larger
+/// share a lane; every other value is drawn as sent.
+pub(crate) fn drawn_value(viewport: &WaveformViewport, value: f64) -> f64 {
+    if draws_ratio(viewport) {
+        value.max(RATIO_SCALE_FLOOR).log10()
+    } else {
+        value
+    }
+}
+
+/// The drawn range a lane scales to, from the extremes of what was sent.
+pub(crate) fn drawn_range(viewport: &WaveformViewport, (low, high): (f64, f64)) -> (f64, f64) {
+    if draws_ratio(viewport) {
+        (
+            RATIO_SCALE_FLOOR.log10(),
+            high.max(RATIO_SCALE_CEILING).log10(),
+        )
+    } else {
+        (low, high)
+    }
+}
 
 /// What a viewport's values are: its units, and the display filter the
 /// backend says it applied. Taken from the viewport, never from the current
 /// switch, so a trace drawn before the switch changed keeps its own label.
 pub(crate) fn values_label(viewport: &WaveformViewport) -> String {
     let units = viewport.units.as_deref().unwrap_or("unknown units");
-    if viewport.display_filter.is_some() {
-        format!("{units} \u{b7} {DISPLAY_FILTER_NAME}")
-    } else {
-        units.to_owned()
+    match &viewport.display_filter {
+        Some(applied) => format!("{units} \u{b7} {}", display_filter_name(applied.filter)),
+        None => units.to_owned(),
     }
 }
 
@@ -597,6 +657,9 @@ pub(crate) const fn drawn_counts(
         Some(eew_protocol::WaveformDisplayFilter::BandPass2To5Hz) => {
             "counts through the 2\u{2013}5 Hz display filter"
         }
+        Some(eew_protocol::WaveformDisplayFilter::ShortLongRatio2To5Hz) => {
+            "ratio of short to long 2\u{2013}5 Hz averages"
+        }
     }
 }
 
@@ -607,31 +670,55 @@ pub(crate) fn settling_fill() -> egui::Color32 {
 
 const SETTLING_ALPHA: f32 = 0.14;
 
-/// The console-wide switch for drawing station traces through the registered
-/// causal 2–5 Hz band-pass. Detection, motion and alerts never read it.
-pub(crate) fn display_filter_toggle(
+/// The console-wide choice of how station traces are drawn: the original
+/// counts, the registered causal 2–5 Hz band-pass, or the ratio of its short
+/// to its long average. Detection, motion and alerts never read it.
+pub(crate) fn display_filter_choice(
     ui: &mut egui::Ui,
     filter: &mut Option<eew_protocol::WaveformDisplayFilter>,
 ) {
-    let on = filter.is_some();
-    let response = ui.selectable_label(on, "2\u{2013}5 Hz").on_hover_text(
-        "Draw station traces through a causal 2\u{2013}5 Hz Butterworth band-pass. \
-         Display only: detection, motion and alerts use the original samples. \
-         The filter restarts after every gap; tinted spans are still settling.",
-    );
-    ui.ctx().accesskit_node_builder(response.id, |node| {
-        node.set_label(if on {
-            "2 to 5 hertz display filter, on"
-        } else {
-            "2 to 5 hertz display filter, off"
+    const SETTLING: &str = "The filter restarts after every gap; tinted spans are still settling.";
+    let choices = [
+        (
+            None,
+            "Raw",
+            "Draw station traces as the original counts.".to_owned(),
+            "Raw counts",
+        ),
+        (
+            Some(eew_protocol::WaveformDisplayFilter::BandPass2To5Hz),
+            "2\u{2013}5 Hz",
+            format!(
+                "Draw station traces through a causal 2\u{2013}5 Hz Butterworth band-pass. \
+                 Display only: detection, motion and alerts use the original samples. {SETTLING}"
+            ),
+            "2 to 5 hertz display filter",
+        ),
+        (
+            Some(eew_protocol::WaveformDisplayFilter::ShortLongRatio2To5Hz),
+            "Ratio",
+            format!(
+                "Draw the ratio of a 0.5 s to a 200 s average of the 2\u{2013}5 Hz band-pass \
+                 magnitude, the ratio GlobalQuake 0.11.0's station detector tests. The long \
+                 average holds while the ratio is 4 or more. Display only: ShakeMon's detector \
+                 does not use this ratio. {SETTLING} Settling takes 201 s."
+            ),
+            "Short to long average ratio of the 2 to 5 hertz band",
+        ),
+    ];
+    for (choice, text, hover, spoken) in choices {
+        let selected = *filter == choice;
+        let response = ui.selectable_label(selected, text).on_hover_text(hover);
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_label(if selected {
+                format!("{spoken}, selected")
+            } else {
+                spoken.to_owned()
+            });
         });
-    });
-    if response.clicked() {
-        *filter = if on {
-            None
-        } else {
-            Some(eew_protocol::WaveformDisplayFilter::BandPass2To5Hz)
-        };
+        if response.clicked() {
+            *filter = choice;
+        }
     }
 }
 
@@ -868,13 +955,13 @@ pub(super) fn show(
                 );
                 // The filter gets its own line: appended to the one above, it
                 // ran past the label inset into the trace.
-                let filtered = trace.viewport.display_filter.is_some();
-                let below = if filtered { 14.0 } else { 0.0 };
-                if filtered {
+                let filtered = trace.viewport.display_filter.as_ref();
+                let below = if filtered.is_some() { 14.0 } else { 0.0 };
+                if let Some(applied) = filtered {
                     painter.text(
                         egui::pos2(available.min.x + 8.0, top + 34.0),
                         egui::Align2::LEFT_TOP,
-                        DISPLAY_FILTER_NAME,
+                        display_filter_name(applied.filter),
                         FontId::new(theme::SMALL_PT, FontFamily::Proportional),
                         paint(status::INFO),
                     );
@@ -1228,11 +1315,12 @@ pub fn build(
             push_uncertainty_band(&mut scene, &lane, trace.viewport, marker, &x_for);
         }
 
-        let (minimum, maximum) = extremes(trace.viewport);
+        let (minimum, maximum) = drawn_range(trace.viewport, extremes(trace.viewport));
+        let y_for = |value: f64| lane.y_for(drawn_value(trace.viewport, value), minimum, maximum);
         match trace.viewport.reduction {
             Reduction::ExactSamples => {
                 push_exact_samples(&mut scene, trace.viewport, |instant, value| {
-                    Point::new(x_for(instant), lane.y_for(value, minimum, maximum))
+                    Point::new(x_for(instant), y_for(value))
                 });
             }
             Reduction::MinMaxEnvelope => {
@@ -1243,8 +1331,8 @@ pub fn build(
                     let x = x_for(column.start_unix_nanos);
                     scene.push_cased_polyline(
                         vec![
-                            Point::new(x, lane.y_for(column.minimum, minimum, maximum)),
-                            Point::new(x, lane.y_for(column.maximum, minimum, maximum)),
+                            Point::new(x, y_for(column.minimum)),
+                            Point::new(x, y_for(column.maximum)),
                         ],
                         neutral::TEXT_PRIMARY,
                         neutral::CANVAS,
@@ -1899,6 +1987,7 @@ mod tests {
                 preroll_nanos: eew_backend::DISPLAY_FILTER_PREROLL_NANOS,
                 warmup_nanos: eew_backend::DISPLAY_FILTER_WARMUP_NANOS,
                 warmup_spans: warmup,
+                ratio: None,
             }),
             ..viewport(Reduction::ExactSamples)
         }
@@ -1970,6 +2059,49 @@ mod tests {
         assert!(!super::matches_display_filter(&raw, wanted));
         assert!(super::matches_display_filter(&filtered, wanted));
         assert!(!super::matches_display_filter(&filtered, None));
+
+        let ratio = Some(eew_protocol::WaveformDisplayFilter::ShortLongRatio2To5Hz);
+        assert!(!super::matches_display_filter(&filtered, ratio));
+        let mut drawn_as_ratio = filtered;
+        if let Some(applied) = drawn_as_ratio.display_filter.as_mut() {
+            applied.filter = eew_backend::DisplayFilter::ShortLongRatio2To5Hz;
+        }
+        drawn_as_ratio.units = Some(eew_backend::RATIO_UNITS.to_owned());
+        assert!(super::matches_display_filter(&drawn_as_ratio, ratio));
+        assert!(!super::matches_display_filter(&drawn_as_ratio, wanted));
+        assert_eq!(
+            super::values_label(&drawn_as_ratio),
+            "ratio \u{b7} 2\u{2013}5 Hz short/long \u{b7} log scale"
+        );
+
+        // A ratio lane is logarithmic from one half to at least twenty, so
+        // background near one stays low and a large arrival still fits.
+        let floor = 0.5_f64.log10();
+        assert_eq!(super::drawn_value(&drawn_as_ratio, 100.0), 2.0);
+        assert_eq!(super::drawn_value(&drawn_as_ratio, 0.0), floor);
+        assert_eq!(
+            super::drawn_range(&drawn_as_ratio, (0.0, 3.0)),
+            (floor, 20.0_f64.log10())
+        );
+        assert_eq!(
+            super::drawn_range(&drawn_as_ratio, (0.0, 1000.0)),
+            (floor, 3.0)
+        );
+        // Amplitudes keep their linear scale.
+        assert_eq!(super::drawn_value(&raw, 100.0), 100.0);
+        assert_eq!(super::drawn_range(&raw, (-4.0, 9.0)), (-4.0, 9.0));
+
+        // Views that draw raw counts accept each of the three, each with its
+        // own units, and nothing that claims the wrong ones.
+        assert!(super::drawn_from_counts(&raw));
+        assert!(super::drawn_from_counts(&self::filtered(Vec::new())));
+        assert!(super::drawn_from_counts(&drawn_as_ratio));
+        let mut mislabelled = drawn_as_ratio.clone();
+        mislabelled.units = Some("counts".to_owned());
+        assert!(!super::drawn_from_counts(&mislabelled));
+        let mut ratio_units_unfiltered = raw.clone();
+        ratio_units_unfiltered.units = Some(eew_backend::RATIO_UNITS.to_owned());
+        assert!(!super::drawn_from_counts(&ratio_units_unfiltered));
     }
 
     #[test]

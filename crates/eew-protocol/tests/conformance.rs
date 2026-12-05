@@ -565,6 +565,17 @@ fn viewport_display_filter_is_optional_and_registered() -> Result<(), Box<dyn Er
     assert!(current_schema_accepts("command", &wire)?);
     assert_eq!(serde_json::from_value::<Command>(wire.clone())?, request);
 
+    wire["arguments"]["viewport"]["display_filter"] =
+        serde_json::json!("short_long_ratio_2_to_5_hz");
+    assert!(current_schema_accepts("command", &wire)?);
+    assert_eq!(
+        serde_json::from_value::<Command>(wire.clone())?
+            .arguments
+            .viewport
+            .and_then(|viewport| viewport.display_filter),
+        Some(WaveformDisplayFilter::ShortLongRatio2To5Hz)
+    );
+
     // Only registered filters exist; a client cannot name its own band.
     wire["arguments"]["viewport"]["display_filter"] = serde_json::json!("band_pass_1_to_10_hz");
     assert!(serde_json::from_value::<Command>(wire.clone()).is_err());

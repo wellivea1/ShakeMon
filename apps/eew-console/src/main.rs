@@ -2358,7 +2358,7 @@ impl Console {
                         node.set_label("Waveform channel")
                     });
             }
-            waveform_view::display_filter_toggle(ui, &mut self.requests.display_filter);
+            waveform_view::display_filter_choice(ui, &mut self.requests.display_filter);
             if ui.small_button("Station array").clicked() {
                 self.view = View::Array;
             }

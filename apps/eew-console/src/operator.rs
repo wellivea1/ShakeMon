@@ -2932,9 +2932,10 @@ impl Console {
                             }
                             if let Some((a, b)) = win {
                                 ui.weak(format!(
-                                    "{}–{} UTC · raw counts",
+                                    "{}–{} UTC · {}",
                                     station_array::time_label(a),
-                                    station_array::time_label(b)
+                                    station_array::time_label(b),
+                                    waveform_view::drawn_counts(self.requests.display_filter)
                                 ));
                             }
                             if self.projected.is_live_shadow() {
