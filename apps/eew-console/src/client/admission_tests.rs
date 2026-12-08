@@ -25,6 +25,7 @@ fn viewport(source: &str, start: i64) -> Request {
         start_unix_nanos: start,
         end_exclusive_unix_nanos: start + 100,
         maximum_points: 128,
+        display_filter: None,
     }
 }
 
@@ -145,6 +146,52 @@ fn full_queue_preserves_recovery_until_drain_and_does_not_duplicate_it() {
         }
     }
     assert_eq!(recovered, 1);
+}
+
+#[test]
+fn switching_the_display_filter_asks_for_every_channel_again() {
+    let (client, incoming) = client();
+    let channels = ["filter.A".to_owned(), "filter.B".to_owned()];
+    let mut intents = UiRequests::default();
+    let drain = |incoming: &queue::Receiver| {
+        let mut asked = Vec::new();
+        while let Some(queued) = incoming.try_recv().unwrap() {
+            if let Request::Viewport {
+                canonical_source,
+                display_filter,
+                ..
+            } = queued.request
+            {
+                asked.push((canonical_source, display_filter));
+            }
+        }
+        asked
+    };
+    let ask = |intents: &mut UiRequests| {
+        intents.viewports(
+            &client,
+            &client.view(),
+            &channels,
+            (100, 200),
+            128,
+            |_, _| (false, None),
+        );
+    };
+    ask(&mut intents);
+    assert_eq!(
+        drain(&incoming),
+        vec![("filter.A".to_owned(), None), ("filter.B".to_owned(), None)]
+    );
+    ask(&mut intents);
+    assert!(drain(&incoming).is_empty(), "unchanged intent asks again");
+
+    let band = Some(eew_protocol::WaveformDisplayFilter::BandPass2To5Hz);
+    intents.display_filter = band;
+    ask(&mut intents);
+    assert_eq!(
+        drain(&incoming),
+        vec![("filter.A".to_owned(), band), ("filter.B".to_owned(), band)]
+    );
 }
 
 #[test]
@@ -318,6 +365,7 @@ fn a_late_buffer_revision_reissues_the_same_waveform_window_once() {
             start_unix_nanos: 100,
             end_exclusive_unix_nanos: 200,
             maximum_points: 128,
+            display_filter: None,
         } if canonical_source == channels[0]
     ));
     assert!(!refresh(&mut intents, Some(3)));

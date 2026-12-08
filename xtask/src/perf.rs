@@ -393,6 +393,7 @@ fn viewport_latency() -> Result<serde_json::Value, TaskError> {
             end_utc: ProtocolTimestamp::parse("2017-01-10T00:00:20Z").map_err(fail)?,
             // A realistic width: one column per pixel across a wide window.
             maximum_points: 2_048,
+            display_filter: None,
         };
         let asked = command(
             &format!("c.viewport.{run}"),
@@ -525,6 +526,7 @@ fn superseded_requests() -> Result<serde_json::Value, TaskError> {
             start_utc: ProtocolTimestamp::parse("2017-01-10T00:00:00Z").map_err(fail)?,
             end_utc: ProtocolTimestamp::parse("2017-01-10T00:00:20Z").map_err(fail)?,
             maximum_points: points,
+            display_filter: None,
         };
         let _outcome = service
             .handle(&command(

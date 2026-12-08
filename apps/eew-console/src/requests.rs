@@ -21,6 +21,8 @@ pub(crate) struct UiRequests {
     viewport_key: Option<ViewportKey>,
     viewport_generation: u64,
     viewports: BTreeMap<String, ViewportIntent>,
+    /// The display-only trace filter every waveform view asks for.
+    pub(crate) display_filter: Option<eew_protocol::WaveformDisplayFilter>,
     pub(crate) failure: Option<&'static str>,
 }
 
@@ -198,6 +200,7 @@ struct ViewportKey {
     service: Option<String>,
     epoch: Option<String>,
     window: (i64, i64),
+    display_filter: Option<eew_protocol::WaveformDisplayFilter>,
 }
 
 impl UiRequests {
@@ -496,6 +499,7 @@ impl UiRequests {
             service: backend.service_instance_id.clone(),
             epoch: backend.stream_epoch.clone(),
             window,
+            display_filter: self.display_filter,
         };
         if self.viewport_key.as_ref() != Some(&key) {
             self.viewport_key = Some(key);
@@ -551,6 +555,7 @@ impl UiRequests {
                         start_unix_nanos: window.0,
                         end_exclusive_unix_nanos: window.1,
                         maximum_points: intent.points,
+                        display_filter: self.display_filter,
                     },
                 );
                 if command.is_some() {

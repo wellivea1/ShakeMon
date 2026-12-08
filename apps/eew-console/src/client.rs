@@ -164,6 +164,8 @@ pub enum Request {
         start_unix_nanos: i64,
         end_exclusive_unix_nanos: i64,
         maximum_points: u32,
+        /// A display-only filter the backend applies before reduction.
+        display_filter: Option<eew_protocol::WaveformDisplayFilter>,
     },
     /// Explicitly persist one complete private monitored-site draft.
     CreateMonitoredSite(MonitoredSiteDraft),
@@ -1728,6 +1730,7 @@ fn build_command(
             start_unix_nanos,
             end_exclusive_unix_nanos,
             maximum_points,
+            display_filter,
         } => (
             CommandType::RequestWaveformViewport,
             CommandArguments {
@@ -1738,6 +1741,7 @@ fn build_command(
                     start_utc: timestamp(start_unix_nanos)?,
                     end_utc: timestamp(end_exclusive_unix_nanos)?,
                     maximum_points,
+                    display_filter,
                 }),
                 ..CommandArguments::default()
             },
@@ -2384,6 +2388,7 @@ mod tests {
                 start_unix_nanos: 0,
                 end_exclusive_unix_nanos: 1_000_000_000,
                 maximum_points: 128,
+                display_filter: None,
             })
             .expect("viewport accepted before loss");
         record_session_loss(&view, "original pipe closed".to_owned());

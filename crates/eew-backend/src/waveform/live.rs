@@ -219,12 +219,17 @@ impl LiveWaveformHistory {
             let channel = history
                 .get(&request.canonical_source)
                 .ok_or("the live attachment has no retained counts for the requested channel")?;
+            // A display filter also needs its pre-roll before the range.
+            let start = request.start_utc.unix_nanos();
+            let lower = request
+                .display_filter
+                .map_or(start, |filter| start.saturating_sub(filter.preroll_nanos()));
             channel
                 .runs
                 .iter()
                 .filter(|run| {
                     run.samples.start_utc < request.end_exclusive_utc
-                        && run.end_exclusive_utc > request.start_utc
+                        && run.end_exclusive_utc.unix_nanos() > lower
                 })
                 .cloned()
                 .collect::<Vec<_>>()

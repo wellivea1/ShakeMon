@@ -403,6 +403,7 @@ fn check_unselected_capture(
         start_utc: original.start_time_utc(),
         end_exclusive_utc: original.expected_next_sample_time_utc(),
         maximum_points: 256,
+        display_filter: None,
     };
     let refused = viewport_command(service, other, "other")?;
     assert_eq!(refused.result.status, CommandStatus::Rejected);
@@ -439,6 +440,7 @@ fn viewport_command(
                 start_utc: ProtocolTimestamp::from_utc(request.start_utc),
                 end_utc: ProtocolTimestamp::from_utc(request.end_exclusive_utc),
                 maximum_points: request.maximum_points,
+                display_filter: None,
             }),
             ..CommandArguments::default()
         },
@@ -499,6 +501,7 @@ fn viewport_for(channel: &Channel) -> ViewportRequest {
         start_utc: channel.sample_start_utc,
         end_exclusive_utc: channel.sample_end_utc,
         maximum_points: 256,
+        display_filter: None,
     }
 }
 
@@ -843,6 +846,7 @@ async fn localhost_regional_monitor_fills_a_late_waveform_gap_at_the_retained_fr
         start_utc: early_original.start_time_utc(),
         end_exclusive_utc,
         maximum_points: 300,
+        display_filter: None,
     };
     let gapped = request_viewport_range(&mut service, request.clone(), "gapped")?;
 
@@ -1440,6 +1444,7 @@ async fn request_local_monitor_viewport(
                 start_utc: ProtocolTimestamp::from_utc(channel.sample_start_utc),
                 end_utc: ProtocolTimestamp::from_utc(channel.sample_end_utc),
                 maximum_points: 100,
+                display_filter: None,
             }),
             ..Default::default()
         },

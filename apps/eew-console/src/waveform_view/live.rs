@@ -6,7 +6,7 @@ use std::{
 };
 
 use eew_backend::{
-    FEED_HEALTH_SCHEMA, FeedHealth, LinkState, Representation, WaveformViewport,
+    FEED_HEALTH_SCHEMA, FeedHealth, LinkState, WaveformViewport,
     live_station::{
         count_window::Lane,
         view::{Channel, Health},
@@ -283,8 +283,14 @@ fn show_count_window(
 }
 
 pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
-    ui.heading("Live waveforms");
-    ui.label("Experimental station input · raw counts · host clock unqualified");
+    ui.horizontal(|ui| {
+        ui.heading("Live waveforms");
+        super::display_filter_choice(ui, &mut console.requests.display_filter);
+    });
+    ui.label(format!(
+        "Experimental station input · {} · host clock unqualified",
+        super::drawn_counts(console.requests.display_filter)
+    ));
     let backend = &console.backend;
     let unsupported = "The backend has not advertised live waveform reads.";
     let monitor = console.projected.regional_station_monitor();
@@ -360,16 +366,14 @@ pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
     let retained = console
         .projected
         .viewport_with_capture_parents(source)
-        .filter(|(viewport, _)| {
-            viewport.representation == Representation::RawCounts
-                && viewport.units.as_deref() == Some("counts")
-        });
+        .filter(|(viewport, _)| super::drawn_from_counts(viewport));
     if let Some((window, repaint_after)) =
         latest_end.and_then(|end| live.request_window(backend, source, latest_window(end), now))
     {
         if let Some(delay) = repaint_after {
             ui.ctx().request_repaint_after(delay);
         }
+        let wanted = console.requests.display_filter;
         if console.requests.viewports(
             &console.client,
             backend,
@@ -381,6 +385,7 @@ pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
                     retained.is_some_and(|(viewport, _)| {
                         viewport_window(viewport) == window
                             && viewport.envelope_bin_count.is_none_or(|n| n >= points)
+                            && super::matches_display_filter(viewport, wanted)
                     }),
                     support.map(|c| c.retained_revision),
                 )
@@ -470,6 +475,7 @@ mod tests {
         client::Connection,
         projection::{Projected, authored_motion_fixture, development_station_health_for_tests},
     };
+    use eew_backend::Representation;
     use eew_backend::waveform::{SampleRun, ViewportRequest, build_viewport};
     use eew_domain::{MonotonicTimestamp, UtcTimestamp};
     use eew_protocol::{LineageKind, OpaqueId, ProductEnvelope, Revision};
@@ -544,6 +550,7 @@ mod tests {
             start_utc: at_second(12),
             end_exclusive_utc: at_second(42),
             maximum_points: 300,
+            display_filter: None,
         };
         let viewport = build_viewport(&request, &runs, None).unwrap();
         let fixture = development_station_health_for_tests();

@@ -432,6 +432,7 @@ fn a_viewport_over_synthetic_valid_records_is_bounded_and_says_what_it_is()
             ORIGIN_NANOS + 6_000_000_000,
         )?),
         maximum_points: 120,
+        display_filter: None,
     };
     let outcome = service.handle(&command_in(
         &epoch,
@@ -525,6 +526,7 @@ fn a_viewport_for_a_channel_the_session_does_not_carry_is_refused() -> Result<()
                     ORIGIN_NANOS + 1_000_000_000,
                 )?),
                 maximum_points: 100,
+                display_filter: None,
             }),
             ..CommandArguments::default()
         },
@@ -602,6 +604,7 @@ fn a_verified_mixed_rate_viewport_shows_the_real_gap_and_sample_times() -> Resul
                 start_utc: instant(0)?,
                 end_utc: instant(100_000_000)?,
                 maximum_points: 10,
+                display_filter: None,
             }),
             ..CommandArguments::default()
         },
@@ -696,6 +699,7 @@ fn a_month_long_viewport_keeps_late_samples_in_distinct_time_columns() -> Result
             session.end_exclusive_unix_nanos,
         )?,
         maximum_points: eew_backend::MAX_VIEWPORT_POINTS,
+        display_filter: None,
     })?;
     assert_eq!(viewport.reduction, eew_backend::Reduction::MinMaxEnvelope);
     assert_eq!(viewport.input_sample_count, 4);
@@ -756,6 +760,7 @@ fn viewport_replies_expire_separately_and_general_catchup_requires_complete_stat
                     start_utc: ProtocolTimestamp::parse("2017-01-10T00:00:00Z")?,
                     end_utc: ProtocolTimestamp::parse("2017-01-10T00:00:06Z")?,
                     maximum_points: 128,
+                    display_filter: None,
                 }),
                 ..Default::default()
             },

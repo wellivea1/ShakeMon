@@ -961,6 +961,7 @@ fn live_waveform_command_reports_counts_and_gaps_only_for_configured_channels()
                 start_utc: ProtocolTimestamp::from_utc(start),
                 end_utc: ProtocolTimestamp::from_utc(offset(50_000_000)?),
                 maximum_points: 100,
+                display_filter: None,
             }),
             ..CommandArguments::default()
         },

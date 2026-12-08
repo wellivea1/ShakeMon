@@ -1888,6 +1888,14 @@ impl BackendService {
             start_utc: request.start_utc.utc(),
             end_exclusive_utc: request.end_utc.utc(),
             maximum_points: request.maximum_points,
+            display_filter: request.display_filter.map(|filter| match filter {
+                eew_protocol::WaveformDisplayFilter::BandPass2To5Hz => {
+                    crate::waveform::DisplayFilter::BandPass2To5Hz
+                }
+                eew_protocol::WaveformDisplayFilter::ShortLongRatio2To5Hz => {
+                    crate::waveform::DisplayFilter::ShortLongRatio2To5Hz
+                }
+            }),
         };
         let product_id = format!("viewport.{}", request.canonical_source);
         let revision = self
