@@ -1734,6 +1734,7 @@ mod tests {
                 station: code.to_owned(),
                 health,
                 active_transport_session: Some(code.to_owned()),
+                display_ratio: None,
             })
         };
         let primary = station("DIF01", 40_000_000_000)?;

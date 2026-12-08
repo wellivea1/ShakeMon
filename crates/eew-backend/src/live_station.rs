@@ -28,6 +28,7 @@ pub use eew_station::StationProcessorConfig;
 
 pub mod count_window;
 pub mod displacement;
+pub mod display_ratio;
 pub mod monitor;
 pub mod motion;
 pub mod nowcast;

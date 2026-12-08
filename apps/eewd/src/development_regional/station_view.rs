@@ -14,6 +14,7 @@ use eew_backend::{
     live_station::{
         Summary,
         count_window::{ClosedPrefix, CompletedBatch},
+        display_ratio::LiveDisplayRatioTracker,
         monitor::Subscription,
         nowcast::RegionalNowcastReceiver,
         vertical_motion,
@@ -246,7 +247,9 @@ impl StationViewRequest {
             source: None,
             channels: Vec::new(),
             configured_sources,
-            receipt_stale_after_nanos: 5_000_000_000,
+            // 15 s covers quiet 6–7 s Steim-2 EarthScope HN packet intervals without
+            // blinking stale between normal deliveries, matching TRIPLET_WAIT_NANOS.
+            receipt_stale_after_nanos: 15_000_000_000,
             transport_link: LinkState::Reconnecting,
             known_loss_events: 0,
             retained_products: 0,
@@ -265,6 +268,7 @@ impl StationViewRequest {
             active_transport_session: None,
             count_lane: None,
             vertical_motion: None,
+            display_ratio: None,
             waveform_support: Vec::new(),
         }));
         let (waveforms, retain_products) = match &mut self.scope {
@@ -295,6 +299,7 @@ impl StationViewRequest {
             views: sender,
             transport: Arc::new(Mutex::new(Transport::new(routes.0, routes.1))),
             waveforms,
+            display_ratio: LiveDisplayRatioTracker::new(),
             retain_products,
             remaining_products: crate::development_station::MAX_PRODUCTS,
             remaining_product_bytes: crate::development_station::MAX_PRODUCT_BYTES - 2,
@@ -307,6 +312,7 @@ pub(super) struct Publisher {
     views: watch::Sender<Arc<View>>,
     transport: Arc<Mutex<Transport>>,
     waveforms: Option<LiveWaveformHistory>,
+    display_ratio: LiveDisplayRatioTracker,
     // Only the station worker adds observations. Transport observers update link and loss.
     retain_products: bool,
     remaining_products: usize,
@@ -490,6 +496,10 @@ impl Publisher {
                         .saturating_add(u64::from(loss));
                     if loss || view.active_transport_session != session {
                         Self::discard_count_window(view);
+                        view.display_ratio = None;
+                        if loss {
+                            self.display_ratio.clear();
+                        }
                     }
                     view.health.transport_link = link;
                     view.active_transport_session = session;
@@ -589,6 +599,9 @@ impl Publisher {
                         None
                     })
                 });
+        let display_ratio = witness
+            .as_ref()
+            .and_then(|(input, _)| self.display_ratio.observe(input.record));
         let retained = if self.retain_products {
             self.retain_observations(products)
         } else {
@@ -660,11 +673,18 @@ impl Publisher {
                 }
                 changed = true;
             }
+            if let Some(ratio) = display_ratio {
+                view.display_ratio = Some(ratio);
+                changed = true;
+            }
             if finished
                 || view.health.failure_category.is_some()
                 || view.health.processing.failure.is_some()
             {
                 changed |= Self::discard_count_window(view);
+                if view.display_ratio.take().is_some() {
+                    changed = true;
+                }
             }
             if finished {
                 view.health.finished = true;

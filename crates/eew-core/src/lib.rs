@@ -199,10 +199,11 @@ pub use causal_filter::{
     CausalPassbandChannelSummary, CausalPassbandComponentWindow,
     CausalPassbandComponentWindowSummary, CausalPassbandConfig, CausalPassbandDesign,
     CausalPassbandError, CausalPassbandFrequencyResponse, CausalPassbandSamples,
-    CausalPassbandStatistics, MAX_FILTER_CUTOFF_HZ, MAX_FILTER_SAMPLES_PER_RECORD,
-    MAX_FILTER_WARMUP_NANOS, PASSBAND_LOOKAHEAD_SAMPLES, PASSBAND_SECTION_ORDER,
-    PASSBAND_TOTAL_ORDER, PassbandContinuity, PassbandResetReason, PassbandUnavailableReason,
-    PassbandValidity, SecondOrderSectionCoefficients, filter_contiguous_from_rest,
+    CausalPassbandStatistics, CausalPassbandStream, MAX_FILTER_CUTOFF_HZ,
+    MAX_FILTER_SAMPLES_PER_RECORD, MAX_FILTER_WARMUP_NANOS, PASSBAND_LOOKAHEAD_SAMPLES,
+    PASSBAND_SECTION_ORDER, PASSBAND_TOTAL_ORDER, PassbandContinuity, PassbandResetReason,
+    PassbandUnavailableReason, PassbandValidity, SecondOrderSectionCoefficients,
+    filter_contiguous_from_rest,
 };
 pub use causal_resampling::{
     CAUSAL_RESAMPLING_IDENTITY, CAUSAL_RESAMPLING_REFERENCE_IDENTITY, CausalResampledSamples,

@@ -1145,9 +1145,22 @@ pub(super) fn alerts_workspace(c: &mut Console, ui: &mut Ui, now: Instant) {
         }
     }
 }
-/// Station label text. With the ratio view on, a station without a current
-/// tested ratio shows a dash rather than a value.
+/// Station label text for a count-detector tested ratio.
+#[cfg_attr(not(test), allow(dead_code))]
 fn station_label_text(name: &str, ratio: Option<Option<DetectorRatio>>) -> String {
+    match ratio {
+        None => name.to_owned(),
+        Some(Some(ratio)) => format!("{name} {}", ratio.label()),
+        Some(None) => format!("{name} –"),
+    }
+}
+
+/// Map station label text using either a count-detector ratio or the live
+/// 2–5 Hz 60 s sliding peak display ratio.
+fn station_map_label_text(
+    name: &str,
+    ratio: Option<Option<crate::station_monitor::MapRatio>>,
+) -> String {
     match ratio {
         None => name.to_owned(),
         Some(Some(ratio)) => format!("{name} {}", ratio.label()),
@@ -1161,9 +1174,12 @@ fn station_label(
     text: String,
     occupied: &mut Vec<Rect>,
     selected: bool,
+    elevated: bool,
     dark: bool,
 ) {
-    let ink = if dark {
+    let ink = if elevated {
+        theme::paint(eew_viz::tokens::status::WARN)
+    } else if dark {
         Color32::from_rgb(210, 231, 215)
     } else {
         Color32::from_rgb(28, 68, 60)
@@ -1173,6 +1189,7 @@ fn station_label(
         vec2(12., -text.size().y / 2.),
         vec2(-14. - text.size().x, -text.size().y / 2.),
         vec2(-text.size().x / 2., 11.),
+        vec2(-text.size().x / 2., -11. - text.size().y),
     ] {
         let r = Rect::from_min_size(at + delta, text.size()).expand2(vec2(3., 1.));
         if !p.clip_rect().contains_rect(r) || occupied.iter().any(|prev| prev.intersects(r)) {
@@ -1187,7 +1204,7 @@ fn station_label(
                 Color32::from_rgb(237, 240, 222)
             },
         );
-        if selected {
+        if selected || elevated {
             p.rect_stroke(r, 2., Stroke::new(1_f32, ink), egui::StrokeKind::Inside);
         }
         p.galley(at + delta, text, ink);
@@ -2734,21 +2751,46 @@ impl Console {
         if marks_location && let Some(site) = self.my_location() {
             reserved.extend(paint_my_location(&p, tx, site, frame));
         }
-        for (s, at) in &points {
-            let ratio = self.operator.detector_ratio.then(|| {
-                crate::station_monitor::current_detector_ratio(
+        let mut label_items: Vec<_> = points
+            .iter()
+            .map(|(s, at)| {
+                let live_ratio = crate::station_monitor::current_map_ratio(
                     &self.backend,
                     &self.projected,
                     &s.channels,
                     now,
-                )
-            });
+                    Some(ui.ctx()),
+                );
+                let selected = self.operator.station.as_ref() == Some(&s.key);
+                let hovered_now = hit.is_some_and(|h| h.key == s.key);
+                (*s, *at, selected, hovered_now, live_ratio)
+            })
+            .collect();
+        // Prioritize selected, hovered, and highest-activity stations so active
+        // labels always win collision placement on dense networks.
+        label_items.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| {
+                    b.4.is_some_and(crate::station_monitor::MapRatio::open)
+                        .cmp(&a.4.is_some_and(crate::station_monitor::MapRatio::open))
+                })
+                .then_with(|| {
+                    b.4.map_or(0, |r| r.peak_millis)
+                        .cmp(&a.4.map_or(0, |r| r.peak_millis))
+                })
+                .then_with(|| a.0.name.cmp(&b.0.name))
+        });
+        for (s, at, selected, _, live_ratio) in label_items {
+            let shown_ratio = self.operator.detector_ratio.then_some(live_ratio);
+            let elevated = live_ratio.is_some_and(crate::station_monitor::MapRatio::open);
             station_label(
                 &p,
-                *at,
-                station_label_text(&s.name, ratio),
+                at,
+                station_map_label_text(&s.name, shown_ratio),
                 &mut reserved,
-                self.operator.station.as_ref() == Some(&s.key),
+                selected,
+                elevated,
                 dark,
             );
         }
@@ -2881,8 +2923,22 @@ impl Console {
         } else {
             None
         };
+        let live_ratio_line = self
+            .projected
+            .is_live_shadow()
+            .then(|| {
+                crate::station_monitor::display_ratio_line(
+                    &self.backend,
+                    &self.projected,
+                    &s.channels,
+                    now,
+                )
+            })
+            .flatten();
         let w = 245_f32.min(bounds.width() - 12.);
-        let h = if pinned { 178. } else { 143. } + if motion.is_some() { 24. } else { 0. };
+        let h = if pinned { 178. } else { 143. }
+            + if motion.is_some() { 24. } else { 0. }
+            + if live_ratio_line.is_some() { 18. } else { 0. };
         let x = if at.x + w + 16. < bounds.right() {
             at.x + 14.
         } else {
@@ -2973,6 +3029,9 @@ impl Console {
                                     now,
                                     ui.ctx(),
                                 ));
+                                if let Some(ratio_text) = &live_ratio_line {
+                                    ui.weak(ratio_text);
+                                }
                             }
                         }
                         if pinned {
@@ -3845,12 +3904,14 @@ mod tests {
                     station: "DIF01".to_owned(),
                     active_transport_session: Some("primary".to_owned()),
                     health: primary,
+                    display_ratio: None,
                 },
                 Station {
                     network: "XF".to_owned(),
                     station: "DIF02".to_owned(),
                     active_transport_session: Some("secondary".to_owned()),
                     health: secondary,
+                    display_ratio: None,
                 },
             ],
             ntp_clock: None,

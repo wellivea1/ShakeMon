@@ -172,11 +172,17 @@ impl Source {
                     vertical_lanes.push(lane.clone());
                 }
             }
+            let display_ratio = if active_transport_session.is_some() {
+                view.display_ratio.clone()
+            } else {
+                None
+            };
             stations.push(Station {
                 network: subscription.station.network().to_owned(),
                 station: subscription.station.station().to_owned(),
                 health,
                 active_transport_session,
+                display_ratio,
             });
         }
         let monitor = Monitor {

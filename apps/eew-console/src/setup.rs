@@ -1384,6 +1384,7 @@ mod tests {
                 station: "DIF01".into(),
                 active_transport_session: Some("verified.transport".into()),
                 health,
+                display_ratio: None,
             }],
             ntp_clock: None,
         })?;

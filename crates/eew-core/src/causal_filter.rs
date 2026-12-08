@@ -263,6 +263,38 @@ pub fn filter_contiguous_from_rest(
     StreamFilterState::new(design).process(values)
 }
 
+/// Incremental display-only wrapper around the registered two-section causal
+/// passband filter. Callers must restart this stream after any sample gap or
+/// sample-rate change. It publishes no scientific product.
+#[derive(Clone, Debug)]
+pub struct CausalPassbandStream(StreamFilterState);
+
+impl CausalPassbandStream {
+    #[must_use]
+    pub fn new(design: CausalPassbandDesign) -> Self {
+        Self(StreamFilterState::new(design))
+    }
+
+    #[must_use]
+    pub const fn design(&self) -> CausalPassbandDesign {
+        self.0.design()
+    }
+
+    #[must_use]
+    pub const fn processed_samples(&self) -> usize {
+        self.0.processed_samples()
+    }
+
+    /// Processes a contiguous slice of samples through the two-section filter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CausalPassbandError`] on non-finite input/output or sample count overflow.
+    pub fn process(&mut self, values: &[f64]) -> Result<Vec<f64>, CausalPassbandError> {
+        self.0.process(values)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct CausalPassbandFrequencyResponse {
     pub frequency_hz: f64,

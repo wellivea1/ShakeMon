@@ -3217,6 +3217,7 @@ mod tests {
                 station: "DIF01".to_owned(),
                 health,
                 active_transport_session: None,
+                display_ratio: None,
             }],
             ntp_clock: None,
         })?;

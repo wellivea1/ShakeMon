@@ -421,6 +421,105 @@ pub(crate) fn current_detector_ratio(
         .max_by_key(|ratio| ratio.peak_millis)
 }
 
+/// Live ratio shown on a map label: either a count-detector tested ratio or
+/// the continuous 2–5 Hz 60-second sliding peak display ratio.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct MapRatio {
+    pub(crate) peak_millis: u64,
+    pub(crate) threshold_millis: u64,
+    pub(crate) settling: bool,
+    pub(crate) display_only: bool,
+}
+
+impl MapRatio {
+    pub(crate) const fn open(self) -> bool {
+        self.peak_millis >= self.threshold_millis
+    }
+
+    /// Map label text. The word carries the threshold state, not colour alone.
+    pub(crate) fn label(self) -> String {
+        #[expect(clippy::cast_precision_loss, reason = "display of a thousandths ratio")]
+        let peak = self.peak_millis as f64 / 1000.0;
+        let prefix = if self.settling { "~" } else { "" };
+        if self.open() {
+            format!("{prefix}{peak:.2} open")
+        } else {
+            format!("{prefix}{peak:.2}")
+        }
+    }
+}
+
+/// Returns the freshest live ratio for a station's map label.
+///
+/// Uses a current count-detector window ratio when available, and otherwise
+/// falls back to the station's continuous 2–5 Hz 60-second display ratio while
+/// at least one channel receipt is fresh. Requests a repaint at the remaining
+/// receipt lease so labels never silently linger past staleness.
+pub(crate) fn current_map_ratio(
+    backend: &BackendView,
+    projected: &Projected,
+    sources: &[String],
+    now: Instant,
+    ctx: Option<&egui::Context>,
+) -> Option<MapRatio> {
+    if let Some(ratio) = current_detector_ratio(backend, projected, sources, now) {
+        return Some(MapRatio {
+            peak_millis: ratio.peak_millis,
+            threshold_millis: ratio.threshold_millis,
+            settling: false,
+            display_only: false,
+        });
+    }
+    let monitor = projected.regional_station_monitor()?;
+    let published = backend.latest_publication_monotonic?;
+    let station = monitor.stations.iter().find(|station| {
+        station
+            .health
+            .configured_sources
+            .iter()
+            .any(|configured| sources.iter().any(|s| s == configured))
+    })?;
+    let fresh_remaining = station
+        .health
+        .channels
+        .iter()
+        .filter_map(|channel| current_receipt_remaining(backend, station, channel, now))
+        .max()?;
+    if let Some(ctx) = ctx {
+        ctx.request_repaint_after(fresh_remaining);
+    }
+    let display = station.display_ratio.as_ref()?;
+    if display.updated_monotonic > published {
+        return None;
+    }
+    Some(MapRatio {
+        peak_millis: display.peak_60s_millis,
+        threshold_millis: display.threshold_millis,
+        settling: display.settling,
+        display_only: true,
+    })
+}
+
+/// Concise human-readable live display-ratio line for the station popup and roster.
+pub(crate) fn display_ratio_line(
+    backend: &BackendView,
+    projected: &Projected,
+    sources: &[String],
+    now: Instant,
+) -> Option<String> {
+    let ratio = current_map_ratio(backend, projected, sources, now, None)?;
+    if !ratio.display_only {
+        return None;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "display of a thousandths ratio")]
+    let peak = ratio.peak_millis as f64 / 1000.0;
+    let settling = if ratio.settling { " · settling" } else { "" };
+    let elevated = if ratio.open() { " · elevated" } else { "" };
+    Some(format!(
+        "2–5 Hz 60 s peak · {peak:.2}{elevated}{settling} (display)"
+    ))
+}
+
 pub(crate) fn count_window_explanation(
     disposition: Option<&Disposition>,
     observation: &Observation,
@@ -545,6 +644,24 @@ pub(crate) fn show(
                 let identity = format!("{}.{}", station.network, station.station);
                 ui.vertical(|ui| {
                     ui.strong(&identity);
+                    if let Some(display) = &station.display_ratio
+                        && age.is_some_and(|a| a < lease)
+                        && backend
+                            .latest_publication_monotonic
+                            .is_some_and(|published| display.updated_monotonic <= published)
+                    {
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            reason = "display of a thousandths ratio"
+                        )]
+                        let peak = display.peak_60s_millis as f64 / 1000.0;
+                        let tag = if display.settling {
+                            "settling · display"
+                        } else {
+                            "display"
+                        };
+                        ui.small(format!("2–5 Hz 60 s peak · {peak:.2} ({tag})"));
+                    }
                     for lane in station
                         .health
                         .configured_sources
@@ -713,6 +830,7 @@ mod tests {
             station: "DIF01".to_owned(),
             health,
             active_transport_session: Some(session.to_owned()),
+            display_ratio: None,
         }
     }
 
@@ -1586,5 +1704,71 @@ mod tests {
         assert!(!synced);
         assert!(fallback.contains("host clock fallback"), "{fallback}");
         assert!(fallback.contains("UDP timeout"), "{fallback}");
+    }
+
+    #[test]
+    fn current_map_ratio_uses_live_display_ratio_while_fresh_and_clears_when_stale() {
+        use eew_backend::live_station::display_ratio::{
+            DISPLAY_RATIO_THRESHOLD_MILLIS, DisplayRatio,
+        };
+        use eew_protocol::OpaqueId;
+
+        let now = Instant::now();
+        let backend = BackendView {
+            mode: Some(eew_protocol::BackendMode::LiveShadow),
+            connection: Connection::Compatible,
+            latest_publication_monotonic: Some(MonotonicTimestamp::from_nanos(3_000_000_010)),
+            publication_received_at: now,
+            ..Default::default()
+        };
+        let mut s = station("CI", "live");
+        s.station = "PASC".to_owned();
+        let source = "FDSN:CI_PASC_00_H_N_Z".to_owned();
+        s.health.configured_sources = vec![source.clone()];
+        s.health.channels[0].canonical_source = source.clone();
+        s.health.channels[0].receipt_monotonic = MonotonicTimestamp::from_nanos(2_000_000_010);
+        s.health.observed.monotonic = MonotonicTimestamp::from_nanos(2_000_000_012);
+        s.display_ratio = Some(DisplayRatio {
+            peak_60s_millis: 1_840,
+            latest_millis: 1_420,
+            threshold_millis: DISPLAY_RATIO_THRESHOLD_MILLIS,
+            settling: true,
+            updated_monotonic: MonotonicTimestamp::from_nanos(2_000_000_010),
+            canonical_source: source.clone(),
+        });
+        let monitor = Monitor {
+            schema_version: SCHEMA.to_owned(),
+            stations: vec![s.clone()],
+            ntp_clock: None,
+        };
+        let mut cut = development_station_health_for_tests();
+        cut.product_id = OpaqueId::new("product_id", PRODUCT_ID).unwrap();
+        cut.payload_schema_version = SCHEMA.to_owned();
+        cut.payload = serde_json::to_value(&monitor).unwrap();
+        let projected = Projected::from_envelopes(&[cut]);
+
+        let ratio = super::current_map_ratio(
+            &backend,
+            &projected,
+            std::slice::from_ref(&source),
+            now,
+            None,
+        )
+        .unwrap();
+        assert!(ratio.display_only);
+        assert!(ratio.settling);
+        assert!(!ratio.open());
+        assert_eq!(ratio.label(), "~1.84");
+        let line =
+            super::display_ratio_line(&backend, &projected, std::slice::from_ref(&source), now)
+                .unwrap();
+        assert!(line.contains("1.84") && line.contains("settling"), "{line}");
+
+        // Once receipt lease expires, map ratio clears honestly instead of lingering.
+        let expired = now + Duration::from_nanos(s.health.receipt_stale_after_nanos);
+        assert_eq!(
+            super::current_map_ratio(&backend, &projected, &[source], expired, None),
+            None
+        );
     }
 }

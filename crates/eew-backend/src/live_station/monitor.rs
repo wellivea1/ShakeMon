@@ -36,6 +36,9 @@ pub struct Station {
     pub station: String,
     pub health: Health,
     pub active_transport_session: Option<String>,
+    /// Continuous display-only 2–5 Hz 60 s peak ratio (never a detector trigger).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_ratio: Option<super::display_ratio::DisplayRatio>,
 }
 
 impl Monitor {
@@ -65,6 +68,11 @@ impl Monitor {
                     .active_transport_session
                     .as_ref()
                     .is_some_and(|session| session.is_empty() || session.len() > 1024)
+                || station.display_ratio.as_ref().is_some_and(|ratio| {
+                    !ratio.is_valid()
+                        || !ratio.canonical_source.starts_with(&prefix)
+                        || station.active_transport_session.is_none()
+                })
             {
                 return Err(invalid());
             }

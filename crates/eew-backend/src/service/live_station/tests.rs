@@ -48,6 +48,7 @@ pub(super) fn fixture() -> Result<(super::BackendService, ManualClock, View), Bo
         active_transport_session: Some(Arc::from("authored.1")),
         count_lane: None,
         vertical_motion: None,
+        display_ratio: None,
         waveform_support: Vec::new(),
         health: Health {
             observed: clock.now()?,

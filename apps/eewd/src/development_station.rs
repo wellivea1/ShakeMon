@@ -258,6 +258,7 @@ impl Owner {
             active_transport_session,
             count_lane: None,
             vertical_motion: None,
+            display_ratio: None,
             waveform_support: Vec::new(),
             health: eew_backend::live_station::view::Health {
                 observed: self.clock.now()?,
