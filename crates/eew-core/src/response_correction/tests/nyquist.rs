@@ -33,7 +33,7 @@ pub(in crate::response_correction) fn document(reverse: bool) -> Result<String, 
     Ok(source)
 }
 
-fn design(
+pub(super) fn design(
     source: &str,
     profile: ResponseCorrectionProfile,
 ) -> Result<CausalResponseCorrectionDesign, ResponseCorrectionUnavailableReason> {
@@ -49,7 +49,7 @@ fn design(
     )
 }
 
-fn bounded(
+pub(super) fn bounded(
     design: &CausalResponseCorrectionDesign,
 ) -> Result<&BoundedFullResponseCorrectionDesign, Box<dyn Error>> {
     let ResponseCorrectionImplementation::BoundedFull { design } = &design.implementation else {

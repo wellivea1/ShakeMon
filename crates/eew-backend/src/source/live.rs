@@ -465,6 +465,7 @@ impl Publisher {
                 configuration.response_profile,
                 ResponseCorrectionProfile::CompensatedAnchorV5
                     | ResponseCorrectionProfile::NyquistRegularizedV6
+                    | ResponseCorrectionProfile::CompensatedDelaySearchV7
             )
         }) {
             return Err(error("unsupported source station response profile"));

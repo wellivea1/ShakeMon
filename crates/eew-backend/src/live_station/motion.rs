@@ -163,6 +163,9 @@ impl Publisher {
             eew_core::ResponseCorrectionProfile::NyquistRegularizedV6 if working => {
                 StationMotionObserver::for_nyquist_regularized_response(MAX_GROUPS)
             }
+            eew_core::ResponseCorrectionProfile::CompensatedDelaySearchV7 if working => {
+                StationMotionObserver::for_delay_search_response(MAX_GROUPS)
+            }
             _ => return Err(bad("unsupported physical response for station motion")),
         }
         .map_err(bad)?;
@@ -226,6 +229,9 @@ impl Publisher {
             ResponseCorrectionProfile::CompensatedAnchorV5 => WoodAndersonObserver::new(MAX_GROUPS),
             ResponseCorrectionProfile::NyquistRegularizedV6 => {
                 WoodAndersonObserver::for_nyquist_regularized_response(MAX_GROUPS)
+            }
+            ResponseCorrectionProfile::CompensatedDelaySearchV7 => {
+                WoodAndersonObserver::for_delay_search_response(MAX_GROUPS)
             }
             _ => return Err(bad("unsupported physical response for local magnitude")),
         }

@@ -885,13 +885,34 @@ pub enum TripletRelease {
 }
 
 impl TripletRelease {
+    /// Longest wait for a window opened before each declared component has
+    /// been admitted since the assembler started or was reset.
+    ///
+    /// Every station starts when the connection does. Holding those first
+    /// windows to the full bound released all stations' held windows together,
+    /// about 700 station-motion products in three seconds, and that overfilled
+    /// the 16 MiB direct-motion input budget in a live run (2026-12-04). On the
+    /// captured runs this cap kept 16,321 of the 16,591 PGA windows modeled
+    /// with the full bound everywhere, with the start-up burst of the earlier
+    /// eight-second bound.
+    pub const STARTUP_WAIT_NANOS: u64 = 8_000_000_000;
+
     /// Upper bound for the wait selected by a declared physical triplet.
+    ///
+    /// The precision-aligned release closes a window as soon as all three
+    /// components cover it, so there the bound only lengthens the wait for a
+    /// window that would otherwise close with a component missing. The
+    /// exact-phase release also holds a covered window to its deadline when a
+    /// record join differs by representational jitter. Live stations with
+    /// 6-7 s records completed windows up to 13.3 s after first observation on
+    /// the processing clock (2026-12-04), and each window closed short resets
+    /// the station's correction warm-up.
     #[must_use]
     pub const fn maximum_wait_nanos(self) -> u64 {
         match self {
             Self::Deadline => MAX_COMPONENT_REORDER_WINDOW_NANOS,
             Self::CompleteTripletOrDeadline | Self::PrecisionAlignedTripletOrDeadline => {
-                8_000_000_000
+                15_000_000_000
             }
         }
     }
@@ -1858,6 +1879,27 @@ impl ComponentAssembler {
         self.config
     }
 
+    /// Wait for a window opened by a record from `source`. A declared triplet
+    /// waits at most [`TripletRelease::STARTUP_WAIT_NANOS`] until all three of
+    /// its components have been admitted since the last reset.
+    fn opening_wait_nanos(&self, source: &str) -> u64 {
+        match &self.release_policy {
+            ComponentReleasePolicy::DeclaredTriplet { triplet, .. }
+                if !triplet.sources.iter().all(|declared| {
+                    declared == source
+                        || self
+                            .tracked_streams
+                            .iter()
+                            .any(|stream| stream.canonical_source == *declared)
+                }) =>
+            {
+                self.deadline_wait_nanos
+                    .min(TripletRelease::STARTUP_WAIT_NANOS)
+            }
+            _ => self.deadline_wait_nanos,
+        }
+    }
+
     #[must_use]
     pub fn release_policy(&self) -> ComponentReleasePolicy {
         self.release_policy.clone()
@@ -2080,19 +2122,17 @@ impl ComponentAssembler {
             });
         }
 
+        let wait = self.opening_wait_nanos(&canonical_source);
         let deadline = match self.release_policy {
             ComponentReleasePolicy::Deadline
             | ComponentReleasePolicy::DeclaredTriplet { .. }
-            | ComponentReleasePolicy::CompleteChannelOrDeadline { .. } => {
-                Some(MonotonicTimestamp::from_nanos(
-                    observed_at
-                        .nanos()
-                        .checked_add(self.deadline_wait_nanos)
-                        .ok_or(ComponentAssemblyError::DeadlineOverflow {
-                            observed_nanos: observed_at.nanos(),
-                        })?,
-                ))
-            }
+            | ComponentReleasePolicy::CompleteChannelOrDeadline { .. } => Some(
+                MonotonicTimestamp::from_nanos(observed_at.nanos().checked_add(wait).ok_or(
+                    ComponentAssemblyError::DeadlineOverflow {
+                        observed_nanos: observed_at.nanos(),
+                    },
+                )?),
+            ),
             ComponentReleasePolicy::CoverageWatermark => None,
         };
 
@@ -4568,8 +4608,24 @@ mod tests {
             )
             .is_err()
         );
-        let mut assembler = ComponentAssembler::with_coverage_wait(base, policy, wait)?;
+        let startup = TripletRelease::STARTUP_WAIT_NANOS;
+        assert!(startup < wait);
         let t = MonotonicTimestamp::from_nanos;
+        // A window opened before the third component has been admitted waits
+        // only for the start-up bound.
+        let mut starting = ComponentAssembler::with_coverage_wait(base, policy.clone(), wait)?;
+        starting.ingest(&records[0], t(0))?;
+        starting.ingest(&records[1], t(10))?;
+        assert!(starting.advance_to(t(startup - 1))?.is_empty());
+        let short = starting.advance_to(t(startup))?;
+        assert_eq!(short.len(), 1);
+        assert_eq!(
+            short[0].summary().emission_reason,
+            ComponentEmissionReason::Deadline
+        );
+        assert_eq!(short[0].summary().deadline, Some(t(startup)));
+
+        let mut assembler = ComponentAssembler::with_coverage_wait(base, policy, wait)?;
         assembler.ingest(&records[0], t(0))?;
         assembler.ingest(&records[1], t(10))?;
         assert!(assembler.advance_to(t(7_000_000_000))?.is_empty());
@@ -4581,7 +4637,9 @@ mod tests {
             complete[0].summary().emission_reason,
             ComponentEmissionReason::CompleteTripletCoverage
         );
-        assert_eq!(complete[0].summary().deadline, Some(t(wait)));
+        assert_eq!(complete[0].summary().deadline, Some(t(startup)));
+        // Once all three components have been admitted, a new window waits
+        // for the full bound.
         assert!(
             complete[0]
                 .channels()

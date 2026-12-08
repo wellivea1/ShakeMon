@@ -2,7 +2,7 @@
 
 use super::{
     BoundedResponseCorrectionRejection as Rejection, Complex, FULL_RESPONSE_DESIGN_POINTS,
-    FULL_RESPONSE_MAX_TAPS, FULL_RESPONSE_TARGET_DELAY_SAMPLES_F64, ResponseContext,
+    FULL_RESPONSE_MAX_TAPS, FULL_RESPONSE_TARGET_DELAY_SAMPLES_F64, ResponseContext, SweepGrid,
     bounded_index_as_f64, build_normal_system, compensated_add, frequency_at,
 };
 
@@ -14,8 +14,10 @@ fn neighboring_points(index: usize, points: usize) -> (usize, usize, f64) {
 
 pub(super) fn build_phase_slope_system(
     context: &ResponseContext<'_>,
+    grid: &SweepGrid,
 ) -> Result<(Vec<f64>, Vec<f64>), Rejection> {
-    let (mut gram, rhs) = build_normal_system(context, true)?;
+    let (mut gram, rhs) =
+        build_normal_system(context, grid, true, FULL_RESPONSE_TARGET_DELAY_SAMPLES_F64)?;
     let mut phase_coordinates = Vec::with_capacity(FULL_RESPONSE_DESIGN_POINTS);
     let mut weights = Vec::with_capacity(FULL_RESPONSE_DESIGN_POINTS);
     for point in 0..FULL_RESPONSE_DESIGN_POINTS {

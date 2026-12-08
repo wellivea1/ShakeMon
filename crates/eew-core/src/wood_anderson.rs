@@ -71,6 +71,14 @@ impl WoodAndersonObserver {
         )
     }
 
+    /// Observes only canonical frames from the explicitly selected /7 correction.
+    pub fn for_delay_search_response(maximum_groups: usize) -> Result<Self, StationMotionError> {
+        Self::with_expected_response(
+            maximum_groups,
+            ResponseCorrectionProfile::CompensatedDelaySearchV7,
+        )
+    }
+
     fn with_expected_response(
         maximum_groups: usize,
         response_profile: ResponseCorrectionProfile,

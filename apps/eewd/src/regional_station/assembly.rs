@@ -122,6 +122,11 @@ impl StationTriplet {
         self.triplet.sources()
     }
 
+    #[cfg(test)]
+    pub(crate) const fn response(&self) -> RecordedTripletResponse {
+        self.response
+    }
+
     pub(crate) fn processor(
         &self,
         producer: ProducerIdentity,
