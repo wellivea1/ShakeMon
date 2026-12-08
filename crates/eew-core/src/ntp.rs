@@ -402,7 +402,7 @@ impl Clock for NtpClock {
 /// Selects a consensus measurement from one or more valid server replies.
 ///
 /// When multiple servers reply, prefers the largest cluster of servers whose
-/// offsets agree within [`CONSENSUS_SPREAD_NANOS`] (rejecting a single rogue
+/// offsets agree within 100 ms (rejecting a single rogue
 /// outlier), breaking ties by lowest round-trip delay.
 #[must_use]
 pub fn select_consensus(samples: &[NtpMeasurement]) -> Option<NtpMeasurement> {
