@@ -359,12 +359,16 @@ pub(super) async fn run(
 const REGIONAL_SERVED_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 async fn init_live_ntp_clock(
+    descriptor: &std::path::Path,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> (
     std::sync::Arc<eew_core::NtpClock>,
     tokio::task::JoinHandle<()>,
 ) {
     let ntp = std::sync::Arc::new(eew_core::NtpClock::new());
+    if eewd::development_regional::descriptor_uses_only_loopback_endpoints(descriptor) {
+        return (ntp, tokio::spawn(async {}));
+    }
     let snap = ntp
         .sync_once(
             eew_core::DEFAULT_NTP_SERVERS,
@@ -410,7 +414,7 @@ pub(crate) async fn run_regional_station_view(
     let mut listener = Endpoint::bind(&endpoint)
         .with_context(|| format!("binding the local endpoint at {endpoint}"))?;
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let (ntp_clock, ntp_refresh) = init_live_ntp_clock(stopped.clone()).await;
+    let (ntp_clock, ntp_refresh) = init_live_ntp_clock(&path, stopped.clone()).await;
     let clock: std::sync::Arc<dyn eew_core::Clock> = ntp_clock.clone();
     let mut service = build_service(
         &service_instance_id.unwrap_or_else(|| runtime_identity("service")),
@@ -685,7 +689,7 @@ pub(crate) async fn run_rolling_regional_monitor(
     let mut listener = Endpoint::bind(&endpoint)
         .with_context(|| format!("binding the local endpoint at {endpoint}"))?;
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let (ntp_clock, ntp_refresh) = init_live_ntp_clock(stopped.clone()).await;
+    let (ntp_clock, ntp_refresh) = init_live_ntp_clock(&path, stopped.clone()).await;
     let clock: std::sync::Arc<dyn eew_core::Clock> = ntp_clock.clone();
     let mut service = build_service(
         &service_instance_id.unwrap_or_else(|| runtime_identity("service")),

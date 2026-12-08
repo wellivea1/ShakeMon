@@ -154,6 +154,59 @@ pub struct RegionalConfig {
     verified_standbys: Vec<failover::Replacement>,
 }
 
+/// Returns `true` only when the regional descriptor parses cleanly, contains at
+/// least one connection profile, and every configured SeedLink host is a local
+/// loopback address (`127.0.0.1`, `::1`, or `localhost`).
+///
+/// Local loopback fixtures stamp synthetic data from the host clock and should
+/// not contact public internet NTP servers or skew against host-clock fixtures.
+pub fn descriptor_uses_only_loopback_endpoints(path: &Path) -> bool {
+    let Ok(bytes) = read_bounded(path, MAX_DESCRIPTOR_BYTES) else {
+        return false;
+    };
+    let Ok(config) = serde_json::from_slice::<RegionalConfig>(&bytes) else {
+        return false;
+    };
+    if config.connections.is_empty() {
+        return false;
+    }
+    for connection in &config.connections {
+        if connection.profiles.is_empty() {
+            return false;
+        }
+        for profile in &connection.profiles {
+            let Ok(raw) = read_bounded(&profile.path, MAX_CONFIGURATION_BYTES) else {
+                return false;
+            };
+            let Ok(text) = std::str::from_utf8(&raw) else {
+                return false;
+            };
+            let Ok(doc) = text.parse::<toml::Table>() else {
+                return false;
+            };
+            let Some(host) = doc
+                .get("provider")
+                .and_then(toml::Value::as_table)
+                .and_then(|provider| provider.get("seedlink"))
+                .and_then(toml::Value::as_table)
+                .and_then(|seedlink| seedlink.get("host"))
+                .and_then(toml::Value::as_str)
+            else {
+                return false;
+            };
+            let is_loopback = host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if !is_loopback {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn displacement_declaration(startup: eew_core::DisplacementStartup) -> Value {
     json!({
         "method": startup.identity(),
@@ -5588,6 +5641,51 @@ mod tests {
         retained_sender.emit(json!({"record_type":"late_output"}));
         assert!(healthy.failure().is_some());
         assert_eq!(fs::read_to_string(path)?.lines().count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn loopback_endpoint_detection_distinguishes_local_fixtures_from_remote_hosts() -> Result<()> {
+        let root = tempfile::TempDir::new()?;
+        let write_case = |name: &str, host: &str| -> Result<std::path::PathBuf> {
+            let profile_path = root.path().join(format!("{name}.toml"));
+            fs::write(
+                &profile_path,
+                format!("[provider.seedlink]\nhost = \"{host}\"\n"),
+            )?;
+            let descriptor_path = root.path().join(format!("{name}.json"));
+            fs::write(
+                &descriptor_path,
+                serde_json::to_vec(&json!({
+                    "schema_version": DEVELOPMENT_REGIONAL_SCHEMA,
+                    "format": "mini_seed3",
+                    "connections": [{
+                        "id": "conn",
+                        "profiles": [{"path": profile_path, "sha256": "0".repeat(64)}]
+                    }],
+                    "stations": [],
+                    "metadata": [],
+                    "metadata_rights_reference": "test",
+                    "station_queue_capacity": 8
+                }))?,
+            )?;
+            Ok(descriptor_path)
+        };
+        assert!(descriptor_uses_only_loopback_endpoints(&write_case(
+            "ipv4",
+            "127.0.0.1"
+        )?));
+        assert!(descriptor_uses_only_loopback_endpoints(&write_case(
+            "ipv6", "::1"
+        )?));
+        assert!(descriptor_uses_only_loopback_endpoints(&write_case(
+            "localhost",
+            "localhost"
+        )?));
+        assert!(!descriptor_uses_only_loopback_endpoints(&write_case(
+            "earthscope",
+            "rtserve.earthscope.org"
+        )?));
         Ok(())
     }
 }

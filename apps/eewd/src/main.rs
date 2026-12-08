@@ -509,27 +509,32 @@ async fn run(mut cli: Cli) -> Result<()> {
             }
         });
         let ntp = Arc::new(eew_core::NtpClock::new());
-        let snap = ntp
-            .sync_once(
-                eew_core::DEFAULT_NTP_SERVERS,
-                eew_core::DEFAULT_QUERY_TIMEOUT,
-            )
-            .await;
-        if snap.synced {
-            tracing::info!(
-                server = snap.server.as_deref().unwrap_or(""),
-                stratum = snap.stratum.unwrap_or(0),
-                offset_ms = snap.offset_nanos.unwrap_or(0) / 1_000_000,
-                uncertainty_ms = snap.uncertainty_nanos.unwrap_or(0) / 1_000_000,
-                "NTP clock synchronized for regional development run"
-            );
-        } else {
-            tracing::warn!(
-                reason = snap.failure_reason.as_deref().unwrap_or("unreachable"),
-                "NTP clock sync unavailable; falling back to host system clock"
-            );
-        }
-        let ntp_refresh = ntp.spawn_refresh(eew_core::DEFAULT_REFRESH_INTERVAL, shutdown.clone());
+        let ntp_refresh =
+            if eewd::development_regional::descriptor_uses_only_loopback_endpoints(path) {
+                tokio::spawn(async {})
+            } else {
+                let snap = ntp
+                    .sync_once(
+                        eew_core::DEFAULT_NTP_SERVERS,
+                        eew_core::DEFAULT_QUERY_TIMEOUT,
+                    )
+                    .await;
+                if snap.synced {
+                    tracing::info!(
+                        server = snap.server.as_deref().unwrap_or(""),
+                        stratum = snap.stratum.unwrap_or(0),
+                        offset_ms = snap.offset_nanos.unwrap_or(0) / 1_000_000,
+                        uncertainty_ms = snap.uncertainty_nanos.unwrap_or(0) / 1_000_000,
+                        "NTP clock synchronized for regional development run"
+                    );
+                } else {
+                    tracing::warn!(
+                        reason = snap.failure_reason.as_deref().unwrap_or("unreachable"),
+                        "NTP clock sync unavailable; falling back to host system clock"
+                    );
+                }
+                ntp.spawn_refresh(eew_core::DEFAULT_REFRESH_INTERVAL, shutdown.clone())
+            };
         let clock: Arc<dyn eew_core::Clock> = ntp;
         if let Some(rolling_path) = &cli.regional_rolling {
             let rolling = read_rolling(rolling_path)?;
