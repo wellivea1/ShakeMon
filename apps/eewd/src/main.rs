@@ -420,6 +420,7 @@ async fn run(mut cli: Cli) -> Result<()> {
             station_motion: cli.regional_station_motion,
             journal_segment_bytes: cli.regional_journal_segment_bytes,
             response_designs: eewd::development_regional::ResponseDesigns::default(),
+            rolling_carryover: eewd::development_regional::RollingCarryover::default(),
             predecessor: cli
                 .regional_predecessor
                 .as_ref()

@@ -89,8 +89,9 @@ pub use seedlink_ingress::{
 pub use acquisition::{
     AcquisitionError, CaptureRunPolicySummary, DevelopmentCaptureContext, SeedLinkCaptureEvent,
     SeedLinkCaptureLimit, SeedLinkCaptureRunSafety, SeedLinkCaptureSummary,
-    SeedLinkCaptureTermination, VerifiedIntakeSummary, WaveformObservation,
+    SeedLinkCaptureTermination, SeedLinkCarryover, VerifiedIntakeSummary, WaveformObservation,
     run_development_regional_seedlink_capture, run_development_regional_seedlink_capture_buffered,
+    run_development_regional_seedlink_capture_buffered_with_carryover,
     run_development_regional_seedlink_capture_with_shadow, run_development_seedlink_capture,
     run_seedlink_capture,
 };

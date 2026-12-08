@@ -328,6 +328,14 @@ pub struct SeedLinkCaptureSummary {
     /// Selected verified intake. The bound includes the active persistence operation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_intake: Option<VerifiedIntakeSummary>,
+    /// True when this run resumed directly on a healthy SeedLink session handed
+    /// off by the immediately preceding in-process rolling run.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reused_transport_session: bool,
+    /// True when this run ended cleanly at its finite bound and handed its live
+    /// SeedLink session to the caller for the next rolling run.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub handed_off_transport_session: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub durable_resume_sequences: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "zero_u64")]
@@ -406,6 +414,8 @@ impl SeedLinkCaptureSummary {
             maximum_shadow_pending: 0,
             maximum_shadow_ack_wait_nanos: 0,
             verified_intake: None,
+            reused_transport_session: false,
+            handed_off_transport_session: false,
             durable_resume_sequences: BTreeMap::new(),
             unrouted_captured_frames: 0,
             retained_unproved_overlap_frames: 0,
@@ -760,6 +770,35 @@ fn finish_summary(
     summary
 }
 
+/// A healthy, negotiated SeedLink session carried across adjacent finite
+/// rolling runs with identical session configuration.
+///
+/// Reusing the already-established TCP/TLS stream avoids reconnect refusals and
+/// re-subscription latency at rolling run boundaries while keeping every run's
+/// capture directory, policy bounds, and durable journal separate.
+pub struct SeedLinkCarryover {
+    config: eew_ingest::SeedLinkSessionConfig,
+    session: SeedLinkSession<eew_ingest::BoxedSeedLinkIo>,
+    session_id: TransportSessionId,
+    resume: ResumeState,
+    sequences: SequenceTracker,
+    latest_payload: BTreeMap<String, [u8; 32]>,
+}
+
+impl SeedLinkCarryover {
+    /// Returns true when the carried session matches `config` identically.
+    #[must_use]
+    pub fn matches(&self, config: &eew_ingest::SeedLinkSessionConfig) -> bool {
+        self.config == *config
+    }
+
+    /// Transport session identity preserved across the handover.
+    #[must_use]
+    pub fn session_id(&self) -> &str {
+        self.session_id.as_str()
+    }
+}
+
 /// Connects the configured provider and persists exact frames through the shared
 /// bounded pipeline. The callback must remain non-blocking in continuous mode.
 pub async fn run_seedlink_capture<F>(
@@ -784,6 +823,7 @@ where
         shutdown,
         observe,
         false,
+        None,
     )
     .await
 }
@@ -821,6 +861,7 @@ where
         shutdown,
         observe,
         true,
+        None,
     )
     .await
 }
@@ -850,6 +891,7 @@ where
         storage_monitor,
         shutdown,
         observe,
+        None,
     )
     .await
 }
@@ -877,6 +919,35 @@ pub async fn run_development_regional_seedlink_capture_buffered(
         storage_monitor,
         shutdown,
         observe,
+        None,
+    )
+    .await
+}
+
+/// Like [`run_development_regional_seedlink_capture_buffered`], while optionally
+/// reusing an established [`SeedLinkCarryover`] session from the preceding
+/// rolling run and storing the healthy session back on a clean finite stop.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_development_regional_seedlink_capture_buffered_with_carryover(
+    configs: &[crate::ValidatedConfig],
+    format: crate::DevelopmentSeedLinkFormat,
+    pipeline: &PipelineClient,
+    clock: &dyn Clock,
+    storage_monitor: Arc<dyn CaptureStorageMonitor>,
+    shutdown: watch::Receiver<bool>,
+    carryover: Option<&mut Option<SeedLinkCarryover>>,
+    observe: impl FnMut(&SeedLinkCaptureEvent),
+) -> Result<SeedLinkCaptureSummary, AcquisitionError> {
+    run_regional_capture(
+        configs,
+        format,
+        pipeline,
+        RegionalIntake::<NoShadow>::Verified,
+        clock,
+        storage_monitor,
+        shutdown,
+        observe,
+        carryover,
     )
     .await
 }
@@ -917,6 +988,7 @@ where
         storage_monitor,
         shutdown,
         observe,
+        None,
     )
     .await
 }
@@ -931,6 +1003,7 @@ async fn run_regional_capture<H>(
     storage_monitor: Arc<dyn CaptureStorageMonitor>,
     shutdown: watch::Receiver<bool>,
     observe: impl FnMut(&SeedLinkCaptureEvent),
+    carryover: Option<&mut Option<SeedLinkCarryover>>,
 ) -> Result<SeedLinkCaptureSummary, AcquisitionError>
 where
     H: FnMut(
@@ -971,6 +1044,7 @@ where
         shutdown,
         observe,
         true,
+        carryover,
     )
     .await
 }
@@ -986,6 +1060,7 @@ async fn run_seedlink_capture_inner<F, H>(
     mut shutdown: watch::Receiver<bool>,
     mut observe: F,
     development: bool,
+    mut carryover: Option<&mut Option<SeedLinkCarryover>>,
 ) -> Result<SeedLinkCaptureSummary, AcquisitionError>
 where
     F: FnMut(&SeedLinkCaptureEvent),
@@ -1051,12 +1126,26 @@ where
         stop_reason: None,
     });
     let mut timers = CaptureRunTimers::new(policy);
-    let mut resume = ResumeState::new(profile.session());
-    let mut sequences = SequenceTracker::new(
-        profile.session().protocol(),
-        profile.session().subscriptions().len(),
-    )?;
-    let mut latest_payload = BTreeMap::new();
+    let mut inherited = carryover
+        .as_mut()
+        .and_then(|slot| slot.take())
+        .filter(|saved| saved.matches(profile.session()));
+    let (mut resume, mut sequences, mut latest_payload) = if let Some(saved) = inherited.as_mut() {
+        (
+            saved.resume.clone(),
+            saved.sequences.clone(),
+            saved.latest_payload.clone(),
+        )
+    } else {
+        (
+            ResumeState::new(profile.session()),
+            SequenceTracker::new(
+                profile.session().protocol(),
+                profile.session().subscriptions().len(),
+            )?,
+            BTreeMap::new(),
+        )
+    };
     let mut reconnect = ReconnectSchedule::new(profile.reconnect());
     let mut connection_attempt = 0_u64;
 
@@ -1071,86 +1160,103 @@ where
             ));
         }
         connection_attempt = connection_attempt.saturating_add(1);
-        let session_id = new_session_id(clock, connection_attempt)?;
         if let Some(context) = &mut summary.development {
             context.provider_contact_attempted = true;
         }
         observe(&SeedLinkCaptureEvent::ConnectionAttempted { connection_attempt });
-        let connection = match await_guarded(
-            connect_seedlink(profile.session(), &resume),
-            &mut timers,
-            &mut guard,
-            &mut summary,
-            &mut shutdown,
-            &mut observe,
-        )
-        .await
-        {
-            GuardedAwait::Completed(result) => result,
-            GuardedAwait::Shutdown => {
-                return Ok(finish_summary(
-                    summary,
-                    SeedLinkCaptureTermination::Shutdown,
-                    None,
-                    &timers,
-                    &guard,
-                ));
-            }
-            GuardedAwait::DurationLimit => {
-                return Ok(finish_summary(
-                    summary,
-                    SeedLinkCaptureTermination::DurationLimit,
-                    None,
-                    &timers,
-                    &guard,
-                ));
-            }
-            GuardedAwait::RunSafety(reason) => {
-                return Ok(finish_summary(
-                    summary,
-                    SeedLinkCaptureTermination::RunSafety,
-                    Some(reason),
-                    &timers,
-                    &guard,
-                ));
-            }
-        };
-
-        let mut session = match connection {
-            Ok(session) => {
-                observe(&SeedLinkCaptureEvent::Connected {
-                    connection_attempt,
-                    session_id: session_id.as_str().to_owned(),
-                    security: session.security_state(),
-                    peer_address: session.peer_address().map(|address| address.to_string()),
-                    server_software: session.greeting().software().to_owned(),
-                    server_version: session.greeting().version().to_owned(),
-                    server_organization: session.greeting().organization().to_owned(),
-                });
-                session
-            }
-            Err(error) => {
-                record_transport_failure(
-                    &mut summary,
-                    &mut observe,
-                    connection_attempt,
-                    None,
-                    error,
-                );
-                if let Some(end) = schedule_reconnect(
-                    &mut reconnect,
-                    &mut summary,
-                    &mut observe,
-                    &mut shutdown,
-                    &mut timers,
-                    &mut guard,
-                    profile.reconnect().maximum_attempts(),
-                )
-                .await?
-                {
-                    return finish_from_session_end(summary, end, &timers, &guard);
+        let (session_id, mut session) = if let Some(saved) = inherited.take() {
+            summary.reused_transport_session = true;
+            observe(&SeedLinkCaptureEvent::Connected {
+                connection_attempt,
+                session_id: saved.session_id.as_str().to_owned(),
+                security: saved.session.security_state(),
+                peer_address: saved
+                    .session
+                    .peer_address()
+                    .map(|address| address.to_string()),
+                server_software: saved.session.greeting().software().to_owned(),
+                server_version: saved.session.greeting().version().to_owned(),
+                server_organization: saved.session.greeting().organization().to_owned(),
+            });
+            (saved.session_id, saved.session)
+        } else {
+            let session_id = new_session_id(clock, connection_attempt)?;
+            let connection = match await_guarded(
+                connect_seedlink(profile.session(), &resume),
+                &mut timers,
+                &mut guard,
+                &mut summary,
+                &mut shutdown,
+                &mut observe,
+            )
+            .await
+            {
+                GuardedAwait::Completed(result) => result,
+                GuardedAwait::Shutdown => {
+                    return Ok(finish_summary(
+                        summary,
+                        SeedLinkCaptureTermination::Shutdown,
+                        None,
+                        &timers,
+                        &guard,
+                    ));
                 }
-                continue;
+                GuardedAwait::DurationLimit => {
+                    return Ok(finish_summary(
+                        summary,
+                        SeedLinkCaptureTermination::DurationLimit,
+                        None,
+                        &timers,
+                        &guard,
+                    ));
+                }
+                GuardedAwait::RunSafety(reason) => {
+                    return Ok(finish_summary(
+                        summary,
+                        SeedLinkCaptureTermination::RunSafety,
+                        Some(reason),
+                        &timers,
+                        &guard,
+                    ));
+                }
+            };
+
+            match connection {
+                Ok(session) => {
+                    observe(&SeedLinkCaptureEvent::Connected {
+                        connection_attempt,
+                        session_id: session_id.as_str().to_owned(),
+                        security: session.security_state(),
+                        peer_address: session.peer_address().map(|address| address.to_string()),
+                        server_software: session.greeting().software().to_owned(),
+                        server_version: session.greeting().version().to_owned(),
+                        server_organization: session.greeting().organization().to_owned(),
+                    });
+                    (session_id, session)
+                }
+                Err(error) => {
+                    record_transport_failure(
+                        &mut summary,
+                        &mut observe,
+                        connection_attempt,
+                        None,
+                        error,
+                    );
+                    if let Some(end) = schedule_reconnect(
+                        &mut reconnect,
+                        &mut summary,
+                        &mut observe,
+                        &mut shutdown,
+                        &mut timers,
+                        &mut guard,
+                        profile.reconnect().maximum_attempts(),
+                    )
+                    .await?
+                    {
+                        return finish_from_session_end(summary, end, &timers, &guard);
+                    }
+                    continue;
+                }
             }
         };
 
@@ -1184,21 +1290,27 @@ where
             },
         };
         match end {
-            SessionEnd::FrameLimit => {
-                return Ok(finish_summary(
-                    summary,
-                    SeedLinkCaptureTermination::FrameLimit,
-                    None,
-                    &timers,
-                    &guard,
-                ));
-            }
-            SessionEnd::IngressLimit
+            SessionEnd::FrameLimit
+            | SessionEnd::IngressLimit
             | SessionEnd::RegisteredRecordLimit
-            | SessionEnd::DurationLimit
-            | SessionEnd::ReconnectLimit
-            | SessionEnd::RunSafety(_)
-            | SessionEnd::Shutdown => {
+            | SessionEnd::DurationLimit => {
+                if let Some(slot) = carryover.as_mut()
+                    && !shutdown_requested(&shutdown)
+                    && summary.excluded_frames == 0
+                {
+                    **slot = Some(SeedLinkCarryover {
+                        config: profile.session().clone(),
+                        session,
+                        session_id,
+                        resume,
+                        sequences,
+                        latest_payload,
+                    });
+                    summary.handed_off_transport_session = true;
+                }
+                return finish_from_session_end(summary, end, &timers, &guard);
+            }
+            SessionEnd::ReconnectLimit | SessionEnd::RunSafety(_) | SessionEnd::Shutdown => {
                 return finish_from_session_end(summary, end, &timers, &guard);
             }
             SessionEnd::Transport(error) => {

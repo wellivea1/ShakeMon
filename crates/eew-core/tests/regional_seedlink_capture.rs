@@ -6,9 +6,10 @@ use std::{error::Error, path::Path, sync::Arc};
 use eew_capture::{FilesystemCaptureStorage, verify_capture_directory};
 use eew_core::{
     ConfigValidationContext, DevelopmentSeedLinkFormat, GroundworkPipeline, ManualClock,
-    SeedLinkCaptureEvent, SeedLinkCaptureTermination, ValidatedConfig, ValidatedSeedLinkProvider,
-    WaveformObservation, run_development_regional_seedlink_capture,
+    SeedLinkCaptureEvent, SeedLinkCaptureTermination, SeedLinkCarryover, ValidatedConfig,
+    ValidatedSeedLinkProvider, WaveformObservation, run_development_regional_seedlink_capture,
     run_development_regional_seedlink_capture_buffered,
+    run_development_regional_seedlink_capture_buffered_with_carryover,
 };
 use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
 use miniseed_rs::{EncodingFormat, MseedRecord, NanoTime, Samples, encode};
@@ -1044,4 +1045,122 @@ async fn pending_head_deadline_survives_late_durability_and_excludes_unwritten_s
 async fn a_clock_fault_stops_new_writes_and_survives_head_settlement() -> Result<(), Box<dyn Error>>
 {
     held_capture_write(HeldScenario::ClockFailure).await
+}
+
+#[tokio::test]
+async fn seedlink_carryover_reuses_single_connection_across_two_finite_runs()
+-> Result<(), Box<dyn Error>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let server_accepts = Arc::clone(&accepts);
+    // Stream 26 frames over ONE TCP connection (13 per finite run).
+    let mut frames = Vec::with_capacity(26);
+    for seq in 1_u64..=26 {
+        frames.push(frame_with_change(
+            "REG01",
+            "XF_REG01",
+            seq,
+            i32::try_from(seq)?,
+        )?);
+    }
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        server_accepts.fetch_add(1, Ordering::SeqCst);
+        let _commands = negotiate(&mut stream).await?;
+        for bytes in &frames {
+            stream.write_all(bytes).await?;
+        }
+        stream.flush().await?;
+        // Keep the connection open briefly until the client drops carryover.
+        let mut sink = [0_u8; 16];
+        drop(stream.read(&mut sink).await);
+        Ok::<(), Box<dyn Error + Send + Sync>>(())
+    });
+
+    let root = TempDir::new()?;
+    let run1_root = root.path().join("run1");
+    let run2_root = root.path().join("run2");
+    std::fs::create_dir_all(&run1_root)?;
+    std::fs::create_dir_all(&run2_root)?;
+
+    let cfg1 = config(&run1_root, "REG01", port, true)?;
+    let cfg2 = config(&run2_root, "REG01", port, true)?;
+    let clock = ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_700_000_000_000_000_000)?),
+        MonotonicTimestamp::from_nanos(1_000),
+    );
+    let (_stop, shutdown) = watch::channel(false);
+    let mut carryover: Option<SeedLinkCarryover> = None;
+
+    // Run 1: opens the TCP connection, captures 13 records, hands off carryover.
+    let raw1 = run1_root.join("raw");
+    let storage1 = Arc::new(FilesystemCaptureStorage::new(&raw1)?);
+    let pipeline1 = GroundworkPipeline::start(storage1.clone(), 4, 64 * 1024)?;
+    let mut session_id_1 = None;
+    let summary1 = run_development_regional_seedlink_capture_buffered_with_carryover(
+        &[cfg1],
+        DevelopmentSeedLinkFormat::MiniSeed3,
+        &pipeline1.client(),
+        &clock,
+        storage1.clone(),
+        shutdown.clone(),
+        Some(&mut carryover),
+        |event| {
+            if let SeedLinkCaptureEvent::Connected { session_id, .. } = event {
+                session_id_1 = Some(session_id.clone());
+            }
+        },
+    )
+    .await?;
+    let _ = pipeline1.shutdown().await?;
+    assert_eq!(
+        summary1.termination,
+        SeedLinkCaptureTermination::RegisteredRecordLimit
+    );
+    assert_eq!(summary1.captured_frames, 13);
+    assert!(!summary1.reused_transport_session);
+    assert!(summary1.handed_off_transport_session);
+    assert!(carryover.is_some());
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    // Run 2: reuses the exact same TCP connection with zero reconnects!
+    let raw2 = run2_root.join("raw");
+    let storage2 = Arc::new(FilesystemCaptureStorage::new(&raw2)?);
+    let pipeline2 = GroundworkPipeline::start(storage2.clone(), 4, 64 * 1024)?;
+    let mut session_id_2 = None;
+    let summary2 = run_development_regional_seedlink_capture_buffered_with_carryover(
+        &[cfg2],
+        DevelopmentSeedLinkFormat::MiniSeed3,
+        &pipeline2.client(),
+        &clock,
+        storage2.clone(),
+        shutdown,
+        Some(&mut carryover),
+        |event| {
+            if let SeedLinkCaptureEvent::Connected { session_id, .. } = event {
+                session_id_2 = Some(session_id.clone());
+            }
+        },
+    )
+    .await?;
+    let _ = pipeline2.shutdown().await?;
+    assert_eq!(
+        summary2.termination,
+        SeedLinkCaptureTermination::RegisteredRecordLimit
+    );
+    assert_eq!(summary2.captured_frames, 13);
+    assert!(summary2.reused_transport_session);
+    assert!(summary2.handed_off_transport_session);
+    assert_eq!(session_id_1, session_id_2);
+    assert_eq!(summary2.durable_resume_sequences.get("XF_REG01"), Some(&26));
+    assert_eq!(accepts.load(Ordering::SeqCst), 1, "must not reconnect TCP");
+    assert_eq!(verify_capture_directory(storage1.as_ref())?.len(), 13);
+    assert_eq!(verify_capture_directory(storage2.as_ref())?.len(), 13);
+
+    drop(carryover);
+    server.await?.map_err(|error| error.to_string())?;
+    Ok(())
 }

@@ -204,6 +204,35 @@ impl LiveWaveformHistory {
         }))
     }
 
+    /// Returns current bounded waveform support descriptors for channels matching
+    /// `configured_sources`, sorted by canonical source.
+    #[must_use]
+    pub fn support(&self, configured_sources: &[String]) -> Vec<LiveWaveformSupportChannel> {
+        let Ok(history) = self.0.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (source, channel) in history.iter() {
+            if channel.revision == 0 || !configured_sources.iter().any(|s| s == source) {
+                continue;
+            }
+            let Some(end_exclusive_utc) = channel
+                .runs
+                .iter()
+                .map(|retained| retained.end_exclusive_utc)
+                .max()
+            else {
+                continue;
+            };
+            out.push(LiveWaveformSupportChannel {
+                canonical_source: source.clone(),
+                retained_revision: channel.revision,
+                end_exclusive_utc,
+            });
+        }
+        out
+    }
+
     pub(crate) fn viewport(
         &self,
         request: &ViewportRequest,

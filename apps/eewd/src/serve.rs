@@ -351,6 +351,13 @@ pub(super) async fn run(
     outcome.and(capture_outcome).and(owner_outcome)
 }
 
+/// Bounded shutdown drain ceiling for served regional capture runs.
+///
+/// A 44-station regional run flushes capture read-back, station workers,
+/// closed-progress witnesses, four journals, and the rolling ledger on exit,
+/// which routinely exceeds the single-stage 5 s drain budget on Windows NTFS.
+const REGIONAL_SERVED_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn init_live_ntp_clock(
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> (
@@ -506,8 +513,7 @@ pub(crate) async fn run_regional_station_view(
     ntp_refresh.abort();
     drop(ntp_refresh.await);
     let capture_result =
-        match tokio::time::timeout(eew_core::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, &mut capture).await
-        {
+        match tokio::time::timeout(REGIONAL_SERVED_DRAIN_TIMEOUT, &mut capture).await {
             Ok(result) => result.context("join regional station capture")?,
             Err(_) => {
                 capture.abort();
@@ -821,15 +827,13 @@ pub(crate) async fn run_rolling_regional_monitor(
     stop.send_replace(true);
     ntp_refresh.abort();
     drop(ntp_refresh.await);
-    let report =
-        match tokio::time::timeout(eew_core::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, &mut capture).await
-        {
-            Ok(result) => result.context("join rolling regional capture")??,
-            Err(_) => {
-                capture.abort();
-                anyhow::bail!("rolling regional capture shutdown outcome unknown");
-            }
-        };
+    let report = match tokio::time::timeout(REGIONAL_SERVED_DRAIN_TIMEOUT, &mut capture).await {
+        Ok(result) => result.context("join rolling regional capture")??,
+        Err(_) => {
+            capture.abort();
+            anyhow::bail!("rolling regional capture shutdown outcome unknown");
+        }
+    };
     tracing::info!(runs = %report["runs"], reason = %report["reason"], "rolling regional supervisor stopped");
     outcome
 }

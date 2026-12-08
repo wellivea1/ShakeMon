@@ -33,8 +33,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use super::{
-    MAX_DESCRIPTOR_BYTES, PredecessorInput, RegionalRunOptions, ResponseDesigns, read_bounded,
-    run_with_options,
+    MAX_DESCRIPTOR_BYTES, PredecessorInput, RegionalRunOptions, ResponseDesigns, RollingCarryover,
+    read_bounded, run_with_options,
 };
 
 pub const LEDGER_SCHEMA: &str = "eew.development-regional.rolling-ledger/1";
@@ -596,12 +596,15 @@ where
     let mut runs = 0_u64;
     let mut stop_reason = "shutdown";
     let response_designs = ResponseDesigns::default();
+    let rolling_carryover = RollingCarryover::enabled();
     loop {
         if *shutdown.borrow() {
+            rolling_carryover.clear();
             break;
         }
         if rolling.maximum_runs.is_some_and(|limit| runs >= limit) {
             stop_reason = "maximum_runs";
+            rolling_carryover.clear();
             break;
         }
         let pinned = saved_site
@@ -631,6 +634,7 @@ where
                 station_motion: options.station_motion,
                 journal_segment_bytes: options.journal_segment_bytes,
                 response_designs: response_designs.clone(),
+                rolling_carryover: rolling_carryover.clone(),
             },
             run_stop,
         );
@@ -695,6 +699,7 @@ where
             });
         } else {
             predecessor = None;
+            rolling_carryover.clear();
             if !result["authority_failure"].is_null() {
                 stop_reason = "authority_failure";
                 break;
@@ -706,6 +711,7 @@ where
             .await;
         }
     }
+    rolling_carryover.clear();
     ledger.append(
         json!({"event":"supervisor_stopped","reason":stop_reason,"runs":runs,
         "next_sequence":sequence}),

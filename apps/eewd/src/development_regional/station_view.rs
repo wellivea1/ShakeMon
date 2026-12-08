@@ -89,6 +89,15 @@ enum Scope {
     },
 }
 
+/// Carried-over display handles from a cleanly finalized predecessor rolling run.
+#[derive(Clone)]
+pub(super) struct StationDisplayCarryover {
+    pub waveforms: LiveWaveformHistory,
+    pub display_ratio: LiveDisplayRatioTracker,
+    pub session_id: Option<String>,
+    pub channels: Vec<Channel>,
+}
+
 impl StationViewRequest {
     /// Prepare one subscription to the existing regional station owner.
     pub fn new(station: SeedLinkStationKey) -> (Self, oneshot::Receiver<Receiver>) {
@@ -206,6 +215,7 @@ impl StationViewRequest {
         routes: (&str, Option<&str>),
         processing: Summary,
         observed: ClockReading,
+        carried_display: Option<StationDisplayCarryover>,
     ) -> Result<Publisher> {
         let subscription = session
             .subscriptions()
@@ -237,6 +247,55 @@ impl StationViewRequest {
         }
         configured_sources.sort_unstable();
         configured_sources.dedup();
+        let (initial_waveforms, display_ratio, initial_channels, initial_session, initial_support) =
+            if let Some(carried) = carried_display {
+                let mut channels: Vec<Channel> = carried
+                    .channels
+                    .into_iter()
+                    .filter(|ch| {
+                        configured_sources.contains(&ch.canonical_source)
+                            && ch.receipt_monotonic <= observed.monotonic
+                    })
+                    .collect();
+                channels.sort_unstable_by(|a, b| a.canonical_source.cmp(&b.canonical_source));
+                channels.dedup_by(|a, b| a.canonical_source == b.canonical_source);
+                let support = carried.waveforms.support(&configured_sources);
+                let session_arc = carried
+                    .session_id
+                    .filter(|id| !id.is_empty() && id.len() <= 1024)
+                    .map(|id| Arc::<str>::from(id.as_str()));
+                (
+                    Some(carried.waveforms),
+                    carried.display_ratio,
+                    channels,
+                    session_arc,
+                    support,
+                )
+            } else {
+                (
+                    None,
+                    LiveDisplayRatioTracker::new(),
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                )
+            };
+        let initial_link = if initial_session.is_some() {
+            LinkState::Connected
+        } else {
+            LinkState::Reconnecting
+        };
+        let initial_ratio = initial_session
+            .is_some()
+            .then(|| {
+                display_ratio
+                    .current_at(observed.monotonic)
+                    .filter(|ratio| {
+                        ratio.updated_monotonic <= observed.monotonic
+                            && configured_sources.contains(&ratio.canonical_source)
+                    })
+            })
+            .flatten();
         let health = Health {
             observed,
             schema_version: SCHEMA.to_owned(),
@@ -245,12 +304,12 @@ impl StationViewRequest {
             motion: None,
             nowcast: None,
             source: None,
-            channels: Vec::new(),
+            channels: initial_channels,
             configured_sources,
             // 15 s covers quiet 6–7 s Steim-2 EarthScope HN packet intervals without
             // blinking stale between normal deliveries, matching TRIPLET_WAIT_NANOS.
             receipt_stale_after_nanos: 15_000_000_000,
-            transport_link: LinkState::Reconnecting,
+            transport_link: initial_link,
             known_loss_events: 0,
             retained_products: 0,
             discarded_batches: 0,
@@ -265,11 +324,11 @@ impl StationViewRequest {
             version: 0,
             health,
             products: Arc::from([]),
-            active_transport_session: None,
+            active_transport_session: initial_session.clone(),
             count_lane: None,
             vertical_motion: None,
-            display_ratio: None,
-            waveform_support: Vec::new(),
+            display_ratio: initial_ratio,
+            waveform_support: initial_support,
         }));
         let (waveforms, retain_products) = match &mut self.scope {
             Scope::Fixed {
@@ -285,7 +344,7 @@ impl StationViewRequest {
                 (waveforms.take(), true)
             }
             Scope::Monitor { subscriptions, .. } => {
-                let waveforms = LiveWaveformHistory::default();
+                let waveforms = initial_waveforms.unwrap_or_default();
                 let primary = subscriptions.is_empty();
                 subscriptions.push(Subscription {
                     station: station.clone(),
@@ -295,11 +354,17 @@ impl StationViewRequest {
                 (Some(waveforms), primary)
             }
         };
+        let mut transport = Transport::new(routes.0, routes.1);
+        if let Some(session_arc) = initial_session
+            && let Some(route) = transport.routes.get_mut(routes.0)
+        {
+            *route = (LinkState::Connected, Some(session_arc));
+        }
         Ok(Publisher {
             views: sender,
-            transport: Arc::new(Mutex::new(Transport::new(routes.0, routes.1))),
+            transport: Arc::new(Mutex::new(transport)),
             waveforms,
-            display_ratio: LiveDisplayRatioTracker::new(),
+            display_ratio,
             retain_products,
             remaining_products: crate::development_station::MAX_PRODUCTS,
             remaining_product_bytes: crate::development_station::MAX_PRODUCT_BYTES - 2,
@@ -364,12 +429,63 @@ impl Publisher {
 
     pub(super) fn final_journal_failure(&self, category: &'static str, observed: ClockReading) {
         self.views.send_if_modified(|previous| {
-            previous.health.finished
-                && previous.health.failure_category.is_none()
+            previous.health.failure_category.is_none()
                 && Self::revise(previous, observed, |view| {
                     view.health.failure_category = Some(category.to_owned());
+                    view.health.finished = true;
+                    view.health.transport_link = LinkState::Lost;
+                    view.active_transport_session = None;
+                    view.display_ratio = None;
                     true
                 })
+        });
+    }
+
+    /// Captures the station's display handles and active channel witnesses for
+    /// seamless handover to the next contiguous rolling run.
+    pub(super) fn carryover_display(&self) -> Option<StationDisplayCarryover> {
+        let waveforms = self.waveforms.clone()?;
+        let current = self.views.borrow();
+        let session_id = current
+            .active_transport_session
+            .as_deref()
+            .map(str::to_owned);
+        let channels = if let Some(active) = session_id.as_deref() {
+            current
+                .health
+                .channels
+                .iter()
+                .filter(|ch| ch.transport_session == active)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some(StationDisplayCarryover {
+            waveforms,
+            display_ratio: self.display_ratio.clone(),
+            session_id,
+            channels,
+        })
+    }
+
+    /// Explicitly marks this view finished (used when a deferred handover is
+    /// aborted by shutdown or failure).
+    pub(super) fn mark_finished(
+        &self,
+        failure_category: Option<&'static str>,
+        observed: ClockReading,
+    ) {
+        self.update(observed, |view| {
+            if let Some(category) = failure_category {
+                view.health.failure_category = Some(category.to_owned());
+            }
+            Self::discard_count_window(view);
+            view.display_ratio = None;
+            view.health.finished = true;
+            view.health.transport_link = LinkState::Lost;
+            view.active_transport_session = None;
+            true
         });
     }
 
@@ -494,11 +610,27 @@ impl Publisher {
                         .health
                         .known_loss_events
                         .saturating_add(u64::from(loss));
-                    if loss || view.active_transport_session != session {
+                    if loss {
                         Self::discard_count_window(view);
                         view.display_ratio = None;
-                        if loss {
-                            self.display_ratio.clear();
+                        self.display_ratio.clear();
+                    } else if view.active_transport_session != session {
+                        Self::discard_count_window(view);
+                        if session.is_some() {
+                            if view.display_ratio.is_none() {
+                                view.display_ratio = self
+                                    .display_ratio
+                                    .current_at(observed.monotonic)
+                                    .filter(|ratio| {
+                                        ratio.updated_monotonic <= observed.monotonic
+                                            && view
+                                                .health
+                                                .configured_sources
+                                                .contains(&ratio.canonical_source)
+                                    });
+                            }
+                        } else {
+                            view.display_ratio = None;
                         }
                     }
                     view.health.transport_link = link;
@@ -748,6 +880,7 @@ mod tests {
             ("primary", Some("standby")),
             processing,
             observed,
+            None,
         )?;
         request.finish()?;
         let subscriptions = ready.try_recv()?;
