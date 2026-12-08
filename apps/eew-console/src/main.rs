@@ -831,6 +831,7 @@ impl Console {
                     w.map_only();
                 }
                 w.current_capture = std::env::args().any(|s| s == "--screenshot-at-current");
+                w.detector_ratio = std::env::args().any(|s| s == "--screenshot-detector-ratio");
                 w
             },
             array: station_array::Array::default(),

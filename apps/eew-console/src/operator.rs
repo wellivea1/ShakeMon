@@ -10,7 +10,7 @@ use crate::{
     setup::{Applied, PersonalWatchReview},
     setup_guide::AlertReadiness,
     station_array::{self, Coverage, Station},
-    station_monitor::{FeedActivity, feed_activity},
+    station_monitor::{DetectorRatio, FeedActivity, feed_activity},
     theme, views, waveform_view,
 };
 use eew_backend::{
@@ -84,6 +84,8 @@ pub(super) struct Workspace {
     pub dark: bool,
     pub opacity: Option<f32>,
     pub intensity: bool,
+    /// Station labels add the current peak STA/LTA ratio.
+    pub detector_ratio: bool,
     pub station: Option<String>,
     hover: Option<(String, Instant)>,
     scope: (Option<String>, Option<String>, Option<String>),
@@ -1143,10 +1145,20 @@ pub(super) fn alerts_workspace(c: &mut Console, ui: &mut Ui, now: Instant) {
         }
     }
 }
+/// Station label text. With the ratio view on, a station without a current
+/// tested ratio shows a dash rather than a value.
+fn station_label_text(name: &str, ratio: Option<Option<DetectorRatio>>) -> String {
+    match ratio {
+        None => name.to_owned(),
+        Some(Some(ratio)) => format!("{name} {}", ratio.label()),
+        Some(None) => format!("{name} –"),
+    }
+}
+
 fn station_label(
     p: &egui::Painter,
     at: Pos2,
-    s: &Station,
+    text: String,
     occupied: &mut Vec<Rect>,
     selected: bool,
     dark: bool,
@@ -1156,7 +1168,7 @@ fn station_label(
     } else {
         Color32::from_rgb(28, 68, 60)
     };
-    let text = p.layout_no_wrap(s.name.clone(), FontId::monospace(11.), ink);
+    let text = p.layout_no_wrap(text, FontId::monospace(11.), ink);
     for delta in [
         vec2(12., -text.size().y / 2.),
         vec2(-14. - text.size().x, -text.size().y / 2.),
@@ -2296,6 +2308,10 @@ impl Console {
 
     fn watch_layers(&mut self, ui: &mut Ui) {
         ui.checkbox(&mut self.operator.watch_stations, "Stations and traces");
+        ui.add_enabled(
+            self.operator.watch_stations,
+            egui::Checkbox::new(&mut self.operator.detector_ratio, "Peak STA/LTA on labels"),
+        );
         ui.checkbox(
             &mut self.operator.watch_science,
             "Published event and shaking layers",
@@ -2715,10 +2731,18 @@ impl Console {
             reserved.extend(paint_my_location(&p, tx, site, frame));
         }
         for (s, at) in &points {
+            let ratio = self.operator.detector_ratio.then(|| {
+                crate::station_monitor::current_detector_ratio(
+                    &self.backend,
+                    &self.projected,
+                    &s.channels,
+                    now,
+                )
+            });
             station_label(
                 &p,
                 *at,
-                s,
+                station_label_text(&s.name, ratio),
                 &mut reserved,
                 self.operator.station.as_ref() == Some(&s.key),
                 dark,
@@ -2995,6 +3019,26 @@ mod tests {
         let mut workspace = Workspace::default();
         workspace.apply_startup_layout(crate::setup::StartupLayout::default());
         assert!(workspace.watch_stations && workspace.watch_science);
+        assert!(!workspace.detector_ratio);
+    }
+
+    #[test]
+    fn station_labels_add_the_peak_ratio_only_when_asked() {
+        let ratio = DetectorRatio {
+            peak_millis: 1_850,
+            threshold_millis: 4_000,
+        };
+        assert_eq!(station_label_text("PASC", None), "PASC");
+        assert_eq!(station_label_text("PASC", Some(Some(ratio))), "PASC 1.85");
+        assert_eq!(station_label_text("PASC", Some(None)), "PASC –");
+        let open = DetectorRatio {
+            peak_millis: 6_120,
+            ..ratio
+        };
+        assert_eq!(
+            station_label_text("PASC", Some(Some(open))),
+            "PASC 6.12 open"
+        );
     }
 
     #[test]
