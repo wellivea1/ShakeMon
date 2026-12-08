@@ -1323,8 +1323,22 @@ starts cold. An authority failure or a refused run stops the supervisor. On
 restart the supervisor continues the sequence from the ledger and pins the last
 run only if it finished cleanly and its result is unchanged.
 
-Each run boundary is a cold start, so the gap between runs is recorded by the
-runs themselves; provider sequence resume across runs is not restored.
+Within one running rolling supervisor, clean finite run boundaries
+(`RegisteredRecordLimit`, `DurationLimit`, `FrameLimit`, or `IngressLimit` with
+zero excluded frames and identical session configuration) use in-process
+persistent SeedLink session carryover and warm station handover (ADR-0119).
+Each run still keeps its own capture directory, finite caps, sealed journals,
+and verified `closed_progress_witnesses` on disk, while carrying the live
+SeedLink TLS session, warmed response/filter/motion/detector runtimes, live
+waveform history, and display ratio trackers across the boundary so connected
+consoles avoid reconnect refusals, cold warmup blackouts, and transient
+"Stopped" states. When warm handover succeeds, the successor journal records
+`signal_history_restored: true` and `warm_handover_policy: "contiguous_in_process_v1"`,
+and `result.json` records `verified_station_motion.motion_state_restored: true`
+and `warm_handover_stations`. Any process restart, failure, shutdown, or
+configuration mismatch falls back cleanly to a cold start from disk pins.
+Served regional runs use a 30-second bounded shutdown drain timeout so
+44-station rosters finalize cleanly on Windows NTFS.
 
 Add `--serve --regional-station-monitor` to serve the console across the
 runs. The first run's station monitor, regional source, direct-motion and site
@@ -1332,8 +1346,11 @@ decision views attach before serving starts. Each successor's views replace
 them at a new stream epoch in the same service, so a connected console receives
 a fresh snapshot rather than the finished run's state. A successor whose views
 fail to start or attach leaves the finished run's last state in place and is
-logged. `--regional-station-view` cannot be combined with rolling. Starting a
-rolling session from the installed launcher is a later ADR-0115 step.
+logged. `--regional-station-view` cannot be combined with rolling. The Windows
+launcher starts this rolling setup via `--prepare-installed-live` and
+`--installed-live`. Live regional runs synchronize an in-process SNTPv4 clock
+offset automatically (without altering the OS clock, falling back to host time
+if unreachable, and keeping prospective latency unqualified).
 
 ### Default live region setup
 
@@ -1353,12 +1370,12 @@ keeps 12 runs and follows the saved site. Start the daemon with `--serve
 --regional-station-monitor --regional-working-state --regional-station-motion
 --regional-journal-segment-bytes 8388608 --site-registry SITES`.
 
-This setup cannot yet run continuously. A live check on 2026-12-03 ingested
-all 44 stations and served the console, but the station journal grew about
-3 MB/s and reached its capacity in 22 s, which stops the run and the rolling
-supervisor. Gzip segments raise the bound to 256 MiB of decoded events per
-run; the rotating compact journal needs a checkpoint that serving refuses.
-The launcher does not start this setup yet.
+Installed rolling runs use rotating gzip journal segments (`--regional-journal-segment-bytes 8388608`
+with checkpointing), delay-search response equalization `/7` across all 44
+default CI stations (ADR-0118), automatic SNTP clock offset handling, and
+in-process persistent SeedLink + warm rolling handover (ADR-0119). Continuous
+runtime, alert accuracy, and prospective warning latency remain experimental
+and unqualified.
 
 ### Following the saved site
 
