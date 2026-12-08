@@ -53,6 +53,7 @@ mod incomplete_window_barrier_tests;
 mod injected_acquisition_owner;
 mod live_stationxml;
 mod normalization;
+mod ntp;
 mod orientation_transform;
 #[cfg(test)]
 mod orientation_transform_tests;
@@ -391,6 +392,10 @@ pub use normalization::{
     PreparedRawInput, ResponseModelSummary, ResponseStageKindCounts, StationXmlSnapshotReference,
     WaveformNormalizationSummary, normalize_verified_seedlink_capture,
     normalize_verified_seedlink_capture_with_snapshot,
+};
+pub use ntp::{
+    DEFAULT_NTP_SERVERS, DEFAULT_QUERY_TIMEOUT, DEFAULT_REFRESH_INTERVAL, DISABLE_NTP_ENV,
+    NtpClock, NtpClockSnapshot, NtpMeasurement, select_consensus,
 };
 pub use orientation_transform::{
     CANONICAL_ORIENTATION_AXES, CANONICAL_ORIENTATION_IDENTITY,

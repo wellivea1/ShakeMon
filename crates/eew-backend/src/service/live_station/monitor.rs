@@ -24,6 +24,7 @@ pub(super) struct Source {
 pub(super) struct Cut {
     inputs: Vec<(Arc<View>, bool)>,
     revision: Revision,
+    ntp_clock: Option<eew_core::NtpClockSnapshot>,
 }
 
 impl Source {
@@ -49,7 +50,11 @@ impl Source {
         })
     }
 
-    pub(super) fn read(&self, primary: (&Arc<View>, bool)) -> Result<Option<Cut>, BackendError> {
+    pub(super) fn read(
+        &self,
+        primary: (&Arc<View>, bool),
+        ntp_clock: Option<eew_core::NtpClockSnapshot>,
+    ) -> Result<Option<Cut>, BackendError> {
         let inputs: Vec<_> = self
             .subscriptions
             .iter()
@@ -64,7 +69,7 @@ impl Source {
             })
             .collect();
         let revision = if let Some(accepted) = &self.accepted {
-            let mut changed = false;
+            let mut changed = ntp_clock != accepted.ntp_clock;
             for ((current, closed), (previous, was_closed)) in inputs.iter().zip(&accepted.inputs) {
                 super::validate_progress(current, previous)?;
                 changed |= current.version != previous.version || closed != was_closed;
@@ -82,7 +87,11 @@ impl Source {
             }
             Revision::FIRST
         };
-        Ok(Some(Cut { inputs, revision }))
+        Ok(Some(Cut {
+            inputs,
+            revision,
+            ntp_clock,
+        }))
     }
 
     pub(super) fn has_count_lanes(&self) -> bool {
@@ -173,6 +182,7 @@ impl Source {
         let monitor = Monitor {
             schema_version: SCHEMA.to_owned(),
             stations,
+            ntp_clock: cut.ntp_clock.clone(),
         };
         monitor.validate()?;
         let product = crate::scenario::envelope(

@@ -351,6 +351,38 @@ pub(super) async fn run(
     outcome.and(capture_outcome).and(owner_outcome)
 }
 
+async fn init_live_ntp_clock(
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> (
+    std::sync::Arc<eew_core::NtpClock>,
+    tokio::task::JoinHandle<()>,
+) {
+    let ntp = std::sync::Arc::new(eew_core::NtpClock::new());
+    let snap = ntp
+        .sync_once(
+            eew_core::DEFAULT_NTP_SERVERS,
+            eew_core::DEFAULT_QUERY_TIMEOUT,
+        )
+        .await;
+    if snap.synced {
+        tracing::info!(
+            server = snap.server.as_deref().unwrap_or(""),
+            stratum = snap.stratum.unwrap_or(0),
+            offset_ms = snap.offset_nanos.unwrap_or(0) / 1_000_000,
+            round_trip_ms = snap.round_trip_nanos.unwrap_or(0) / 1_000_000,
+            uncertainty_ms = snap.uncertainty_nanos.unwrap_or(0) / 1_000_000,
+            "NTP clock synchronized for live regional monitoring (host clock remains scientifically unqualified)"
+        );
+    } else {
+        tracing::warn!(
+            reason = snap.failure_reason.as_deref().unwrap_or("unreachable"),
+            "NTP clock sync unavailable; falling back to host system clock"
+        );
+    }
+    let refresh = ntp.spawn_refresh(eew_core::DEFAULT_REFRESH_INTERVAL, shutdown);
+    (ntp, refresh)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_regional_station_view(
     path: PathBuf,
@@ -370,13 +402,16 @@ pub(crate) async fn run_regional_station_view(
         .transpose()?;
     let mut listener = Endpoint::bind(&endpoint)
         .with_context(|| format!("binding the local endpoint at {endpoint}"))?;
-    let clock = std::sync::Arc::new(eew_core::SystemClock::new());
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let (ntp_clock, ntp_refresh) = init_live_ntp_clock(stopped.clone()).await;
+    let clock: std::sync::Arc<dyn eew_core::Clock> = ntp_clock.clone();
     let mut service = build_service(
         &service_instance_id.unwrap_or_else(|| runtime_identity("service")),
         &runtime_identity("epoch"),
         site_registry_path,
         clock.clone(),
     )?;
+    service.set_ntp_clock(ntp_clock);
     use eewd::development_regional::StationViewRequest;
     let attach_site_decision = station.is_none();
     let (request, fixed, monitor) = if let Some(station) = station {
@@ -399,7 +434,6 @@ pub(crate) async fn run_regional_station_view(
     } else {
         (request, None)
     };
-    let (stop, stopped) = tokio::sync::watch::channel(false);
     admission.station_view = Some(request);
     admission.finalized_predecessor_only = true;
     let mut capture = tokio::spawn(async move {
@@ -469,6 +503,8 @@ pub(crate) async fn run_regional_station_view(
             Err(error) => Err(error),
         };
     stop.send_replace(true);
+    ntp_refresh.abort();
+    drop(ntp_refresh.await);
     let capture_result =
         match tokio::time::timeout(eew_core::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, &mut capture).await
         {
@@ -642,14 +678,16 @@ pub(crate) async fn run_rolling_regional_monitor(
         .transpose()?;
     let mut listener = Endpoint::bind(&endpoint)
         .with_context(|| format!("binding the local endpoint at {endpoint}"))?;
-    let clock = std::sync::Arc::new(eew_core::SystemClock::new());
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let (ntp_clock, ntp_refresh) = init_live_ntp_clock(stopped.clone()).await;
+    let clock: std::sync::Arc<dyn eew_core::Clock> = ntp_clock.clone();
     let mut service = build_service(
         &service_instance_id.unwrap_or_else(|| runtime_identity("service")),
         &runtime_identity("epoch"),
         site_registry_path,
         clock.clone(),
     )?;
-    let (stop, stopped) = tokio::sync::watch::channel(false);
+    service.set_ntp_clock(ntp_clock);
     let (views, mut successors) = tokio::sync::mpsc::channel::<RunViews>(2);
     // ADR-0117: the saved site each run evaluates, kept current from the
     // registry this service owns.
@@ -781,6 +819,8 @@ pub(crate) async fn run_rolling_regional_monitor(
         Err(error) => Err(error),
     };
     stop.send_replace(true);
+    ntp_refresh.abort();
+    drop(ntp_refresh.await);
     let report =
         match tokio::time::timeout(eew_core::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, &mut capture).await
         {

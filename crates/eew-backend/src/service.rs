@@ -113,6 +113,8 @@ pub struct BackendService {
     /// One backend-process clock timeline used only at state-message writer
     /// admission. It is never substituted for replay or product clocks.
     publication_clock: Arc<dyn Clock>,
+    /// Optional SNTP clock surfaced for operator visibility on live regional monitors.
+    ntp_clock: Option<Arc<eew_core::NtpClock>>,
     pub(crate) publication_gate: Arc<crate::publication::PublicationGate>,
     store: ProductStore,
     scenario: BundledScenario,
@@ -477,6 +479,7 @@ impl BackendService {
                 publication_clock.clone(),
             )),
             publication_clock,
+            ntp_clock: None,
             store: ProductStore::new(journal),
             scenario,
             demo_origin: origin,
@@ -534,6 +537,12 @@ impl BackendService {
         let site_projection = service.site_projection()?;
         let _site_initial = service.publish_replay(site_projection)?;
         Ok(service)
+    }
+
+    /// Registers an optional SNTP clock whose synchronization status is
+    /// surfaced on the regional station monitor product.
+    pub fn set_ntp_clock(&mut self, clock: Arc<eew_core::NtpClock>) {
+        self.ntp_clock = Some(clock);
     }
 
     #[must_use]

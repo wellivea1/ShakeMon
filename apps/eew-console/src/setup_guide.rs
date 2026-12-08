@@ -93,6 +93,8 @@ pub(crate) struct Inputs {
     /// The user's answer to "Connect to live data"; the guide holds it.
     pub(crate) live_wanted: bool,
     pub(crate) feed_startup: FeedStartup,
+    /// Optional daemon NTP clock status text and whether NTP sync succeeded.
+    pub(crate) ntp_status: Option<(String, bool)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -563,7 +565,12 @@ impl Guide {
                                     alerts(ui, &inputs, &mut self.keep_on_top, &mut action)
                                 }
                                 Step::Status => {
-                                    if status_page(ui, &current, &mut action) {
+                                    if status_page(
+                                        ui,
+                                        &current,
+                                        inputs.ntp_status.as_ref(),
+                                        &mut action,
+                                    ) {
                                         self.wizard = true;
                                         self.read_notice = true;
                                         move_to = Some(Step::Notice);
@@ -783,6 +790,13 @@ fn live(ui: &mut Ui, inputs: &Inputs, wanted: &mut bool, action: &mut Option<Act
             ui.strong(current.title);
         });
         ui.label(current.detail);
+        if let Some((text, synced)) = &inputs.ntp_status {
+            if *synced {
+                muted(ui, text);
+            } else {
+                ui.colored_label(theme::paint(tone::WARN), text);
+            }
+        }
         if current.retry
             && feed.region_id == "southern-california"
             && *wanted
@@ -902,7 +916,12 @@ fn mark(ui: &mut Ui, size: f32, colour: Rgb, state: State) {
 
 /// The overall line, one row per item and the advanced actions. Returns
 /// whether the user asked to go through setup again.
-fn status_page(ui: &mut Ui, current: &Status, action: &mut Option<Action>) -> bool {
+fn status_page(
+    ui: &mut Ui,
+    current: &Status,
+    ntp_status: Option<&(String, bool)>,
+    action: &mut Option<Action>,
+) -> bool {
     // Active alerts are experimental, so they take the information colour,
     // never an all-clear green.
     let (colour, state) = match current.overall {
@@ -940,6 +959,14 @@ fn status_page(ui: &mut Ui, current: &Status, action: &mut Option<Action>) -> bo
         };
         for row in selected {
             status_row(ui, row, current.live, action);
+        }
+        if let Some((text, synced)) = ntp_status {
+            ui.add_space(2.);
+            if *synced {
+                muted(ui, text);
+            } else {
+                ui.colored_label(theme::paint(tone::WARN), text);
+            }
         }
         return false;
     }
@@ -1048,6 +1075,7 @@ mod tests {
             },
             on_top: false,
             cue: Cue::Off,
+            ntp_status: None,
             sound_problem: None,
             demo_available: true,
             feed: crate::feeds::for_region("southern-california"),

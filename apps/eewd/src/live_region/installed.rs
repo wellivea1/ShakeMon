@@ -286,12 +286,25 @@ fn installed_descriptor(
     Ok(target)
 }
 
-fn prepare_cache(root: &Path, now_unix_nanos: i64, choice: Option<&StationCoverage>) -> Result<()> {
+fn prepare_cache(root: &Path, choice: Option<&StationCoverage>) -> Result<()> {
     let _owner = lock(root)?;
     if let Ok(cached) = read_cache(root) {
         installed_descriptor(cached.descriptor, &cached.original_bytes, choice)?;
         return Ok(());
     }
+    let ntp = eew_core::NtpClock::new();
+    let snap = ntp.sync_blocking(
+        eew_core::DEFAULT_NTP_SERVERS,
+        eew_core::DEFAULT_QUERY_TIMEOUT,
+    );
+    if snap.synced {
+        tracing::info!(
+            server = snap.server.as_deref().unwrap_or(""),
+            offset_ms = snap.offset_nanos.unwrap_or(0) / 1_000_000,
+            "NTP clock synchronized before station metadata fetch"
+        );
+    }
+    let now_unix_nanos = eew_core::Clock::now(&ntp)?.utc.utc().unix_nanos();
     // Fresh preparations have their own paths. Prior run descriptors still
     // refer to their original StationXML and grid bytes.
     let destination = generation_root(root, now_unix_nanos);
@@ -336,15 +349,9 @@ pub fn prepare_installed(settings: &Path) -> SetupOutcome {
     if choice != SetupOutcome::Ready {
         return choice;
     }
-    let result = eew_core::Clock::now(&eew_core::SystemClock::new())
+    let result = coverage(settings)
         .map_err(anyhow::Error::from)
-        .and_then(|now| {
-            prepare_cache(
-                &live_root(settings),
-                now.utc.utc().unix_nanos(),
-                coverage(settings)?.as_ref(),
-            )
-        });
+        .and_then(|selection| prepare_cache(&live_root(settings), selection.as_ref()));
     match result {
         Ok(()) => SetupOutcome::Ready,
         Err(error) => {

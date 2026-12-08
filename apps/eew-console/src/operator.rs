@@ -1768,6 +1768,10 @@ impl Console {
                 .and_then(crate::feeds::for_region),
             live_wanted: false,
             feed_startup: self.setup.feed_startup(),
+            ntp_status: self
+                .projected
+                .regional_station_monitor()
+                .and_then(crate::station_monitor::ntp_clock_summary),
             demo_available: connected
                 && self.regions.replay_matches_choice(&self.backend)
                 && self.backend.position_s().is_some()
@@ -3849,6 +3853,7 @@ mod tests {
                     health: secondary,
                 },
             ],
+            ntp_clock: None,
         };
         let input = eew_backend::FeedHealth {
             feed_id: "development.station".to_owned(),

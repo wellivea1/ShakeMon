@@ -475,6 +475,36 @@ pub(crate) fn count_window_explanation(
     Some(text)
 }
 
+/// Concise operator-facing summary of the daemon's SNTP clock offset state.
+///
+/// Public SNTP corrects PC clock drift for live motion validation without
+/// mutating the OS clock, while keeping prospective scientific latency
+/// explicitly unqualified.
+pub(crate) fn ntp_clock_summary(monitor: &Monitor) -> Option<(String, bool)> {
+    let ntp = monitor.ntp_clock.as_ref()?;
+    if ntp.synced {
+        let offset_ms = ntp.offset_nanos.unwrap_or(0) / 1_000_000;
+        let uncertainty_ms = ntp.uncertainty_nanos.unwrap_or(0) / 1_000_000;
+        let server = ntp.server.as_deref().unwrap_or("NTP");
+        let stratum = ntp.stratum.unwrap_or(0);
+        Some((
+            format!(
+                "Clock sync · NTP {offset_ms:+} ms (±{uncertainty_ms} ms, {server}, stratum {stratum})"
+            ),
+            true,
+        ))
+    } else {
+        let reason = ntp
+            .failure_reason
+            .as_deref()
+            .unwrap_or("waiting for NTP response");
+        Some((
+            format!("Clock sync · host clock fallback ({reason})"),
+            false,
+        ))
+    }
+}
+
 pub(crate) fn show(
     ui: &mut egui::Ui,
     backend: &BackendView,
@@ -484,6 +514,13 @@ pub(crate) fn show(
 ) -> Option<String> {
     ui.heading("Regional station monitor");
     ui.label("Receipt age since verified transport input · host clock unqualified");
+    if let Some((summary, synced)) = ntp_clock_summary(monitor) {
+        if synced {
+            ui.small(summary);
+        } else {
+            ui.colored_label(crate::theme::paint(eew_viz::tokens::status::WARN), summary);
+        }
+    }
     let monotonic = backend.station_roster_monotonic_at(now);
     let mut selected = None;
     egui::Grid::new("regional-station-monitor")
@@ -705,6 +742,7 @@ mod tests {
         let monitor = Monitor {
             schema_version: SCHEMA.to_owned(),
             stations: vec![lost, active],
+            ntp_clock: None,
         };
         let legacy = development_station_health_for_tests();
         let mut item = legacy.clone();
@@ -888,6 +926,7 @@ mod tests {
         let mut monitor = Monitor {
             schema_version: SCHEMA.to_owned(),
             stations: vec![station],
+            ntp_clock: None,
         };
         let mut station_cut = development_station_health_for_tests();
         station_cut.product_id = OpaqueId::new("product_id", PRODUCT_ID).unwrap();
@@ -1254,6 +1293,7 @@ mod tests {
             let monitor = Monitor {
                 schema_version: SCHEMA.to_owned(),
                 stations: vec![station.clone()],
+                ntp_clock: None,
             };
             let mut station_cut = development_station_health_for_tests();
             station_cut.product_id = OpaqueId::new("product_id", PRODUCT_ID).unwrap();
@@ -1328,6 +1368,7 @@ mod tests {
         let mut monitor = Monitor {
             schema_version: SCHEMA.to_owned(),
             stations: vec![affected, peer],
+            ntp_clock: None,
         };
         let labels = |backend: &BackendView, monitor: &Monitor| {
             let tree = crate::a11y::tree_of(|ui| {
@@ -1403,6 +1444,7 @@ mod tests {
             let monitor = Monitor {
                 schema_version: SCHEMA.to_owned(),
                 stations: vec![station],
+                ntp_clock: None,
             };
             let tree = crate::a11y::tree_of(|ui| {
                 assert_eq!(
@@ -1494,5 +1536,55 @@ mod tests {
             super::vertical_motion_lines(&lane)[1],
             "PGA 1.23e-2 m/s² · PGV unavailable (conversion warmup)"
         );
+    }
+
+    #[test]
+    fn ntp_clock_summary_renders_synced_and_fallback_states() {
+        let now = Instant::now();
+        let backend = BackendView {
+            connection: Connection::Compatible,
+            publication_received_at: now,
+            ..Default::default()
+        };
+        let mut monitor = Monitor {
+            schema_version: SCHEMA.to_owned(),
+            stations: vec![station("CI", "active")],
+            ntp_clock: Some(eew_core::NtpClockSnapshot::from_measurement(
+                &eew_core::NtpMeasurement {
+                    server: "time.cloudflare.com:123".to_owned(),
+                    stratum: 3,
+                    offset_nanos: 4_120_000_000,
+                    round_trip_nanos: 20_000_000,
+                    root_delay_nanos: 2_000_000,
+                    root_dispersion_nanos: 5_000_000,
+                    uncertainty_nanos: 16_000_000,
+                },
+            )),
+        };
+        let (summary, synced) = super::ntp_clock_summary(&monitor).unwrap();
+        assert!(synced);
+        assert!(summary.contains("+4120 ms"), "{summary}");
+        assert!(summary.contains("time.cloudflare.com:123"), "{summary}");
+
+        let tree = crate::a11y::tree_of(|ui| {
+            assert_eq!(
+                show(ui, &backend, &monitor, &Projected::default(), now),
+                None
+            );
+        });
+        let text = tree
+            .nodes
+            .iter()
+            .flat_map(|(_, node)| [node.label(), node.value()])
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("NTP +4120 ms"), "{text}");
+
+        monitor.ntp_clock = Some(eew_core::NtpClockSnapshot::failed("UDP timeout"));
+        let (fallback, synced) = super::ntp_clock_summary(&monitor).unwrap();
+        assert!(!synced);
+        assert!(fallback.contains("host clock fallback"), "{fallback}");
+        assert!(fallback.contains("UDP timeout"), "{fallback}");
     }
 }

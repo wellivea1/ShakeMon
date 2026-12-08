@@ -1748,6 +1748,7 @@ mod tests {
             let monitor = Monitor {
                 schema_version: SCHEMA.to_owned(),
                 stations: vec![primary.clone(), station("DIF02", secondary)?],
+                ntp_clock: None,
             };
             roster.payload = serde_json::to_value(&monitor)?;
             let mut envelopes = vec![legacy.clone(), roster.clone()];
@@ -1818,6 +1819,7 @@ mod tests {
         roster.payload = serde_json::to_value(Monitor {
             schema_version: SCHEMA.to_owned(),
             stations: vec![primary, station("DIF02", sample_end)?],
+            ntp_clock: None,
         })?;
         let mut viewport = legacy;
         viewport.product_id = OpaqueId::new("waveform", "viewport.secondary")?;

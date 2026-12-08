@@ -235,9 +235,10 @@ impl BackendService {
         let latest = Arc::clone(&receiver.borrow());
         let closed = receiver.has_changed().is_err();
         validate(&latest, 0)?;
+        let ntp_snapshot = self.ntp_clock.as_deref().map(eew_core::NtpClock::snapshot);
         let monitor_cut = monitor
             .as_ref()
-            .map(|source| source.read((&latest, closed)))
+            .map(|source| source.read((&latest, closed), ntp_snapshot))
             .transpose()?
             .flatten();
         let observed = self.publication_clock.now()?;
@@ -355,10 +356,11 @@ impl BackendService {
         let latest = Arc::clone(&source.receiver.borrow());
         let closed = source.receiver.has_changed().is_err();
         validate_progress(&latest, &source.latest)?;
+        let ntp_snapshot = self.ntp_clock.as_deref().map(eew_core::NtpClock::snapshot);
         let monitor = source
             .monitor
             .as_ref()
-            .map(|source| source.read((&latest, closed)))
+            .map(|source| source.read((&latest, closed), ntp_snapshot))
             .transpose()?
             .flatten();
         let observed = self.publication_clock.now()?;

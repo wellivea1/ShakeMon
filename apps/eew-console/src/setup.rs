@@ -1385,6 +1385,7 @@ mod tests {
                 active_transport_session: Some("verified.transport".into()),
                 health,
             }],
+            ntp_clock: None,
         })?;
         let mut policy = roster.clone();
         policy.product_id = OpaqueId::new("site policy", current::PRODUCT_ID)?;
