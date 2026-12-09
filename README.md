@@ -14,7 +14,7 @@
 </p>
 
 > [!IMPORTANT]
-> ShakeMon is experimental software. Alerts and previews appear only inside the ShakeMon window, and accuracy and lead time are still under evaluation. Use official earthquake alerts as your primary source where available.
+> Please don't judge, I hastily rushed out something half usable when I decided the time and token budget required to finish this properly was too much. It was almost kept private forever, but ehh.
 
 ## Overview
 
