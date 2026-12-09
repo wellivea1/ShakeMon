@@ -1729,3 +1729,81 @@ fn regional_nowcast_desktop_rejects_a_rewritten_native_terminal() -> Result<(), 
     assert!(sender.offer_admitted(&publisher, &terminal).is_err());
     Ok(())
 }
+
+#[test]
+fn regional_nowcast_desktop_skips_in_transit_expired_cut_and_resumes_on_fresh_successor()
+-> Result<(), Box<dyn Error>> {
+    use crate::live_station::nowcast::tests::regional_desktop_motion_fixture;
+    use eew_domain::{DurationNanos, UtcTimestamp};
+    use eew_protocol::{Lifecycle, ProtocolTimestamp};
+
+    let (mut service, clock, view) = fixture()?;
+    let (_station, station_view) = tokio::sync::watch::channel(Arc::new(view));
+    service.attach_development_live_station(station_view)?;
+    let (mut publisher, mut originals) = regional_desktop_motion_fixture(&clock)?;
+    let (sender, receiver) = publisher.regional_publication_channel()?;
+    service.attach_development_regional_nowcast(receiver)?;
+
+    // First revision is published normally.
+    let first = publisher.update(&originals[..1], &clock)?;
+    sender.offer_admitted(&publisher, &first)?;
+    assert!(service.drive_lifecycle()?.is_some());
+
+    // Second revision is admitted by the publisher near the end of its 30 s
+    // lease, then the clock crosses its lease while in transit to the desktop.
+    clock.advance(DurationNanos::from_nanos(29_950_000_000))?;
+    let late = publisher.update(&originals[1..2], &clock)?;
+    sender.offer_admitted(&publisher, &late)?;
+    clock.advance(DurationNanos::from_nanos(100_000_000))?;
+    // The desktop withholds the expired active cut without stopping the owner.
+    assert!(service.poll_development_regional_nowcast()?.is_none());
+    assert!(
+        !service
+            .live_station
+            .as_ref()
+            .and_then(|s| s.regional_nowcast.as_ref())
+            .ok_or("regional nowcast owner")?
+            .stopped
+    );
+
+    // Next fresh observation arrives; the producer withdraws the expired episode
+    // and opens a fresh episode, and the desktop resumes immediately.
+    let fresh_now = clock.now()?;
+    let utc = fresh_now.utc.utc().unix_nanos();
+    let fresh = &mut originals[1];
+    fresh.revision = fresh.revision.next().ok_or("revision")?;
+    fresh.created_utc = ProtocolTimestamp::from_utc(fresh_now.utc.utc());
+    fresh.effective_utc = fresh.created_utc;
+    fresh.expiry_utc = Some(ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(
+        utc + 30_000_000_000,
+    )?));
+    fresh.payload["available_at_utc"] = serde_json::to_value(fresh_now.utc.utc())?;
+    fresh.payload["motion_processing_completed"] = serde_json::to_value(fresh_now)?;
+    for measure in ["pga", "pgv"] {
+        fresh.payload[measure]["valid_grid_start_utc"] =
+            serde_json::to_value(UtcTimestamp::from_unix_nanos(utc - 20_000_000)?)?;
+        fresh.payload[measure]["valid_grid_end_exclusive_utc"] =
+            serde_json::to_value(fresh_now.utc.utc())?;
+    }
+    let resumed = publisher.update(std::slice::from_ref(fresh), &clock)?;
+    assert_eq!(resumed.len(), 4);
+    sender.offer_admitted(&publisher, &resumed)?;
+    let delta = service.drive_lifecycle()?.ok_or("resumed nowcast delta")?;
+    assert_eq!(
+        delta
+            .changes
+            .iter()
+            .filter(|c| c.product.lifecycle == Lifecycle::Active)
+            .count(),
+        2
+    );
+    assert!(
+        !service
+            .live_station
+            .as_ref()
+            .and_then(|s| s.regional_nowcast.as_ref())
+            .ok_or("regional nowcast owner")?
+            .stopped
+    );
+    Ok(())
+}

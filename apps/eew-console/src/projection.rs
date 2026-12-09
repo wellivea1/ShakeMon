@@ -331,6 +331,16 @@ fn original_arrival_parent<'a>(
 pub(crate) const PERCEPTIBLE_PGA_SI: f64 = 0.0017 * 9.806_65;
 /// Onset of weak shaking (intensity II): 0.1 cm/s, Wald et al. (1999).
 pub(crate) const PERCEPTIBLE_PGV_SI: f64 = 0.001;
+/// Station-level horizontal amplitude (~0.5 %g / ~MMI III in Worden et al.
+/// 2012 California) required on corroborating stations in a multi-station
+/// regional grid before Map + alert auto-displays the direct-motion field.
+pub(crate) const CORROBORATION_PGA_SI: f64 = 0.05;
+/// Station-level horizontal velocity (0.3 cm/s, ~MMI III in Worden et al.
+/// 2012 California) required on corroborating stations in a multi-station grid.
+pub(crate) const CORROBORATION_PGV_SI: f64 = 0.003;
+/// Maximum surface distance between two corroborating stations for spatially
+/// coherent shaking display in a multi-station network.
+pub(crate) const CORROBORATION_RADIUS_KM: f64 = 150.0;
 
 impl Projected {
     pub fn from_backend(backend: &crate::client::BackendView, now: std::time::Instant) -> Self {
@@ -2268,20 +2278,84 @@ impl Projected {
     }
 
     /// Whether the selected direct-motion field shows shaking a person could
-    /// feel: some cell at or above the onset of intensity II in the Wald et
-    /// al. (1999) instrumental tables, 0.17 %g PGA or 0.1 cm/s PGV. Station
-    /// noise sits far below it, so Map + alert draws nothing at quiet times.
+    /// feel and should auto-display on Map + alert: at least one grid cell at
+    /// or above the Wald et al. (1999) intensity II onset (0.17 %g PGA or
+    /// 0.1 cm/s PGV), AND in a multi-station network (at least two active
+    /// contributing stations), corroborated by at least two distinct active
+    /// stations within 150 km each measuring >= 0.05 m/s² PGA or >= 0.003 m/s
+    /// PGV (~MMI III), unless an active site alert already binds this exact
+    /// grid revision. This suppresses single-station cultural noise spikes and
+    /// distant uncorrelated transients without adding latency to real felt
+    /// regional earthquakes.
     pub(crate) fn direct_field_perceptible(&self, measure: eew_viz::ramp::Measure) -> bool {
-        let floor = match measure {
-            eew_viz::ramp::Measure::Pga => PERCEPTIBLE_PGA_SI,
-            eew_viz::ramp::Measure::Pgv => PERCEPTIBLE_PGV_SI,
+        let (cell_floor, station_floor) = match measure {
+            eew_viz::ramp::Measure::Pga => (PERCEPTIBLE_PGA_SI, CORROBORATION_PGA_SI),
+            eew_viz::ramp::Measure::Pgv => (PERCEPTIBLE_PGV_SI, CORROBORATION_PGV_SI),
         };
-        self.direct_nowcast(measure).is_some_and(|frame| {
-            frame
-                .cells
-                .iter()
-                .any(|cell| cell.value_si.is_some_and(|value| value >= floor))
-        })
+        let Some(frame) = self.direct_nowcast(measure) else {
+            return false;
+        };
+        if !frame
+            .cells
+            .iter()
+            .any(|cell| cell.value_si.is_some_and(|value| value >= cell_floor))
+        {
+            return false;
+        }
+        // If an active site alert is bound to this exact grid revision, always
+        // allow the supporting direct-motion field to display.
+        if let Some(decision) = self.current_site_decision()
+            && let eew_backend::site::policy::current::CurrentSiteDecisionStatus::Active {
+                parent,
+                ..
+            } = &decision.status
+            && parent.product_id.as_str() == frame.product_id
+            && parent.revision.get() == frame.revision
+        {
+            return true;
+        }
+        // Collect the distinct active contributing stations already admitted by
+        // `direct_motion::compute_points` (fresh, non-excluded, non-clipped).
+        let mut active_indices = std::collections::BTreeSet::new();
+        for cell in &frame.cells {
+            active_indices.extend(cell.contributing_inputs.iter().copied());
+        }
+        let mut active_sites = std::collections::BTreeSet::new();
+        let mut elevated: Vec<(&str, eew_products::geometry::GeoPoint)> = Vec::new();
+        for index in active_indices {
+            let Some(input) = frame.inputs.get(index) else {
+                continue;
+            };
+            active_sites.insert(input.site_id.as_str());
+            let peaks = match measure {
+                eew_viz::ramp::Measure::Pga => input.motion.pga.peaks.as_ref(),
+                eew_viz::ramp::Measure::Pgv => input.motion.pgv.peaks.as_ref(),
+            };
+            let Some(peaks) = peaks else {
+                continue;
+            };
+            let horizontal = peaks.north.max(peaks.east);
+            if horizontal.is_finite()
+                && horizontal >= station_floor
+                && let Some(location) = input.motion.location
+            {
+                elevated.push((input.site_id.as_str(), location));
+            }
+        }
+        if active_sites.len() < 2 {
+            return true;
+        }
+        for (i, (site_a, loc_a)) in elevated.iter().enumerate() {
+            for (site_b, loc_b) in elevated.iter().skip(i + 1) {
+                if site_a != site_b
+                    && eew_products::geometry::great_circle_km(loc_a, loc_b)
+                        <= CORROBORATION_RADIUS_KM
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub(crate) fn map_prefers_direct(&self) -> bool {
@@ -5914,6 +5988,150 @@ mod tests {
         assert!(felt.direct_field_perceptible(eew_viz::ramp::Measure::Pga));
         assert!(!felt.direct_field_perceptible(eew_viz::ramp::Measure::Pgv));
         assert!((super::PERCEPTIBLE_PGA_SI - 0.016_67).abs() < 0.000_01);
+    }
+
+    #[test]
+    fn multi_station_direct_field_requires_spatial_corroboration_to_suppress_single_station_spikes()
+    {
+        use eew_products::direct_motion::{
+            self, DirectMotionNowcast, MotionMeasure, NowcastConfig, NowcastInput,
+        };
+
+        let make_station = |site_id: &str, lat: f64, lon: f64, peak: f64| -> NowcastInput {
+            let mut parent = motion_fixture();
+            parent.payload["observation_id"] = serde_json::json!(format!("obs.{site_id}"));
+            parent.payload["station_id"] = serde_json::json!(format!("{site_id}.00"));
+            parent.payload["location"] =
+                serde_json::json!({"latitude_deg": lat, "longitude_deg": lon, "depth_km": 0.0});
+            for axis in [
+                "z_up",
+                "north",
+                "east",
+                "horizontal_vector",
+                "three_component_vector",
+            ] {
+                parent.payload["pga"]["peaks"][axis] = serde_json::json!(peak);
+            }
+            let motion: eew_products::ground_motion_v2::StationMotionObservation =
+                serde_json::from_value(parent.payload.clone()).unwrap();
+            let now = parent.created_utc.unix_nanos();
+            NowcastInput {
+                site_id: site_id.to_owned(),
+                motion,
+                revision: 1,
+                payload_sha256: "f".repeat(64),
+                expiry_unix_nanos: now + 10_000_000_000,
+            }
+        };
+
+        let build = |inputs: Vec<NowcastInput>| {
+            let now = inputs[0].motion.available_at_utc.unix_nanos();
+            let config = NowcastConfig {
+                grid: eew_products::grid::Grid::new(
+                    "direct-multi-fixture",
+                    32.5,
+                    36.0,
+                    -119.5,
+                    -115.5,
+                    4,
+                    4,
+                )
+                .unwrap(),
+                radius_km: 80.0,
+                decay_exponent: 1.0,
+                extrapolation_radius_km: 20.0,
+                maximum_data_age_nanos: 25_000_000_000,
+            };
+            let frame = DirectMotionNowcast {
+                live_timing: None,
+                schema_version: direct_motion::SCHEMA.to_owned(),
+                product_id: "direct.multi".to_owned(),
+                revision: 1,
+                model_id: direct_motion::MODEL_ID.to_owned(),
+                configuration_sha256: "a".repeat(64),
+                cells: direct_motion::compute_cells(
+                    &config,
+                    MotionMeasure::Pga,
+                    now,
+                    &inputs,
+                    false,
+                )
+                .unwrap(),
+                config,
+                measure: MotionMeasure::Pga,
+                session_start_unix_nanos: now,
+                available_at_unix_nanos: now,
+                expiry_unix_nanos: now + 10_000_000_000,
+                inputs,
+                include_mmi: false,
+                mmi_coefficient_bits_sha256: None,
+                experimental: true,
+                warning_capability: false,
+                qualification: direct_motion::QUALIFICATION.to_owned(),
+            };
+            let mut item = envelope(
+                "direct.multi",
+                ProductKind::GroundMotionGrid,
+                Lifecycle::Active,
+                serde_json::to_value(&frame).unwrap(),
+            );
+            item.payload_schema_version = direct_motion::SCHEMA.to_owned();
+            item.producer.configuration_sha256 = Sha256Hex::parse(&"a".repeat(64)).unwrap();
+            item.expiry_utc = Some(ProtocolTimestamp::from_utc(
+                UtcTimestamp::from_unix_nanos(frame.expiry_unix_nanos).unwrap(),
+            ));
+            Projected::from_envelopes(std::slice::from_ref(&item))
+        };
+
+        // Cell centers of the 4x4 grid are at latitudes 32.9375, 33.8125,
+        // 34.6875, 35.5625 and longitudes -119.0, -118.0, -117.0, -116.0.
+        let has_perceptible_cell = |projected: &Projected| {
+            projected
+                .direct_nowcast(eew_viz::ramp::Measure::Pga)
+                .is_some_and(|frame| {
+                    frame.cells.iter().any(|cell| {
+                        cell.value_si
+                            .is_some_and(|value| value >= super::PERCEPTIBLE_PGA_SI)
+                    })
+                })
+        };
+
+        // Single-station cultural spike (even strong 0.50 m/s^2 right on a cell
+        // center) while nearby station is quiet must not pop up the Map + alert
+        // shaking field, even though a cell exceeds PERCEPTIBLE_PGA_SI.
+        let single_spike = build(vec![
+            make_station("CI.USC", 33.82, -118.0, 0.50),
+            make_station("CI.DEC", 33.90, -117.95, 0.001),
+        ]);
+        assert!(has_perceptible_cell(&single_spike));
+        assert!(!single_spike.direct_field_perceptible(eew_viz::ramp::Measure::Pga));
+
+        // Two unrelated stations > 150 km apart spiking at the same instant
+        // (~346 km between 35.56/-119.0 and 32.94/-117.0) stay suppressed.
+        let distant_spikes = build(vec![
+            make_station("CI.VOG", 35.56, -119.0, 0.50),
+            make_station("CI.BAR", 32.94, -117.0, 0.50),
+        ]);
+        assert!(has_perceptible_cell(&distant_spikes));
+        assert!(!distant_spikes.direct_field_perceptible(eew_viz::ramp::Measure::Pga));
+
+        // Two nearby stations both below station corroboration floor (0.03 m/s^2)
+        // stay suppressed even if a cell right at one exceeds 0.0167 m/s^2.
+        let mild_noise = build(vec![
+            make_station("CI.USC", 33.8125, -118.0, 0.03),
+            make_station("CI.DEC", 33.90, -117.95, 0.03),
+        ]);
+        assert!(has_perceptible_cell(&mild_noise));
+        assert!(!mild_noise.direct_field_perceptible(eew_viz::ramp::Measure::Pga));
+
+        // Two nearby stations (~11 km apart) both experiencing felt shaking
+        // (>= 0.05 m/s^2) with a perceptible grid cell display immediately.
+        let corroborated = build(vec![
+            make_station("CI.USC", 33.82, -118.0, 0.40),
+            make_station("CI.DEC", 33.90, -117.95, 0.10),
+        ]);
+        assert!(has_perceptible_cell(&corroborated));
+        assert!(corroborated.direct_field_perceptible(eew_viz::ramp::Measure::Pga));
     }
 
     #[test]

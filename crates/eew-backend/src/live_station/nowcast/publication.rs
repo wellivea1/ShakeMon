@@ -1,10 +1,13 @@
 //! Desktop relay for the original regional direct-observed projector.
 
+use std::collections::BTreeMap;
+
 use eew_core::ClockReading;
 use eew_domain::MonotonicTimestamp;
 use eew_products::direct_motion::{DirectMotionNowcast, LIVE_SCHEMA, MotionMeasure, NowcastConfig};
 use eew_protocol::{
-    Lifecycle, ProducerIdentity, ProductEnvelope, ProductKind, Revision, store::ProductStore,
+    Lifecycle, OpaqueId, ProducerIdentity, ProductEnvelope, ProductKind, Revision,
+    store::ProductStore,
 };
 
 use super::{ComparisonBudget, Publisher, bad};
@@ -47,6 +50,20 @@ pub struct RegionalNowcastSender {
     sender: RegionalSourceSender,
 }
 
+/// Outcome of validating one regional direct-motion cut against authority,
+/// revision continuity, and current wall/monotonic leases.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AdmitOutcome {
+    /// Apply this cut to the desktop product store.
+    Publish,
+    /// Validated authentic active cut whose lease elapsed while in transit;
+    /// withhold from active publication without tearing down the receiver.
+    ExpiredInTransit,
+    /// Validated terminal cut for an episode whose opening revision was never
+    /// published to the store because it elapsed in transit.
+    SkipTerminal,
+}
+
 /// Receiver for one explicitly attached regional nowcast projection.
 pub struct RegionalNowcastReceiver {
     owner: Owner,
@@ -55,6 +72,10 @@ pub struct RegionalNowcastReceiver {
     /// An admitted cut waiting briefly for the site status evaluated on it,
     /// and when it started waiting.
     pub(crate) held: Option<(Vec<ProductEnvelope>, MonotonicTimestamp)>,
+    /// Last validated active head per product that was withheld because its
+    /// lease elapsed in transit, preserved for exact revision and terminal-body
+    /// continuity on subsequent cuts.
+    pub(crate) skipped_head: BTreeMap<OpaqueId, ProductEnvelope>,
 }
 
 impl Publisher {
@@ -102,6 +123,7 @@ impl Publisher {
                 cuts,
                 stopped: false,
                 held: None,
+                skipped_head: BTreeMap::new(),
             },
         ))
     }
@@ -159,16 +181,19 @@ impl RegionalNowcastReceiver {
         product: &ProductEnvelope,
         store: &ProductStore,
         now: ClockReading,
-    ) -> Result<(), BackendError> {
+        skipped_head: &mut BTreeMap<OpaqueId, ProductEnvelope>,
+    ) -> Result<AdmitOutcome, BackendError> {
         product.validate().map_err(bad)?;
         if !self.owns(product) || product.created_utc.utc() > now.utc.utc() {
             return Err(bad(
                 "regional desktop nowcast authority or receipt clock mismatch",
             ));
         }
-        let old = store.get(&product.product_id);
-        if old == Some(product) {
-            return Ok(());
+        let old_store = store.get(&product.product_id);
+        let old_skipped = skipped_head.get(&product.product_id);
+        let old = old_skipped.or(old_store);
+        if old_skipped.is_none() && old_store == Some(product) {
+            return Ok(AdmitOutcome::Publish);
         }
         if let Some(old) = old {
             if !self.owns(old) || old.revision.next() != Some(product.revision) {
@@ -186,16 +211,19 @@ impl RegionalNowcastReceiver {
                     .live_timing
                     .as_ref()
                     .ok_or_else(|| bad("regional desktop nowcast live clocks missing"))?;
-                if timing.completed_monotonic > now.monotonic
-                    || now.monotonic >= timing.expiry_monotonic
+                if timing.completed_monotonic > now.monotonic {
+                    return Err(bad("regional desktop nowcast publication is in the future"));
+                }
+                if now.monotonic >= timing.expiry_monotonic
                     || product
                         .expiry_utc
                         .is_none_or(|expiry| now.utc.utc() >= expiry.utc())
                 {
-                    return Err(bad(
-                        "regional desktop nowcast lease elapsed or publication in the future",
-                    ));
+                    skipped_head.insert(product.product_id.clone(), product.clone());
+                    return Ok(AdmitOutcome::ExpiredInTransit);
                 }
+                skipped_head.remove(&product.product_id);
+                Ok(AdmitOutcome::Publish)
             }
             Lifecycle::Expired
                 if old.is_some_and(|old| {
@@ -203,14 +231,19 @@ impl RegionalNowcastReceiver {
                         && old.payload == product.payload
                         && old.lineage == product.lineage
                 }) && product.created_utc == product.effective_utc
-                    && product.expiry_utc == Some(product.created_utc) => {}
-            _ => {
-                return Err(bad(
-                    "regional desktop nowcast terminal does not preserve the original body",
-                ));
+                    && product.expiry_utc == Some(product.created_utc) =>
+            {
+                skipped_head.remove(&product.product_id);
+                if old_store.is_none() {
+                    Ok(AdmitOutcome::SkipTerminal)
+                } else {
+                    Ok(AdmitOutcome::Publish)
+                }
             }
+            _ => Err(bad(
+                "regional desktop nowcast terminal does not preserve the original body",
+            )),
         }
-        Ok(())
     }
 
     fn active_field(&self, product: &ProductEnvelope) -> Result<DirectMotionNowcast, BackendError> {

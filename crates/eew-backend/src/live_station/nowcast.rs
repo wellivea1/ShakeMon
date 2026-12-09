@@ -1,5 +1,6 @@
 //! Bounded live projection of original independent station motion.
 mod publication;
+pub(crate) use publication::AdmitOutcome;
 pub use publication::{RegionalNowcastReceiver, RegionalNowcastSender};
 
 use std::collections::BTreeMap;
@@ -323,6 +324,12 @@ impl Publisher {
         {
             output.extend(self.withdraw(now, "monotonic direct-motion lease expired")?);
         }
+        let regional_projection = matches!(
+            self.comparison_budget,
+            ComparisonBudget::RegionalProjection(_)
+        );
+        let now_utc = now.utc.utc().unix_nanos();
+        let max_age = self.config.maximum_data_age_nanos;
         let before = self.inputs.len();
         self.inputs
             .retain(|_, (_, deadline)| now.monotonic < *deadline);
@@ -384,6 +391,19 @@ impl Publisher {
             };
             self.inputs
                 .insert(parent.product_id.as_str().to_owned(), (input, deadline));
+        }
+        if regional_projection
+            && self
+                .inputs
+                .values()
+                .any(|(input, _)| !input_aged_out(input, now_utc, max_age))
+        {
+            let before_age_prune = self.inputs.len();
+            self.inputs
+                .retain(|_, (input, _)| !input_aged_out(input, now_utc, max_age));
+            if self.inputs.len() != before_age_prune {
+                changed = true;
+            }
         }
         if self.inputs.len() > direct_motion::MAX_INPUTS {
             return Err(self.resource_refusal("input capacity"));
@@ -681,6 +701,35 @@ fn bad(reason: impl std::fmt::Display) -> crate::BackendError {
     crate::BackendError::DevelopmentStation {
         reason: format!("live direct motion: {reason}"),
     }
+}
+
+/// Returns true when every available measure on `input` has already aged past
+/// `maximum_data_age_nanos` at `now_utc`, so `direct_motion::compute_points`
+/// would skip it completely. Retaining aged-out stations until their 30 s
+/// monotonic lease expires would shrink the whole regional grid lease to
+/// milliseconds even though the remaining stations are fresh.
+fn input_aged_out(input: &NowcastInput, now_utc: i64, maximum_data_age_nanos: i64) -> bool {
+    let mut has_measure = false;
+    for measure in [&input.motion.pga, &input.motion.pgv] {
+        let Some((_, end)) = measure
+            .peaks
+            .as_ref()
+            .zip(measure.valid_grid_end_exclusive_utc)
+        else {
+            continue;
+        };
+        has_measure = true;
+        let Some(last) = end.unix_nanos().checked_sub(20_000_000) else {
+            return false;
+        };
+        let Some(age) = now_utc.checked_sub(last) else {
+            return false;
+        };
+        if age < maximum_data_age_nanos {
+            return false;
+        }
+    }
+    has_measure
 }
 
 #[cfg(test)]
@@ -1280,6 +1329,68 @@ pub(crate) mod tests {
         let withdrawn = p.update(&[], &clock(40_000_000, 40_000_000)).unwrap();
         assert_eq!(withdrawn.len(), 2);
         assert_eq!(withdrawn[0].payload, cut[0].payload);
+    }
+
+    #[test]
+    fn regional_projection_prunes_aged_out_inputs_before_they_poison_grid_lease() {
+        let (template, old_station) = fixture(25_000_000_000);
+        let mut publisher = Publisher::new_regional_working(
+            &old_station.producer,
+            template.original_config(),
+            ContentHash::from_bytes([7; 32]),
+            UtcTimestamp::from_unix_nanos(0).unwrap(),
+            &"e".repeat(64),
+            16,
+        )
+        .unwrap();
+        let first = publisher
+            .update(
+                std::slice::from_ref(&old_station),
+                &clock(20_000_000, 20_000_000),
+            )
+            .unwrap();
+        assert_eq!(first.len(), 2);
+
+        // At t = 25 s, old_station's samples (end = 20 ms -> last = 0) hit the
+        // 25 s data-age ceiling while its 30 s monotonic lease still has 5 s
+        // remaining. A second station arrives fresh at t = 25 s.
+        let fresh_at = clock(25_000_000_000, 25_000_000_000).now().unwrap();
+        let mut fresh_station = old_station;
+        fresh_station.product_id = OpaqueId::new("product_id", "motion.second").unwrap();
+        fresh_station.payload["observation_id"] = serde_json::json!("motion.second");
+        fresh_station.payload["station_id"] = serde_json::json!("XF.SECOND.00");
+        fresh_station.payload["available_at_utc"] =
+            serde_json::to_value(fresh_at.utc.utc()).unwrap();
+        fresh_station.payload["motion_processing_completed"] =
+            serde_json::to_value(fresh_at).unwrap();
+        fresh_station.created_utc = ProtocolTimestamp::from_utc(fresh_at.utc.utc());
+        fresh_station.effective_utc = fresh_station.created_utc;
+        fresh_station.expiry_utc = Some(ProtocolTimestamp::from_utc(
+            UtcTimestamp::from_unix_nanos(55_000_000_000).unwrap(),
+        ));
+        for measure in ["pga", "pgv"] {
+            fresh_station.payload[measure]["valid_grid_start_utc"] =
+                serde_json::to_value(UtcTimestamp::from_unix_nanos(24_980_000_000).unwrap())
+                    .unwrap();
+            fresh_station.payload[measure]["valid_grid_end_exclusive_utc"] =
+                serde_json::to_value(fresh_at.utc.utc()).unwrap();
+        }
+
+        // At t = 29.999 s, old_station would have only 21 ms left on its 30 s
+        // lease if retained, poisoning the entire grid. Instead it is pruned at
+        // 25 s and the grid keeps fresh_station's full remaining 25 s lease.
+        let cut = publisher
+            .update(&[fresh_station], &clock(29_999_000_000, 29_999_000_000))
+            .unwrap();
+        assert_eq!(cut.len(), 2);
+        let frame: DirectMotionNowcast = serde_json::from_value(cut[0].payload.clone()).unwrap();
+        frame.validate().unwrap();
+        assert_eq!(frame.inputs.len(), 1);
+        assert_eq!(frame.inputs[0].motion.observation_id, "motion.second");
+        assert_eq!(
+            frame.live_timing.unwrap().expiry_monotonic,
+            MonotonicTimestamp::from_nanos(55_000_000_000)
+        );
     }
 
     #[test]
