@@ -8,6 +8,7 @@ use crate::{
     projection::Projected,
     scene,
     setup::{Applied, PersonalWatchReview},
+    setup_guide::AlertReadiness,
     station_array::{self, Coverage, Station},
     station_monitor::{FeedActivity, feed_activity},
     theme, views, waveform_view,
@@ -41,6 +42,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod map_menu;
+
 const ARCHIVE_PATH_BYTE_LIMIT: usize = 4_096;
 /// Where this pass drew the alert band's bottom edge, for the setup panel.
 const BAND_BOTTOM: &str = "watch alert band bottom";
@@ -73,6 +76,7 @@ fn journal_status(projected: &Projected) -> Option<&'static str> {
 
 #[derive(Default)]
 pub(super) struct Workspace {
+    map_menu: map_menu::Reveal,
     pub details: bool,
     pub watch_stations: bool,
     pub private_sites: bool,
@@ -95,11 +99,35 @@ pub(super) struct Workspace {
     pub focus_trace: bool,
     pub capture_alert_update: bool,
     site_time: crate::client::SitePublicationGuard,
+    /// Stations, published layers and trace dock hidden under the first-run
+    /// setup overlay, restored if setup closes without applying a layout.
+    bare_map: Option<(bool, bool, bool)>,
 }
 
 impl Workspace {
+    /// On a fresh install the map stays bare under the setup overlay: no
+    /// stations, no published layers and no trace dock.
+    pub(super) fn map_only(&mut self) {
+        self.bare_map
+            .get_or_insert((self.watch_stations, self.watch_science, self.linked_dock));
+        self.watch_stations = false;
+        self.watch_science = false;
+        self.linked_dock = false;
+    }
+
+    /// Restores the map once the setup overlay is gone, for example after
+    /// Escape or an alert that defers setup.
+    pub(super) fn end_map_only(&mut self) {
+        if let Some((stations, science, dock)) = self.bare_map.take() {
+            self.watch_stations = stations;
+            self.watch_science = science;
+            self.linked_dock = dock;
+        }
+    }
+
     pub(super) fn apply_startup_layout(&mut self, layout: crate::setup::StartupLayout) {
         use crate::setup::TraceDock;
+        self.bare_map = None;
         self.dismiss();
         self.watch_stations = true;
         self.watch_science = true;
@@ -121,7 +149,7 @@ pub(super) fn mode(mode: Option<BackendMode>) -> &'static str {
     match mode {
         Some(BackendMode::ArchiveReplay) => "Historical replay",
         Some(BackendMode::OfflineDemo) => "Authored demo",
-        Some(BackendMode::LiveShadow) => "Live shadow · clock unqualified",
+        Some(BackendMode::LiveShadow) => "Live monitoring · UTC unverified",
         None => "Service offline",
     }
 }
@@ -270,13 +298,27 @@ fn screen(tx: DisplayTransform, location: &eew_products::geometry::GeoPoint) -> 
     let p = tx.project_point(location);
     pos2(p.x, p.y)
 }
+fn detail_field(ui: &mut Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [158., ui.spacing().interact_size.y],
+            egui::Label::new(RichText::new(label).small()).truncate(),
+        );
+        ui.add(egui::Label::new(value).truncate())
+            .on_hover_text(value);
+    });
+}
+
 struct Summary {
     title: Cow<'static, str>,
     detail: Cow<'static, str>,
     level: Option<crate::alerts::Level>,
     repaint_after: Option<Duration>,
     show_site_evidence: bool,
+    readiness: AlertReadiness,
 }
+
+const NO_SHAKING_ALERT: &str = "No shaking alert";
 
 impl Summary {
     fn inactive(title: &'static str, detail: impl Into<Cow<'static, str>>) -> Self {
@@ -286,6 +328,7 @@ impl Summary {
             level: None,
             repaint_after: None,
             show_site_evidence: false,
+            readiness: AlertReadiness::Unavailable,
         }
     }
 
@@ -317,8 +360,21 @@ fn summary(
     if shareable_capture {
         return Summary::unavailable("Decision data omitted from shareable capture");
     }
-    if !backend.connection.is_current() || backend.replay_clock_stale_at(now) {
-        return Summary::unavailable("Waiting for current backend state");
+    if !backend.connection.is_current() {
+        use crate::client::Connection;
+        return Summary::unavailable(match &backend.connection {
+            Connection::Incompatible { .. } => {
+                "The service is incompatible with this version of ShakeMon."
+            }
+            Connection::BackendFailed { .. } => "ShakeMon could not reach the alert service.",
+            Connection::CatchingUp | Connection::Resnapshotting => {
+                "Refreshing alert status from the ShakeMon service."
+            }
+            _ => "Waiting to connect to the ShakeMon service.",
+        });
+    }
+    if backend.replay_clock_stale_at(now) {
+        return Summary::unavailable("Playback timing is out of date.");
     }
     if backend.mode == Some(BackendMode::LiveShadow)
         && let Some(current) = current_site_summary(backend, projected, selected_site, time)
@@ -332,7 +388,7 @@ fn summary(
                 || view.storage_faulted
                 || view.lease_clock_faulted
             {
-                return Summary::unavailable("See recorded decision details");
+                return Summary::unavailable("See Details for the last recorded alert.");
             }
             // Within one admitted owner, show its newest recorded active identity.
             // If none are active, the latest terminal record names its own state.
@@ -344,17 +400,17 @@ fn summary(
                 )
             }) {
                 return Summary {
-                    title: format!("Recorded decision · {:?}", record.state).into(),
+                    title: format!("Recorded alert · {:?}", record.state).into(),
                     detail: format!(
-                        "Revision {} · current alert status unknown · recorded expiry {} ns",
+                        "Revision {} · Current alert status is unknown.",
                         record.identity.revision,
-                        record.expires_at_monotonic.nanos(),
                     )
                     .into(),
                     // A recorded checkpoint does not establish a current site lease.
                     level: None,
                     repaint_after: None,
                     show_site_evidence: false,
+                    readiness: AlertReadiness::Unavailable,
                 };
             }
         }
@@ -364,10 +420,14 @@ fn summary(
                 .iter()
                 .any(|product| product.payload_schema_version == DECISION_VIEW_SCHEMA)
             {
-                return Summary::unavailable("See recorded decision details");
+                return Summary::unavailable("See Details for the last recorded alert.");
             }
         }
-        _ => return Summary::unavailable("Multiple decision owners. See Details."),
+        _ => {
+            return Summary::unavailable(
+                "ShakeMon received conflicting alert records. See Details.",
+            );
+        }
     }
     if let Some(presentation) = presentations
         .iter()
@@ -379,7 +439,7 @@ fn summary(
             .find(|p| p.product_id == presentation.id && p.revision == presentation.revision)
             .and_then(|p| p.expiry_utc);
         return Summary {
-            title: "Local decision preview".into(),
+            title: "Local alert preview".into(),
             detail: match expiry {
                 Some(time) => format!(
                     "Revision {} · {} · expiry {time}",
@@ -396,6 +456,7 @@ fn summary(
             level: Some(presentation.level),
             repaint_after: None,
             show_site_evidence: false,
+            readiness: AlertReadiness::Unavailable,
         };
     }
     if let Some(terminal) = legacy_terminal(backend) {
@@ -409,6 +470,7 @@ fn summary(
             level: None,
             repaint_after: None,
             show_site_evidence: false,
+            readiness: AlertReadiness::Unavailable,
         };
     }
     if backend.products.iter().any(|p| {
@@ -418,22 +480,23 @@ fn summary(
                 PREVIEW_SCHEMA | EVALUATIONS_SCHEMA
             )
     }) {
-        return Summary::unavailable("Decision preview unavailable");
+        return Summary::unavailable("The alert preview could not be loaded.");
     }
     if let Some(detail) = fallback_detail {
-        return Summary::inactive("Policy unavailable", detail.to_owned());
+        return Summary::inactive("Shaking alerts unavailable", detail.to_owned());
     }
     match backend.mode {
         Some(BackendMode::ArchiveReplay) => {
             recorded_site_summary(backend, projected, selected_site)
         }
-        Some(BackendMode::LiveShadow) => {
-            live_summary(backend, projected, now, "No current site assessment")
-        }
+        Some(BackendMode::LiveShadow) => live_feed_summary(feed_activity(backend, projected, now)),
         Some(BackendMode::OfflineDemo) => {
             Summary::inactive("No live alerts", "Showing demonstration data")
         }
-        None => Summary::inactive("Policy unavailable", "No current site policy result"),
+        None => Summary::inactive(
+            "Shaking alerts unavailable",
+            "There is no current alert status for your location.",
+        ),
     }
 }
 
@@ -448,18 +511,18 @@ fn current_site_summary(
             .products
             .iter()
             .any(|product| product.payload_schema_version == current::SCHEMA)
-            .then(|| Summary::unavailable("Site decision evidence unavailable"));
+            .then(|| Summary::unavailable("ShakeMon could not verify the latest alert data."));
     };
     if backend.site_registry_recovery_required() {
         return Some(Summary::unavailable(
-            "Monitored-site storage outcome is uncertain",
+            "ShakeMon could not verify the saved monitoring location.",
         ));
     }
     if !matches!(&view.status, CurrentSiteDecisionStatus::Unavailable { .. })
         && selected_site != Some(&view.site_id)
     {
         return Some(Summary::unavailable(
-            "Select the monitored site for this policy",
+            "Select the location this alert service is monitoring.",
         ));
     }
     Some(match &view.status {
@@ -480,11 +543,12 @@ fn current_site_summary(
                 Err(reason) => return Some(Summary::unavailable(reason)),
             };
             Summary {
-                title: "Active site decision".into(),
+                title: "Shaking alert active".into(),
                 detail: format!("Revision {} · observed motion", record.identity.revision).into(),
                 level: Some(crate::alerts::Level::Watch),
                 repaint_after: Some(remaining),
                 show_site_evidence: true,
+                readiness: AlertReadiness::Active,
             }
         }
         CurrentSiteDecisionStatus::EvaluatedBelowThreshold {
@@ -503,42 +567,53 @@ fn current_site_summary(
                 Ok(remaining) => remaining,
                 Err(reason) => return Some(Summary::unavailable(reason)),
             };
-            Summary {
-                title: "Site evaluated below threshold".into(),
-                detail: "Selected site · observed motion".into(),
-                level: None,
-                repaint_after: Some(remaining),
-                show_site_evidence: true,
-            }
+            let activity = feed_activity(backend, projected, time.now);
+            let mut summary = if activity.refresh_after().is_some() {
+                let mut quiet = Summary::inactive(
+                    NO_SHAKING_ALERT,
+                    "Recent measurements near you are below the alert level.",
+                );
+                quiet.readiness = AlertReadiness::Monitoring;
+                quiet
+            } else {
+                live_feed_summary(activity)
+            };
+            // The original decision lease still bounds inspection. The feed can
+            // age out earlier and remove the quiet headline from the map.
+            summary.repaint_after =
+                Some(remaining.min(activity.refresh_after().unwrap_or(remaining)));
+            summary.show_site_evidence = true;
+            summary
         }
         CurrentSiteDecisionStatus::Terminal { record, .. } => Summary {
-            title: format!("Site decision · {:?}", record.state).into(),
-            detail: format!("Revision {} · observed motion", record.identity.revision).into(),
+            title: format!("Last shaking alert · {:?}", record.state).into(),
+            detail: format!(
+                "Revision {} · based on measured shaking",
+                record.identity.revision
+            )
+            .into(),
             level: None,
             repaint_after: None,
             show_site_evidence: true,
+            readiness: AlertReadiness::PreviousAlert,
         },
         CurrentSiteDecisionStatus::Unavailable { reason } => Summary::unavailable(match reason {
-            UnavailableReason::AwaitingDecision => {
-                return Some(live_summary(
-                    backend,
-                    projected,
-                    time.now,
-                    "No current site assessment",
+            UnavailableReason::AwaitingDecision | UnavailableReason::ParentUnavailable => {
+                return Some(waiting_for_site_alert(
+                    feed_activity(backend, projected, time.now),
+                    selected_site == Some(&view.site_id),
+                    time.site,
+                    *reason,
                 ));
             }
-            UnavailableReason::RegistryMismatch => "Monitored site or policy changed",
-            UnavailableReason::ParentUnavailable => {
-                return Some(live_summary(
-                    backend,
-                    projected,
-                    time.now,
-                    "Current motion evidence unavailable",
-                ));
+            UnavailableReason::RegistryMismatch => {
+                "The alert service has not picked up your saved location or alert settings yet."
             }
-            UnavailableReason::LeaseElapsed => "Site decision lease elapsed",
-            UnavailableReason::WorkerUnavailable => "Site policy processing unavailable",
-            UnavailableReason::ClockUnavailable => "Site decision clock unavailable",
+            UnavailableReason::LeaseElapsed => "The last shaking assessment has expired.",
+            UnavailableReason::WorkerUnavailable => {
+                "The alert service is unable to check for shaking."
+            }
+            UnavailableReason::ClockUnavailable => "ShakeMon could not verify the alert timing.",
         }),
     })
 }
@@ -563,30 +638,74 @@ fn site_decision_remaining(
     backend
         .site_publication_remaining(time.site, began, deadline, utc_deadline)
         .map_err(|error| match error {
-            SitePublicationError::ClockUnavailable => "Site decision clock unavailable",
-            SitePublicationError::Elapsed => "Site decision lease elapsed",
-            SitePublicationError::WriterSilent => "Waiting for a current site decision publication",
+            SitePublicationError::ClockUnavailable => "ShakeMon could not verify the alert timing.",
+            SitePublicationError::Elapsed => "The last shaking assessment has expired.",
+            SitePublicationError::WriterSilent => {
+                "Waiting for a current update from the alert service."
+            }
         })
 }
 
-fn live_summary(
-    backend: &BackendView,
-    projected: &Projected,
-    now: Instant,
-    assessment: &'static str,
-) -> Summary {
-    let activity = feed_activity(backend, projected, now);
+fn live_feed_summary(activity: FeedActivity) -> Summary {
     let (title, detail) = activity.readout();
     let detail = match activity {
         FeedActivity::Receiving {
             stations,
             configured,
             ..
-        } => format!("{stations}/{configured} stations · {assessment}").into(),
+        } => format!(
+            "{stations}/{configured} stations · Alert setup is unconfirmed for this location."
+        )
+        .into(),
         _ => detail,
     };
     let mut summary = Summary::inactive(title, detail);
     summary.repaint_after = activity.refresh_after();
+    summary
+}
+
+fn waiting_for_site_alert(
+    activity: FeedActivity,
+    matches_site: bool,
+    publication: Option<crate::client::SitePublicationTime>,
+    reason: UnavailableReason,
+) -> Summary {
+    let Some(receipt_remaining) = activity.refresh_after() else {
+        return live_feed_summary(activity);
+    };
+    if !matches_site {
+        return Summary::unavailable("Review which location ShakeMon monitors for alerts.");
+    }
+    let Some(writer_remaining) = publication.and_then(|clock| {
+        current::PUBLICATION_TIMEOUT
+            .checked_sub(clock.writer_age)
+            .filter(|delay| !delay.is_zero())
+    }) else {
+        let detail = if reason == UnavailableReason::ParentUnavailable {
+            "The last assessment lacked usable shaking measurements near your location. Waiting for a current update from the alert service."
+        } else {
+            "Waiting for a current update from the alert service."
+        };
+        let mut unavailable = Summary::unavailable(detail);
+        unavailable.repaint_after = Some(receipt_remaining);
+        return unavailable;
+    };
+    let mut summary = if reason == UnavailableReason::ParentUnavailable {
+        let mut waiting = Summary::inactive(
+            "Waiting for usable shaking data",
+            "Stations are sending data. ShakeMon needs usable measurements near you to check for shaking.",
+        );
+        waiting.readiness = AlertReadiness::WaitingForMeasurements;
+        waiting
+    } else {
+        let mut monitoring = Summary::inactive(
+            NO_SHAKING_ALERT,
+            "Monitoring for shaking near you. Alerts appear in this window.",
+        );
+        monitoring.readiness = AlertReadiness::Monitoring;
+        monitoring
+    };
+    summary.repaint_after = Some(receipt_remaining.min(writer_remaining));
     summary
 }
 
@@ -599,19 +718,19 @@ fn personal_watch_review<'a>(
 ) -> PersonalWatchReview<'a> {
     let mut review = PersonalWatchReview {
         feed: "Regional live feed unavailable",
-        clock: "No current regional publication clock",
-        policy: "No current live site policy".to_owned(),
+        clock: "No current timing from the alert service",
+        policy: "Alerts are unavailable for this location".to_owned(),
         site: None,
         ready: false,
         repaint_after: None,
         preference_error: None,
     };
     if !backend.connection.is_current() {
-        review.feed = "Waiting for a coherent local connection";
+        review.feed = "Connecting to the ShakeMon service";
         return review;
     }
     if backend.mode != Some(BackendMode::LiveShadow) {
-        review.feed = "A configured regional live feed is required";
+        review.feed = "Connect to live station data to check alerts";
         return review;
     }
     if projected.regional_station_monitor().is_none() {
@@ -630,16 +749,16 @@ fn personal_watch_review<'a>(
             .filter(|delay| !delay.is_zero())
     });
     review.clock = match (publication, writer_remaining) {
-        (None, _) => "Local publication timing unavailable",
-        (_, None) => "Waiting for a fresh site policy publication",
-        _ => "Host UTC unqualified · local timing available",
+        (None, _) => "Alert timing is unavailable",
+        (_, None) => "Waiting for an update from the alert service",
+        _ => "Local timing available · system UTC unverified",
     };
     review.repaint_after = [receipt_remaining, writer_remaining]
         .into_iter()
         .flatten()
         .min();
     if backend.site_registry_recovery_required() {
-        review.policy = "Monitored-site storage outcome is uncertain".to_owned();
+        review.policy = "ShakeMon could not verify the saved monitoring location.".to_owned();
         return review;
     }
     let site = match state.configured_watch_site(projected, backend) {
@@ -663,16 +782,17 @@ fn personal_watch_review<'a>(
             .as_ref()
             .is_some_and(|summary| summary.show_site_evidence);
     review.policy = match status {
-        _ if awaiting => "Observed motion · awaiting a current site evaluation".to_owned(),
+        _ if awaiting => "Alert settings are in place for this location".to_owned(),
         Some(CurrentSiteDecisionStatus::Terminal { record, .. }) if policy_usable => {
             format!("Observed motion · recorded {:?} decision", record.state)
         }
-        _ if policy_usable => "Observed motion · current site evaluation".to_owned(),
+        _ if policy_usable => "Current shaking assessment from station measurements".to_owned(),
         _ => summary
             .as_ref()
-            .map_or("Site policy evidence unavailable", |summary| {
-                summary.detail.as_ref()
-            })
+            .map_or(
+                "ShakeMon could not confirm alert readiness for this location.",
+                |summary| summary.detail.as_ref(),
+            )
             .to_owned(),
     };
     review.repaint_after = [
@@ -697,22 +817,22 @@ fn recorded_site_summary(
     projected: &Projected,
     selected_site: Option<&OpaqueId>,
 ) -> Summary {
-    let unavailable = |reason| Summary::inactive("Policy unavailable", reason);
+    let unavailable = |reason| Summary::inactive("Shaking alerts unavailable", reason);
     let preview = match projected.site_policy_previews() {
-        [] => return unavailable("No recorded site policy preview"),
+        [] => return unavailable("This recording has no site alert assessment."),
         [preview] => preview,
-        _ => return unavailable("Multiple recorded site policy previews"),
+        _ => return unavailable("This recording has conflicting alert assessments."),
     };
     let policy = &preview.product.payload;
     if preview.product.lifecycle != Lifecycle::Active || policy.scope != PreviewScope::Evaluated {
-        return unavailable("The recorded policy preview could not evaluate this cut");
+        return unavailable("Shaking could not be assessed at this point in the recording.");
     }
     let Some(site) = selected_site
         .and_then(|id| projected.site(id))
         .map(|site| &site.payload)
         .filter(|site| site.active)
     else {
-        return unavailable("No active monitored site selected");
+        return unavailable("Select a location to see its recorded shaking assessment.");
     };
     let Some(profile) = site.local_decision_profile_id.as_ref().and_then(|id| {
         policy
@@ -721,7 +841,7 @@ fn recorded_site_summary(
             .iter()
             .find(|profile| profile.policy_id == id.as_str())
     }) else {
-        return unavailable("No applicable policy profile for the selected site");
+        return unavailable("The recording has no alert settings for the selected location.");
     };
     if !backend.clock.is_some_and(|clock| {
         clock.replay_position_ns == Some(policy.evaluated_replay_nanos)
@@ -729,7 +849,7 @@ fn recorded_site_summary(
                 .data_time_utc
                 .is_some_and(|time| time.unix_nanos() == policy.evaluated_unix_nanos)
     }) {
-        return unavailable("Policy preview is outside the current replay cut");
+        return unavailable("The alert assessment is from a different point in the recording.");
     }
     let mut rows = policy.rows.iter().enumerate().filter(|(_, row)| {
         let evaluation = &row.evaluation;
@@ -738,7 +858,9 @@ fn recorded_site_summary(
             && evaluation.policy_id == profile.policy_id
     });
     let Some(first) = rows.next() else {
-        return unavailable("No below-threshold result for the selected site");
+        return unavailable(
+            "There is no below-alert-level assessment for this location in the recording.",
+        );
     };
     let Ok(target) = site_identity(site.site_id.as_str()) else {
         return unavailable("Selected site identity unavailable");
@@ -759,7 +881,7 @@ fn recorded_site_summary(
                         && row.evaluation.policy_sha256 == record.basis.policy_sha256
                 }))
     }) {
-        return unavailable("Active record for the selected site");
+        return unavailable("An alert was active for this location in the recording.");
     }
     let evaluated_below_threshold = |(index, row): (usize, &PreviewRow)| {
         preview.bound_rows.get(index) == Some(&true)
@@ -774,11 +896,11 @@ fn recorded_site_summary(
     };
     if evaluated_below_threshold(first) && rows.all(evaluated_below_threshold) {
         Summary::inactive(
-            "Site evaluated below threshold",
-            "Selected site · recorded policy preview",
+            "Shaking below alert level in replay",
+            "The recorded assessment for this location is below the alert level.",
         )
     } else {
-        unavailable("No below-threshold result for the selected site")
+        unavailable("There is no below-alert-level assessment for this location in the recording.")
     }
 }
 
@@ -1133,6 +1255,57 @@ impl Console {
             self.live_waveform = Default::default();
         }
     }
+    fn program_tools(&mut self, ui: &mut Ui) -> egui::Response {
+        let mut open_regions = false;
+        let tools = ui.menu_button("Tools", |ui| {
+            ui.menu_button("Map sources", crate::atlas::credits);
+            if ui.button("Setup and status…").clicked() {
+                self.guide.open_status();
+                ui.close();
+            }
+            if ui.button("Station coverage…").clicked() {
+                open_regions = true;
+                ui.close();
+            }
+            if !self.capture_omits_private_sites() && ui.button("Review alert setup…").clicked() {
+                self.setup.open_personal_review();
+                ui.close();
+            }
+            if ui.button("Alert display and sound…").clicked() {
+                self.guide.open_alerts();
+                ui.close();
+            }
+            if ui.button("Startup layout…").clicked() {
+                self.setup.open();
+                ui.close();
+            }
+            if ui.button("Connection and alerts").clicked() {
+                self.system_visible = true;
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    self.backend.can_open_replay()
+                        && !self.requests.opening_session()
+                        && !self.requests.withholding_region_watch(),
+                    egui::Button::new("Open recording…"),
+                )
+                .clicked()
+            {
+                self.operator.open_recording = true;
+                ui.close();
+            }
+            if ui.button(crate::glyphs::KEYS).clicked() {
+                self.shortcuts_visible = true;
+                ui.close();
+            }
+            ui.checkbox(&mut self.operator.dark, "Night palette");
+        });
+        if open_regions {
+            self.regions.open(&self.backend, Some(&tools.response));
+        }
+        tools.response
+    }
     pub(super) fn command_strip(&mut self, ctx: &egui::Context, stale: bool) {
         egui::TopBottomPanel::top("workspace commands")
             .exact_height(36.)
@@ -1161,52 +1334,7 @@ impl Console {
                         self.inspector_visible = !self.inspector_visible;
                     }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        let mut open_regions = false;
-                        let tools = ui.menu_button("Tools", |ui| {
-                            ui.menu_button("Map sources", crate::atlas::credits);
-                            if ui.button("Setup and status…").clicked() {
-                                self.guide.open_status();
-                                ui.close();
-                            }
-                            if self.regions.available() && ui.button("Change region…").clicked() {
-                                open_regions = true;
-                                ui.close();
-                            }
-                            if !self.capture_omits_private_sites()
-                                && ui.button("Personal testing setup…").clicked()
-                            {
-                                self.setup.open_personal_review();
-                                ui.close();
-                            }
-                            if ui.button("Startup layout…").clicked() {
-                                self.setup.open();
-                                ui.close();
-                            }
-                            if ui.button("Connection and alerts").clicked() {
-                                self.system_visible = true;
-                                ui.close();
-                            }
-                            if ui
-                                .add_enabled(
-                                    self.backend.can_open_replay()
-                                        && !self.requests.opening_session()
-                                        && !self.requests.withholding_region_watch(),
-                                    egui::Button::new("Open recording…"),
-                                )
-                                .clicked()
-                            {
-                                self.operator.open_recording = true;
-                                ui.close();
-                            }
-                            if ui.button(crate::glyphs::KEYS).clicked() {
-                                self.shortcuts_visible = true;
-                                ui.close();
-                            }
-                            ui.checkbox(&mut self.operator.dark, "Night palette");
-                        });
-                        if open_regions {
-                            self.regions.open(&self.backend, Some(&tools.response));
-                        }
+                        self.program_tools(ui);
                         let mut text = self.watch_source();
                         if stale || !self.backend.connection.is_current() {
                             text.push_str(" · ");
@@ -1400,10 +1528,45 @@ impl Console {
         }
         summary
     }
+    pub(super) fn update_alert_sound(&mut self, ctx: &egui::Context, now: Instant) {
+        let decision = if self.sound.cue == crate::alert_sound::Cue::Off {
+            None
+        } else {
+            self.live_sound_decision(ctx, now, crate::client::now_timestamp().ok())
+        };
+        self.sound.observe(decision, ctx);
+    }
+
+    fn live_sound_decision(
+        &mut self,
+        ctx: &egui::Context,
+        now: Instant,
+        wall: Option<ProtocolTimestamp>,
+    ) -> Option<(eew_core::LifecycleDecisionId, Instant)> {
+        if self.backend.mode != Some(BackendMode::LiveShadow) {
+            return None;
+        }
+        let alert = self.alert_state(ctx, now, wall);
+        if !alert.is_active_site_alert() {
+            return None;
+        }
+        let CurrentSiteDecisionStatus::Active { record, .. } =
+            &self.projected.current_site_decision()?.status
+        else {
+            return None;
+        };
+        Some((
+            record.identity.decision_id,
+            now.checked_add(alert.repaint_after?)?,
+        ))
+    }
+
     fn watch_source(&self) -> String {
         if !self.backend.connection.is_current() {
-            return if self.setup.feed_startup().is_preparing()
-                && self.backend.mode != Some(BackendMode::LiveShadow)
+            return if self
+                .setup
+                .feed_startup()
+                .awaiting_live_snapshot(self.backend.mode)
             {
                 "Local map".to_owned()
             } else {
@@ -1561,24 +1724,35 @@ impl Console {
         let alert = self.alert_state(ctx, now, wall);
         let region = self.regions.chosen_region(&self.backend);
         let location = private.then(|| self.my_location()).flatten().map(|site| {
-            let inside = region.map(|(_, [west, south, east, north])| {
-                (west..=east).contains(&site.longitude_degrees)
-                    && (south..=north).contains(&site.latitude_degrees)
+            let inside = self.regions.current_extent(&self.backend).map(|bounds| {
+                eew_core::station_coverage::extent_contains(
+                    bounds,
+                    site.longitude_degrees,
+                    site.latitude_degrees,
+                )
             });
             (site.label.clone(), inside)
         });
         crate::setup_guide::Inputs {
             connected,
             mode: self.backend.mode,
-            region: region.map(|(label, _)| label.to_owned()),
+            region: self
+                .regions
+                .coverage_label()
+                .map(str::to_owned)
+                .or_else(|| region.map(|(label, _)| label.to_owned())),
             location,
-            // Only an active or below-threshold assessment has a running lease.
-            policy_active: alert.show_site_evidence && alert.repaint_after.is_some(),
+            coverage_summary: self.regions.coverage_summary(),
+            alert_readiness: alert.readiness,
+            alert_detail: alert.detail,
             feed_activity,
             on_top: false,
+            cue: self.sound.cue,
+            sound_problem: self.sound.problem(),
             feed: self
                 .regions
-                .chosen_id(&self.backend)
+                .coverage_feed()
+                .unwrap_or_else(|| self.regions.chosen_id(&self.backend))
                 .and_then(crate::feeds::for_region),
             live_wanted: false,
             feed_startup: self.setup.feed_startup(),
@@ -1635,6 +1809,8 @@ impl Console {
                 self.view = View::Watch;
                 self.operator.monitor_test = true;
             }
+            Action::SetSound(cue) => self.sound.select(cue),
+            Action::TestSound => self.sound.preview(ctx),
             Action::KeepOnTop(on) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if on {
                     egui::WindowLevel::AlwaysOnTop
@@ -1732,20 +1908,15 @@ impl Console {
                     .inner_margin(12)
                     .show(ui, |ui| {
                         ui.set_width((bounds.width() - 26.).max(130.));
-                        egui::ScrollArea::vertical()
-                            .id_salt("location body")
-                            .max_height((bounds.height() - 26.).max(30.))
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                action = self.location.show(
-                                    ui,
-                                    gazetteer,
-                                    extent,
-                                    current.as_ref(),
-                                    status,
-                                    busy,
-                                );
-                            });
+                        ui.set_max_height((bounds.height() - 26.).max(50.));
+                        action = self.location.show(
+                            ui,
+                            gazetteer,
+                            extent,
+                            current.as_ref(),
+                            status,
+                            busy,
+                        );
                     });
             });
         let Some(action) = action else {
@@ -1884,6 +2055,8 @@ impl Console {
             && !self.operator.details
             && self.has_scalar_data()
             && (self.operator.intensity || self.projected.map_field_info(self.measure).is_some())
+            && (!self.projected.map_prefers_direct()
+                || self.projected.direct_field_perceptible(self.measure))
         {
             let (corner, offset) = if viewport.width() > 850. {
                 (Align2::RIGHT_BOTTOM, vec2(-12., -12.))
@@ -1922,46 +2095,69 @@ impl Console {
                 .fixed_pos(pos)
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.set_width(maxw - 14.);
-                        egui::ScrollArea::vertical()
-                            .max_height(room.max(80.))
-                            .show(ui, |ui| {
-                                if ui.button("Setup and status…").clicked() {
-                                    self.operator.details = false;
-                                    self.guide.open_status();
-                                }
-                                if facts.action {
-                                    if let Some(basis) = &facts.timing_basis {
-                                        theme::stacked_field(ui, "Arrival estimate", basis);
-                                    }
-                                    if let Some(source) = &facts.source {
-                                        theme::stacked_field(ui, "Source", source);
-                                    }
-                                }
-                                if self.setup.current().profile == crate::setup::Profile::Personal {
-                                    self.personal_monitor_details(ui, &alert);
-                                    ui.separator();
-                                    egui::CollapsingHeader::new("Workspaces and map layers")
-                                        .id_salt("optional watch tools")
-                                        .show(ui, |ui| self.watch_tools(ui));
-                                } else {
-                                    self.watch_tools(ui);
-                                }
-                                ui.separator();
-                                if self.regions.available() {
-                                    let button = ui.button("Change region…");
-                                    if button.clicked() {
-                                        self.regions.open(&self.backend, Some(&button));
-                                    }
-                                }
-                                if ui.button("Startup layout…").clicked() {
-                                    self.operator.dismiss();
-                                    self.setup.open();
-                                }
+                        ui.set_width((viewport.width() - 55.).clamp(225., 610.));
+                        ui.set_max_height(room.max(60.));
+                        let has_evidence = alert.show_site_evidence;
+                        let tabs = if has_evidence {
+                            ["Evidence", "Monitor", "Map", "Workspaces"]
+                        } else {
+                            ["Monitor", "Evidence", "Map", "Workspaces"]
+                        };
+                        let selected = theme::tabs(
+                            ui,
+                            if has_evidence {
+                                "watch evidence tabs"
+                            } else {
+                                "watch monitor tabs"
+                            },
+                            &tabs,
+                        );
+                        match tabs[selected] {
+                            "Monitor" => {
+                                self.personal_monitor_details(ui, &alert);
                                 if let Some(message) = self.setup.notice() {
                                     ui.small(message);
                                 }
-                            });
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("Setup and status…").clicked() {
+                                        self.operator.details = false;
+                                        self.guide.open_status();
+                                    }
+                                    if ui.button("Startup layout…").clicked() {
+                                        self.operator.dismiss();
+                                        self.setup.open();
+                                    }
+                                });
+                            }
+                            "Evidence" => {
+                                if alert.show_site_evidence {
+                                    self.site_decision_details(ui);
+                                } else {
+                                    ui.label(alert.detail.as_ref());
+                                }
+                                if ui.button("Alerts workspace").clicked() {
+                                    self.view = View::Alerts;
+                                    self.operator.dismiss();
+                                }
+                            }
+                            "Map" => {
+                                self.watch_layers(ui);
+                                ui.checkbox(&mut self.operator.dark, "Night palette");
+                                let button = ui.button("Station coverage…");
+                                if button.clicked() {
+                                    self.operator.details = false;
+                                    self.regions.open(&self.backend, Some(&button));
+                                }
+                                ui.menu_button("Map sources", crate::atlas::credits);
+                            }
+                            _ => {
+                                let before = self.view;
+                                views::destinations(ui, &mut self.view);
+                                if self.view != before {
+                                    self.operator.dismiss();
+                                }
+                            }
+                        }
                     });
                 });
             if !self.regions.is_open()
@@ -2000,41 +2196,13 @@ impl Console {
             }
         });
         ui.separator();
-        ui.strong("Alert monitor");
+        ui.strong("Monitoring details");
         crate::setup::service_facts(
             ui,
             mode(self.backend.mode),
             self.backend.connection.description(),
         );
-        if alert.show_site_evidence {
-            self.site_decision_details(ui);
-        }
-        if !self.projected.decision_views().is_empty() {
-            egui::CollapsingHeader::new("Recorded decision details").show(ui, |ui| {
-                views::decision_details(ui, &self.projected, None);
-            });
-        }
-        for alert in &self.presentations {
-            ui.push_id(&alert.id, |ui| {
-                ui.separator();
-                ui.strong(&alert.headline);
-                ui.small(format!(
-                    "{} · revision {} · {}",
-                    alert.level.label(),
-                    alert.revision.get(),
-                    alert.producer.component
-                ));
-                if alert.feed_stale {
-                    ui.weak("Last observed");
-                }
-                if self.alerts.is_acknowledged(&alert.id) {
-                    ui.weak("Acknowledged on this device");
-                } else if ui.small_button("Acknowledge on this device").clicked() {
-                    self.alerts.acknowledge(&alert.id);
-                }
-            });
-        }
-        if ui.button("Personal testing setup…").clicked() {
+        if ui.button("Review alert setup…").clicked() {
             self.operator.dismiss();
             self.setup.open_personal_review();
         }
@@ -2075,14 +2243,14 @@ impl Console {
         };
         ui.separator();
         ui.strong("Selected site evidence");
-        theme::stacked_field(
+        detail_field(
             ui,
             "Monitored site",
             &format!("{} · revision {}", site.payload.label, view.site_revision),
         );
-        theme::stacked_field(ui, "Observed-motion policy", &view.profile_id);
+        detail_field(ui, "Observed-motion policy", &view.profile_id);
         if let Some(record) = record {
-            theme::stacked_field(
+            detail_field(
                 ui,
                 "Decision sequence and revision",
                 &format!(
@@ -2091,14 +2259,14 @@ impl Console {
                 ),
             );
         }
-        theme::stacked_field(ui, "Committed cut SHA-256", &cut.to_hex());
+        detail_field(ui, "Committed cut SHA-256", &cut.to_hex());
         if let Some((parent, expiry)) = motion {
-            theme::stacked_field(
+            detail_field(
                 ui,
                 "Original motion field",
                 &format!("{} · revision {}", parent.product_id, parent.revision),
             );
-            theme::stacked_field(ui, "Recorded validity limit UTC (ns)", &expiry.to_string());
+            detail_field(ui, "Recorded validity limit UTC (ns)", &expiry.to_string());
             if let Some((field, measure)) = field_ui::Selection::from_watch(&self.projected, parent)
             {
                 if let CurrentSiteDecisionStatus::EvaluatedBelowThreshold {
@@ -2107,12 +2275,12 @@ impl Console {
                     ..
                 } = &view.status
                 {
-                    theme::stacked_field(
+                    detail_field(
                         ui,
                         &format!("Evaluated site {}", measure.label()),
                         &format!("{score:.6e} {}", measure.units()),
                     );
-                    theme::stacked_field(
+                    detail_field(
                         ui,
                         &format!("{} issue threshold", measure.label()),
                         &format!("{issue_score:.6e} {}", measure.units()),
@@ -2126,43 +2294,15 @@ impl Console {
         }
     }
 
-    fn watch_tools(&mut self, ui: &mut Ui) {
-        ui.strong("Workspaces");
-        let before = self.view;
-        views::destinations(ui, &mut self.view);
-        if before != self.view {
-            self.operator.details = false;
-            self.operator.station = None;
-        }
-        ui.separator();
-        if let Some(reason) = journal_status(&self.projected) {
-            theme::chip(ui, reason, theme::Tone::Warn);
-        }
-        ui.strong("Watch map");
-        egui::CollapsingHeader::new("Map sources").show(ui, crate::atlas::credits);
+    fn watch_layers(&mut self, ui: &mut Ui) {
         ui.checkbox(&mut self.operator.watch_stations, "Stations and traces");
         ui.checkbox(
             &mut self.operator.watch_science,
             "Published event and shaking layers",
         );
-        ui.checkbox(&mut self.operator.dark, "Night palette");
         if self.operator.watch_science && self.has_scalar_data() {
             self.choose_measure(ui);
             self.field_key(ui);
-        }
-        if ui
-            .add_enabled(
-                self.backend.can_open_replay() && !self.requests.opening_session(),
-                egui::Button::new("Open recording…"),
-            )
-            .clicked()
-        {
-            self.operator.open_recording = true;
-            self.operator.details = false;
-        }
-        if ui.button("Connection and alerts").clicked() {
-            self.system_visible = true;
-            self.operator.details = false;
         }
     }
 
@@ -2359,16 +2499,29 @@ impl Console {
                 paint::paint_context_labels(&p, context.labels());
             }
         }
-        let show_science = !watch || self.operator.watch_science;
-        let show_stations = if watch {
-            self.operator.watch_stations
-        } else {
-            self.layers.is_on(Layer::Stations)
-        };
+        // The launcher keeps the offline service alive during preparation. Its
+        // authored stations and fields do not belong on a map labelled Local map.
+        let source_visible = !self
+            .setup
+            .feed_startup()
+            .awaiting_live_snapshot(self.backend.mode);
+        let show_science = source_visible && (!watch || self.operator.watch_science);
+        let show_stations = source_visible
+            && if watch {
+                self.operator.watch_stations
+            } else {
+                self.layers.is_on(Layer::Stations)
+            };
         let mut layers = self.layers;
         layers.set(Layer::Stations, false);
         layers.set(Layer::Source, false);
-        if self.operator.intensity {
+        // Map + alert shows a direct-motion field only once it reaches
+        // shaking a person could feel; quiet-time station noise stays off it.
+        if self.operator.intensity
+            || (watch
+                && self.projected.map_prefers_direct()
+                && !self.projected.direct_field_perceptible(self.measure))
+        {
             layers.set(Layer::Field, false);
         }
         // Map + alert always marks a saved location, even with the optional
@@ -2420,7 +2573,7 @@ impl Console {
         }
         if let Some(sc) = &scientific {
             paint::paint_scene(&p, sc.marks());
-            if self.layers.is_on(Layer::Source) {
+            if show_science && self.layers.is_on(Layer::Source) {
                 let sources = self
                     .projected
                     .source_revisions()
@@ -2486,7 +2639,8 @@ impl Console {
                     }
                 }
             }
-            if self.layers.is_on(Layer::Source)
+            if show_science
+                && self.layers.is_on(Layer::Source)
                 && let Some((authority, point)) = self.projected.catalogue_map_origin()
             {
                 reserved.extend(paint::catalogue_origin(
@@ -2498,7 +2652,9 @@ impl Console {
             if show_stations && let Some(review) = self.projected.jma_bulletin() {
                 review.paint(&p, tx, Some(&self.selected_jma_station));
             }
-            if let (Some(id), Some(point)) = (&self.selected_field, &self.field_pinned) {
+            if show_science
+                && let (Some(id), Some(point)) = (&self.selected_field, &self.field_pinned)
+            {
                 let mut held = eew_viz::raster::Scene::new(
                     sc.marks().width(),
                     sc.marks().height(),
@@ -2841,6 +2997,78 @@ mod tests {
     }
 
     #[test]
+    fn waiting_for_the_first_result_is_monitoring_only_with_fresh_bound_inputs() {
+        let receipt = Duration::from_secs(2);
+        let activity = FeedActivity::Receiving {
+            stations: 3,
+            configured: 4,
+            refresh_after: receipt,
+        };
+        let publication = crate::client::SitePublicationTime {
+            monotonic_nanos: 100,
+            utc_nanos: 100,
+            writer_age: Duration::from_millis(100),
+        };
+        let first = waiting_for_site_alert(
+            activity,
+            true,
+            Some(publication),
+            UnavailableReason::AwaitingDecision,
+        );
+        assert_eq!(first.title, "No shaking alert");
+        assert!(first.detail.starts_with("Monitoring for shaking"));
+        assert_eq!(first.readiness, AlertReadiness::Monitoring);
+        assert_eq!(
+            first.repaint_after,
+            Some(current::PUBLICATION_TIMEOUT - publication.writer_age)
+        );
+        assert!(!first.show_site_evidence && first.level.is_none());
+
+        let limited = waiting_for_site_alert(
+            activity,
+            true,
+            Some(publication),
+            UnavailableReason::ParentUnavailable,
+        );
+        assert_eq!(limited.title, "Waiting for usable shaking data");
+        assert_eq!(limited.readiness, AlertReadiness::WaitingForMeasurements);
+        assert!(!limited.show_site_evidence && limited.level.is_none());
+
+        let stale =
+            waiting_for_site_alert(activity, true, None, UnavailableReason::ParentUnavailable);
+        assert!(
+            stale
+                .detail
+                .contains("last assessment lacked usable shaking")
+        );
+        assert_eq!(stale.readiness, AlertReadiness::Unavailable);
+        assert_eq!(stale.repaint_after, Some(receipt));
+
+        for (activity, selected, publication) in [
+            (FeedActivity::Delayed, true, Some(publication)),
+            (activity, false, Some(publication)),
+            (activity, true, None),
+            (
+                activity,
+                true,
+                Some(crate::client::SitePublicationTime {
+                    writer_age: current::PUBLICATION_TIMEOUT,
+                    ..publication
+                }),
+            ),
+        ] {
+            let unknown = waiting_for_site_alert(
+                activity,
+                selected,
+                publication,
+                UnavailableReason::AwaitingDecision,
+            );
+            assert_eq!(unknown.readiness, AlertReadiness::Unavailable);
+            assert_ne!(unknown.title, "No shaking alert");
+        }
+    }
+
+    #[test]
     fn saved_location_badge_has_contrast_and_clear_space_in_both_palettes()
     -> Result<(), Box<dyn std::error::Error>> {
         use eew_viz::color::{Rgb, contrast_ratio};
@@ -2908,13 +3136,12 @@ mod tests {
         let now = backend.publication_received_at;
         let time = WatchTime { now, site: None };
         let card = summary(&backend, &projected, &[], None, false, None, time);
-        assert_eq!(card.title, "Recorded decision · Active");
+        assert_eq!(card.title, "Recorded alert · Active");
         assert_eq!(
             card.detail,
             format!(
-                "Revision {} · current alert status unknown · recorded expiry {} ns",
-                record.identity.revision,
-                record.expires_at_monotonic.nanos()
+                "Revision {} · Current alert status is unknown.",
+                record.identity.revision
             )
         );
         assert!(card.level.is_none());
@@ -2985,12 +3212,12 @@ mod tests {
                 None,
                 WatchTime { now, site: None },
             );
-            assert_eq!(card.title, format!("Recorded decision · {state}"));
+            assert_eq!(card.title, format!("Recorded alert · {state}"));
             assert!(card.level.is_none());
             let text = watch_card_text(root.path(), backend.clone(), None, Duration::ZERO);
             assert!(text.contains(&*card.title), "{text}");
             assert!(
-                text.contains("Revision 2 · current alert status unknown"),
+                text.contains("Revision 2 · Current alert status is unknown"),
                 "{text}"
             );
             assert!(text.contains("Details"), "{text}");
@@ -3196,6 +3423,98 @@ mod tests {
     }
 
     #[test]
+    fn map_program_menu_reveals_at_the_top_center_and_reaches_the_full_tools_menu()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let (ctx, mut console, start, _) = watch_card_fixture(
+            root.path(),
+            BackendView::default(),
+            None,
+            Duration::ZERO,
+            false,
+        );
+        console.setup.close();
+        console.guide.close();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800., 560.));
+        for view in [View::Watch, View::Map] {
+            console.view = view;
+            let mut time = if view == View::Watch { 0_u32 } else { 100_u32 };
+            let mut draw = |console: &mut Console, events: Vec<egui::Event>| {
+                time += 1;
+                let elapsed = Duration::from_millis(u64::from(time) * 25);
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(elapsed.as_secs_f64()),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        console.map_program_menu(ctx, start + elapsed);
+                    },
+                )
+            };
+            let _frame = draw(&mut console, vec![egui::Event::PointerMoved(pos2(10., 4.))]);
+            let _frame = draw(
+                &mut console,
+                vec![egui::Event::PointerMoved(pos2(400., 4.))],
+            );
+            let mut frames = Vec::new();
+            for _ in 0..10 {
+                frames.push(draw(&mut console, Vec::new()));
+            }
+            let bar = console
+                .operator
+                .map_menu
+                .bar
+                .ok_or("missing top-center menu")?;
+            assert!(
+                (bar.center().x - screen.center().x).abs() <= 2.
+                    && bar.top() < 10.
+                    && bar.width() < 320.
+                    && bar.height() < 46.,
+                "{bar:?}"
+            );
+            let button = frames
+                .into_iter()
+                .filter_map(|frame| frame.platform_output.accesskit_update)
+                .flat_map(|tree| tree.nodes)
+                .find(|(_, node)| node.label() == Some("Tools"))
+                .map(|(id, _)| id)
+                .ok_or("Tools accessibility button")?;
+            let event = egui::Event::AccessKitActionRequest(accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target: button,
+                data: None,
+            });
+            let mut result = vec![draw(&mut console, vec![event])];
+            result.push(draw(&mut console, vec![]));
+            let labels: Vec<_> = result
+                .into_iter()
+                .filter_map(|frame| frame.platform_output.accesskit_update)
+                .flat_map(|tree| tree.nodes)
+                .filter_map(|(_, node)| node.label().map(str::to_owned))
+                .collect();
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label == "Alert display and sound…"),
+                "{labels:?}"
+            );
+            egui::Popup::close_all(&ctx);
+            let _frame = draw(
+                &mut console,
+                vec![egui::Event::PointerMoved(pos2(15., 400.))],
+            );
+            for _ in 0..21 {
+                let _frame = draw(&mut console, vec![]);
+            }
+            assert!(console.operator.map_menu.bar.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn pinned_raw_map_popup_opens_only_exact_archive_motion()
     -> Result<(), Box<dyn std::error::Error>> {
         const ACTION: &str = "Inspect original motion";
@@ -3390,7 +3709,7 @@ mod tests {
         let awaiting = watch_card_text(root.path(), live(&input)?, None, Duration::ZERO);
         assert!(awaiting.contains("Waiting for station data"), "{awaiting}");
         assert!(
-            awaiting.contains("waiting for current waveform data"),
+            awaiting.contains("waiting for fresh readings"),
             "{awaiting}"
         );
         input.stations.delivering = 1;
@@ -3415,14 +3734,20 @@ mod tests {
             None,
             Duration::ZERO,
         );
-        assert!(archived.contains("Policy unavailable"), "{archived}");
         assert!(
-            archived.contains("No recorded site policy preview"),
+            archived.contains("Shaking alerts unavailable"),
+            "{archived}"
+        );
+        assert!(
+            archived.contains("This recording has no site alert assessment."),
             "{archived}"
         );
         for text in [&awaiting, &unverified, &archived] {
             assert!(!text.contains("No active alert"), "{text}");
-            assert!(!text.contains("Site evaluated below threshold"), "{text}");
+            assert!(
+                !text.contains("Shaking below alert level in replay"),
+                "{text}"
+            );
         }
         Ok(())
     }
@@ -3648,11 +3973,11 @@ mod tests {
             Duration::ZERO,
         );
         assert!(
-            current.contains("Site evaluated below threshold"),
+            current.contains("Shaking below alert level in replay"),
             "{current}"
         );
         assert!(
-            current.contains("Selected site · recorded policy preview"),
+            current.contains("The recorded assessment for this location is below the alert level."),
             "{current}"
         );
         let mut expired = backend.clone();
@@ -3665,12 +3990,14 @@ mod tests {
         expired.products = expired_products.into();
         let expired = watch_card_text(root.path(), expired, Some(&selected), Duration::ZERO);
         assert!(
-            expired.contains("No below-threshold result for the selected site"),
+            expired.contains(
+                "There is no below-alert-level assessment for this location in the recording."
+            ),
             "{expired}"
         );
         let unselected = watch_card_text(root.path(), backend.clone(), None, Duration::ZERO);
         assert!(
-            unselected.contains("No active monitored site selected"),
+            unselected.contains("Select a location to see its recorded shaking assessment."),
             "{unselected}"
         );
         let mut stalled = backend.clone();
@@ -3683,11 +4010,14 @@ mod tests {
         backend.clock = None;
         let incoherent = watch_card_text(root.path(), backend, Some(&selected), Duration::ZERO);
         assert!(
-            incoherent.contains("Policy preview is outside the current replay cut"),
+            incoherent.contains("The alert assessment is from a different point in the recording."),
             "{incoherent}"
         );
         for text in [&expired, &unselected, &stalled, &incoherent] {
-            assert!(!text.contains("Site evaluated below threshold"), "{text}");
+            assert!(
+                !text.contains("Shaking below alert level in replay"),
+                "{text}"
+            );
         }
         Ok(())
     }
@@ -3699,13 +4029,13 @@ mod tests {
         let root = tempfile::tempdir()?;
         let (backend, _, selected) = retained_watch_policy_cut("EEW_WATCH_ACTIVE_SITE_INPUT")?;
         let current = watch_card_text(root.path(), backend, Some(&selected), Duration::ZERO);
-        assert!(current.contains("Policy unavailable"), "{current}");
+        assert!(current.contains("Shaking alerts unavailable"), "{current}");
         assert!(
-            current.contains("Active record for the selected site"),
+            current.contains("An alert was active for this location in the recording."),
             "{current}"
         );
         assert!(
-            !current.contains("Site evaluated below threshold"),
+            !current.contains("Shaking below alert level in replay"),
             "{current}"
         );
         Ok(())
@@ -3805,15 +4135,15 @@ mod tests {
                 1_500_000_000,
                 600_000_000
             ),
-            Err("Site decision lease elapsed")
+            Err("The last shaking assessment has expired.")
         );
         assert_eq!(
             at(&backend, Some(reference), 1_500_000_000, 600_000_000),
-            Err("Site decision clock unavailable")
+            Err("ShakeMon could not verify the alert timing.")
         );
         assert_eq!(
             at(&backend, None, 1_500_000_000, 600_000_000),
-            Err("Site decision clock unavailable")
+            Err("ShakeMon could not verify the alert timing.")
         );
 
         // UTC still looks fresh after a backwards wall step inside transit.
@@ -3825,12 +4155,12 @@ mod tests {
         );
         assert_eq!(
             at(&backend, fresh_wall, 1_400_000_000, 600_000_000),
-            Err("Site decision lease elapsed")
+            Err("The last shaking assessment has expired.")
         );
         backend.publication_received_at = start + Duration::from_millis(1_200);
         assert_eq!(
             at(&backend, fresh_wall, 3_500_000_000, 4_000_000_000),
-            Err("Waiting for a current site decision publication")
+            Err("Waiting for a current update from the alert service.")
         );
         Ok(())
     }
@@ -3878,6 +4208,66 @@ mod tests {
             .preserve(next_cut, Some(wall), Some(time(30, wall)))
             .ok_or("a genuinely new cut")?;
         assert!(next.utc_nanos < expiry);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires retained current and terminal local site decisions"]
+    fn sound_follows_the_same_selected_site_and_original_lease_in_every_workspace()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let fixture = std::path::PathBuf::from(std::env::var("EEW_WATCH_LIVE_SITE_INPUT")?);
+        let live = retained_live_site_cut(&fixture.join("monitor-issue.json"))?;
+        let projected = Projected::from_envelopes(&live.products);
+        let issue = projected.current_site_decision().ok_or("admitted issue")?;
+        let CurrentSiteDecisionStatus::Active { record, .. } = &issue.status else {
+            return Err("active issue required".into());
+        };
+        let (ctx, mut console, now, wall) = watch_card_fixture(
+            root.path(),
+            live.clone(),
+            Some(&issue.site_id),
+            Duration::ZERO,
+            false,
+        );
+        for view in View::all() {
+            console.view = view;
+            assert_eq!(
+                console.live_sound_decision(&ctx, now, wall).map(|v| v.0),
+                Some(record.identity.decision_id)
+            );
+        }
+        assert!(
+            console
+                .live_sound_decision(&ctx, now + Duration::from_secs(20), wall)
+                .is_none()
+        );
+        for mode in [BackendMode::ArchiveReplay, BackendMode::OfflineDemo] {
+            let (ctx, mut console, now, wall) = watch_card_fixture(
+                root.path(),
+                BackendView {
+                    mode: Some(mode),
+                    ..live.clone()
+                },
+                Some(&issue.site_id),
+                Duration::ZERO,
+                false,
+            );
+            console.operator.monitor_test = true;
+            assert!(console.live_sound_decision(&ctx, now, wall).is_none());
+        }
+        let disconnected = BackendView {
+            connection: Connection::CatchingUp,
+            ..live
+        };
+        let (ctx, mut console, now, wall) = watch_card_fixture(
+            root.path(),
+            disconnected,
+            Some(&issue.site_id),
+            Duration::ZERO,
+            false,
+        );
+        assert!(console.live_sound_decision(&ctx, now, wall).is_none());
         Ok(())
     }
 
@@ -3996,7 +4386,7 @@ mod tests {
 
         let initial_view = watch_card_text(root.path(), load("initial")?, None, Duration::ZERO);
         assert!(
-            initial_view.contains("Waiting for station data"),
+            initial_view.contains("Connecting to station feed"),
             "{initial_view}"
         );
 
@@ -4181,7 +4571,10 @@ mod tests {
         let _frame = ctx.run(egui::RawInput::default(), |ctx| {
             let alert = console.alert_state(ctx, now, wall);
             assert_eq!(alert.title, "Alert status unavailable");
-            assert_eq!(alert.detail, "Select the monitored site for this policy");
+            assert_eq!(
+                alert.detail,
+                "Select the location this alert service is monitoring."
+            );
             console.refresh_watch_field(ctx, now, wall);
         });
         assert!(console.field_pinned.is_none());
@@ -4251,7 +4644,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         assert!(
-            after_silence.contains("original Watch decision evidence is no longer current"),
+            after_silence.contains("assessment is out of date"),
             "{after_silence}"
         );
         assert!(manual_field.resolve(&console.projected).is_some());
@@ -4271,20 +4664,27 @@ mod tests {
             Duration::ZERO,
             false,
         );
-        assert!(console.setup_inputs(&ctx, now, wall).policy_active);
+        assert_eq!(
+            console.setup_inputs(&ctx, now, wall).alert_readiness,
+            AlertReadiness::Active
+        );
         let wrong = OpaqueId::new("other site", "site.other")?;
         console
             .site_ui
             .select_for_capture(&console.projected, wrong.as_str(), "", false);
         // Clearing the selection on this original (unmarked) cut cannot bind the saved place.
-        assert!(!console.setup_inputs(&ctx, now, wall).policy_active);
+        assert_eq!(
+            console.setup_inputs(&ctx, now, wall).alert_readiness,
+            AlertReadiness::Unavailable
+        );
         console
             .site_ui
             .select_for_capture(&console.projected, site.as_str(), "", false);
-        assert!(
-            !console
+        assert_eq!(
+            console
                 .setup_inputs(&ctx, now + current::PUBLICATION_TIMEOUT, wall)
-                .policy_active
+                .alert_readiness,
+            AlertReadiness::Unavailable
         );
 
         let current = update
@@ -4298,7 +4698,10 @@ mod tests {
                 .ok_or("update had already expired")?,
         );
         let elapsed = watch_card_text(root.path(), update.clone(), Some(&site), expiry);
-        assert!(elapsed.contains("Site decision lease elapsed"), "{elapsed}");
+        assert!(
+            elapsed.contains("The last shaking assessment has expired."),
+            "{elapsed}"
+        );
         assert!(expiry > current::PUBLICATION_TIMEOUT);
         let stalled = watch_card_text(
             root.path(),
@@ -4307,7 +4710,7 @@ mod tests {
             current::PUBLICATION_TIMEOUT,
         );
         assert!(
-            stalled.contains("Waiting for a current site decision publication"),
+            stalled.contains("Waiting for a current update from the alert service."),
             "{stalled}"
         );
         assert!(!stalled.contains("Shaking alert."), "{stalled}");
@@ -4324,7 +4727,7 @@ mod tests {
         );
         let unselected = watch_card_text(root.path(), update.clone(), None, Duration::ZERO);
         assert!(
-            unselected.contains("Select the monitored site"),
+            unselected.contains("Select the location this alert service is monitoring"),
             "{unselected}"
         );
         let unselected_details =
@@ -4343,7 +4746,7 @@ mod tests {
             .into();
         let unbound = watch_card_text(root.path(), missing_parent, Some(&site), Duration::ZERO);
         assert!(
-            unbound.contains("Site decision evidence unavailable"),
+            unbound.contains("ShakeMon could not verify the latest alert data."),
             "{unbound}"
         );
         let mut changed_parent = update.clone();
@@ -4366,7 +4769,7 @@ mod tests {
         changed_parent.products = products.into();
         let altered = watch_card_text(root.path(), changed_parent, Some(&site), Duration::ZERO);
         assert!(
-            altered.contains("Site decision evidence unavailable"),
+            altered.contains("ShakeMon could not verify the latest alert data."),
             "{altered}"
         );
 
@@ -4383,7 +4786,7 @@ mod tests {
         changed_site.products = products.into();
         let rerouted = watch_card_text(root.path(), changed_site, Some(&site), Duration::ZERO);
         assert!(
-            rerouted.contains("Site decision evidence unavailable"),
+            rerouted.contains("ShakeMon could not verify the latest alert data."),
             "{rerouted}"
         );
 
@@ -4392,7 +4795,7 @@ mod tests {
         let missing_clock =
             watch_card_text(root.path(), clock_unknown, Some(&site), Duration::ZERO);
         assert!(
-            missing_clock.contains("Site decision clock unavailable"),
+            missing_clock.contains("ShakeMon could not verify the alert timing."),
             "{missing_clock}"
         );
 
@@ -4402,7 +4805,7 @@ mod tests {
         recovery.qualification = Some(eew_backend::site::STORAGE_RECOVERY_QUALIFICATION.to_owned());
         let uncertain = watch_card_text(root.path(), recovery, Some(&site), Duration::ZERO);
         assert!(
-            uncertain.contains("Monitored-site storage outcome is uncertain"),
+            uncertain.contains("ShakeMon could not verify the saved monitoring location."),
             "{uncertain}"
         );
 
@@ -4412,7 +4815,7 @@ mod tests {
         };
         let offline = watch_card_text(root.path(), disconnected, Some(&site), Duration::ZERO);
         assert!(
-            offline.contains("Waiting for current backend state"),
+            offline.contains("Waiting to connect to the ShakeMon service."),
             "{offline}"
         );
         for unavailable in [
@@ -4445,7 +4848,7 @@ mod tests {
             }
             original = Some(record.clone());
             let card = watch_card_readback(root.path(), backend, Some(&site), Duration::ZERO, true);
-            let state = format!("Site decision · {:?}", record.state);
+            let state = format!("Last shaking alert · {:?}", record.state);
             assert!(card.contains(&state), "{card}");
             assert!(!card.contains("Shaking alert."), "{card}");
             assert!(!card.contains("Inspect original motion field"), "{card}");
@@ -4474,8 +4877,11 @@ mod tests {
         };
         let site = Some(&view.site_id);
         let text = watch_card_text(root.path(), backend.clone(), site, Duration::ZERO);
-        assert!(text.contains("Site evaluated below threshold"), "{text}");
-        assert!(text.contains("Selected site · observed motion"), "{text}");
+        assert!(text.contains("No shaking alert"), "{text}");
+        assert!(
+            text.contains("Recent measurements near you are below the alert level."),
+            "{text}"
+        );
         let details = watch_card_readback(root.path(), backend.clone(), site, Duration::ZERO, true);
         let (_, measure) =
             field_ui::Selection::from_watch(&projected, parent).ok_or("original motion measure")?;
@@ -4498,13 +4904,10 @@ mod tests {
             current::PUBLICATION_TIMEOUT,
         );
         assert!(
-            silent.contains("Waiting for a current site decision publication"),
+            silent.contains("Waiting for a current update from the alert service."),
             "{silent}"
         );
-        assert!(
-            !silent.contains("Site evaluated below threshold"),
-            "{silent}"
-        );
+        assert!(!silent.contains("No shaking alert"), "{silent}");
         assert!(!text.contains("Shaking alert."), "{text}");
         let expiry = Duration::from_nanos(
             valid_until_monotonic
@@ -4518,10 +4921,13 @@ mod tests {
                 .ok_or("quiet cut had expired before publication")?,
         );
         let expired = watch_card_text(root.path(), backend.clone(), site, expiry);
-        assert!(expired.contains("Site decision lease elapsed"), "{expired}");
+        assert!(
+            expired.contains("The last shaking assessment has expired."),
+            "{expired}"
+        );
         let unselected = watch_card_text(root.path(), backend.clone(), None, Duration::ZERO);
         assert!(
-            unselected.contains("Select the monitored site"),
+            unselected.contains("Select the location this alert service is monitoring"),
             "{unselected}"
         );
         let mut missing_parent = backend.clone();
@@ -4534,14 +4940,11 @@ mod tests {
             .into();
         let unbound = watch_card_text(root.path(), missing_parent, site, Duration::ZERO);
         assert!(
-            unbound.contains("Site decision evidence unavailable"),
+            unbound.contains("ShakeMon could not verify the latest alert data."),
             "{unbound}"
         );
         for unavailable in [&expired, &unselected, &unbound] {
-            assert!(
-                !unavailable.contains("Site evaluated below threshold"),
-                "{unavailable}"
-            );
+            assert!(!unavailable.contains("No shaking alert"), "{unavailable}");
         }
         Ok(())
     }

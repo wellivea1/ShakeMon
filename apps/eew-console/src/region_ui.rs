@@ -1,18 +1,26 @@
-//! Select a staged recording and remember only a confirmed backend transition.
+//! Edit station subscriptions and optionally open a separately verified recording.
 use crate::{
-    brand, client::BackendView, regions::RegionCatalog, requests::UiRequests, setup, theme,
+    atlas::Atlas,
+    client::BackendView,
+    coverage_ui::{Action, Editor},
+    regions::RegionCatalog,
+    requests::UiRequests,
+    setup,
 };
+use eew_core::station_coverage::{CoveragePreset, StationCoverage};
 use eew_protocol::Sha256Hex;
-use eew_viz::tokens::{neutral, status};
-use egui::{Align, Color32, Context, Key, Layout, Modifiers, Rect, Sense, vec2};
+#[cfg(test)]
+use egui::vec2;
+use egui::{Context, Rect};
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 pub(super) struct RegionUi {
     catalog: Option<RegionCatalog>,
+    editor: Editor,
+    applied: Option<StationCoverage>,
     preference_path: Option<PathBuf>,
     open: bool,
-    focus: bool,
     selected: usize,
     /// The region saved as the user's choice, which outlives its replay.
     saved: Option<usize>,
@@ -32,8 +40,24 @@ impl RegionUi {
             .iter()
             .enumerate()
             .filter(|(_, value)| *value == "--bundled-regions");
+        let coverage_file = preference_path
+            .as_ref()
+            .map(|p| p.with_file_name("station-coverage.json"));
+        let (applied, error) = match coverage_file.as_deref().map(StationCoverage::load) {
+            Some(Ok(plan)) => (plan, None),
+            Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => (
+                None,
+                Some("Could not read saved station coverage.".to_owned()),
+            ),
+            _ => (None, None),
+        };
         let Some((index, _)) = matches.next() else {
-            return Self::default();
+            return Self {
+                applied,
+                error,
+                preference_path,
+                ..Self::default()
+            };
         };
         let supplied = args
             .get(index + 1..=index + 2)
@@ -54,11 +78,12 @@ impl RegionUi {
                     saved.and_then(|id| catalog.regions.iter().position(|region| region.id == id));
                 Self {
                     catalog: Some(catalog),
+                    applied,
+                    error,
                     preference_path,
                     selected: selected.unwrap_or(0),
                     saved: selected,
                     open: false,
-                    focus: true,
                     restore_replay: begin_on_startup,
                     ..Self::default()
                 }
@@ -66,15 +91,36 @@ impl RegionUi {
             Err(error) => Self {
                 open: begin_on_startup,
                 error: Some(error),
+                applied,
+                preference_path,
                 ..Self::default()
             },
         }
     }
 
-    pub(super) fn available(&self) -> bool {
-        self.catalog.is_some() || self.error.is_some()
+    pub(super) fn coverage_summary(&self) -> Option<String> {
+        self.applied
+            .as_ref()
+            .map(crate::coverage_ui::selection_summary)
     }
 
+    pub(super) fn coverage_label(&self) -> Option<&'static str> {
+        self.applied
+            .as_ref()
+            .map(|plan| plan.preset.map_or("Custom coverage", CoveragePreset::label))
+    }
+
+    pub(super) fn coverage_feed(&self) -> Option<Option<&'static str>> {
+        self.applied.as_ref().map(|plan| {
+            if plan.installed_stations().next().is_some() {
+                Some("southern-california")
+            } else if plan.preset == Some(CoveragePreset::MetropolitanFrance) {
+                Some("metropolitan-france")
+            } else {
+                None
+            }
+        })
+    }
     pub(super) fn is_open(&self) -> bool {
         self.open
     }
@@ -128,8 +174,10 @@ impl RegionUi {
 
     /// West, south, east, north of the admitted region, for ranking nearby places.
     pub(super) fn current_extent(&self, backend: &BackendView) -> Option<[f64; 4]> {
-        let index = self.current(backend)?;
-        Some(self.catalog.as_ref()?.regions[index].extent)
+        if let Some(plan) = &self.applied {
+            return plan.preset.map(CoveragePreset::extent);
+        }
+        self.chosen_region(backend).map(|(_, bounds)| bounds)
     }
 
     pub(super) fn open(&mut self, backend: &BackendView, opener: Option<&egui::Response>) {
@@ -137,8 +185,27 @@ impl RegionUi {
         if let Some(current) = self.chosen(backend) {
             self.selected = current;
         }
+        let mut plan = self.applied.clone().unwrap_or_else(|| {
+            let id = self.chosen_id(backend);
+            let preset = if id == Some("metropolitan-france") {
+                CoveragePreset::MetropolitanFrance
+            } else {
+                CoveragePreset::SouthernCalifornia
+            };
+            let mut plan = StationCoverage::for_preset(preset);
+            if id == Some("southern-california") {
+                plan.stations.retain(|s| s.in_installed_profile());
+            }
+            if id.is_none() {
+                plan.stations.clear();
+            }
+            plan
+        });
+        if !plan.valid() {
+            plan = StationCoverage::empty();
+        }
+        self.editor.begin(plan);
         self.open = true;
-        self.focus = true;
     }
 
     pub(super) fn reopen_saved(&mut self, backend: &BackendView, requests: &mut UiRequests) {
@@ -168,8 +235,12 @@ impl RegionUi {
             return;
         }
         self.open = false;
+        let opener = self
+            .return_focus
+            .take()
+            .filter(|id| ctx.read_response(*id).is_some());
         ctx.memory_mut(|memory| {
-            if let Some(id) = self.return_focus.take() {
+            if let Some(id) = opener {
                 memory.request_focus(id);
             } else if let Some(id) = memory.focused() {
                 // The guide is hidden while the picker is open. Leave its focus
@@ -211,151 +282,68 @@ impl RegionUi {
         card: Option<Rect>,
         backend: &BackendView,
         requests: &mut UiRequests,
+        atlas: Option<&mut Atlas>,
+        dark: bool,
     ) {
         if !self.open {
             return;
         }
         let current = self.current(backend);
-        let bounds = setup::sheet_bounds(ctx.content_rect(), card);
-        let id = egui::Id::new("region selection sheet");
-        let area = egui::Area::new(id)
-            .kind(egui::UiKind::Modal)
-            .order(egui::Order::Foreground)
-            .movable(false)
-            .fixed_pos(bounds.min);
-        let mut close = false;
-        let mut submit = false;
-        let mut save = false;
-        let mut next_focus = None;
-        egui::Modal::new(id)
-            .area(area)
-            .backdrop_color(Color32::TRANSPARENT)
-            .frame(
-                egui::Frame::window(&ctx.style())
-                    .fill(theme::paint(neutral::CANVAS))
-                    .inner_margin(12),
-            )
-            .show(ctx, |ui| {
-                ui.set_width((bounds.width() - 26.).max(130.));
-                ui.horizontal(|ui| {
-                    let (mark, _) = ui.allocate_exact_size(vec2(22., 22.), Sense::hover());
-                    brand::paint(ui.painter(), mark, theme::paint(neutral::ACCENT));
-                    ui.heading("Choose a region");
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        close = ui.small_button("Close").clicked();
-                    });
-                });
-                ui.separator();
-                let body = (bounds.bottom() - ui.cursor().min.y - 54.).max(32.);
-                egui::ScrollArea::vertical()
-                    .max_height(body)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        if let Some(catalog) = &self.catalog {
-                            for (index, region) in catalog.regions.iter().enumerate() {
-                                let response =
-                                    ui.radio_value(&mut self.selected, index, &region.label);
-                                if self.focus && self.selected == index {
-                                    response.request_focus();
-                                    self.focus = false;
-                                }
-                                if response.has_focus()
-                                    && ui.input_mut(|input| {
-                                        [
-                                            Key::ArrowUp,
-                                            Key::ArrowDown,
-                                            Key::ArrowLeft,
-                                            Key::ArrowRight,
-                                        ]
-                                        .into_iter()
-                                        .any(|key| input.consume_key(Modifiers::NONE, key))
-                                    })
-                                {
-                                    next_focus = Some(1 - index);
-                                }
-                                let info = format!(
-                                    "{} authored stations · {} s at {} Hz",
-                                    region.stations.len(),
-                                    region.duration_s,
-                                    region.sample_rate_hz
-                                );
-                                ui.small(if current == Some(index) {
-                                    format!("Current offline replay · {info}")
-                                } else {
-                                    info
-                                });
-                            }
-                            let region = &catalog.regions[self.selected];
-                            egui::CollapsingHeader::new("Bundled station channels").show(
-                                ui,
-                                |ui| {
-                                    for station in &region.stations {
-                                        ui.label(format!(
-                                            "{} · {}",
-                                            station.id,
-                                            station.channels.join(", ")
-                                        ))
-                                        .on_hover_text(
-                                            format!("{:.3}°, {:.3}°", station.lat, station.lon),
-                                        );
-                                    }
-                                    let [west, south, east, north] = region.extent;
-                                    ui.small(format!(
-                                        "Coverage · Latitude {:.1}° to {:.1}° · Longitude {:.1}° to {:.1}°",
-                                        south, north, west, east
-                                    ));
-                                },
-                            );
-                            if requests.withholding_region_watch() {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(if requests.region_open_taking_longer() {
-                                        "Still verifying the recording"
-                                    } else {
-                                        "Checking the local replay session"
-                                    });
-                                });
-                            }
-                        } else if self.error.is_none() {
-                            ui.label("No bundled region catalog is available in this installation.");
-                        }
-                        if let Some(error) =
-                            self.error.as_deref().or_else(|| requests.session_failure())
-                        {
-                            ui.colored_label(theme::paint(status::WARN), error);
-                        }
-                    });
-                ui.separator();
-                let can_open = self.catalog.is_some()
-                    && backend.can_open_replay()
-                    && !requests.opening_session()
-                    && !requests.withholding_region_watch()
-                    && current != Some(self.selected);
-                ui.horizontal(|ui| {
-                    submit = ui.add_enabled(can_open, egui::Button::new("Open offline replay")).clicked();
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_enabled_ui(self.catalog.is_some() && !requests.opening_session(), |ui| {
-                            save = theme::primary_button(ui, "Use this region").clicked();
-                        });
-                    });
-                });
-            });
-        if let Some(index) = next_focus {
-            self.selected = index;
-            self.focus = true;
-            ctx.request_repaint();
-        }
-        if save && let Some(catalog) = &self.catalog {
-            let id = catalog.regions[self.selected].id.clone();
-            self.confirmed(ctx, &id);
-        }
-        if submit && let Some(catalog) = &self.catalog {
-            self.error = None;
-            requests.begin_region_open(backend, &catalog.regions[self.selected]);
-            ctx.request_repaint();
-        }
-        if close || ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-            self.close(ctx);
+        let recording = self.editor.recording_preset().and_then(|preset| {
+            let id = match preset {
+                CoveragePreset::SouthernCalifornia => "southern-california",
+                CoveragePreset::MetropolitanFrance => "metropolitan-france",
+                _ => return None,
+            };
+            self.catalog.as_ref()?.regions.iter().find(|r| r.id == id)
+        });
+        let can_record = self.catalog.is_some()
+            && backend.can_open_replay()
+            && !requests.opening_session()
+            && !requests.withholding_region_watch();
+        let problem = self.error.as_deref().or_else(|| requests.session_failure());
+        match self.editor.show(
+            ctx,
+            card,
+            atlas,
+            dark,
+            recording.map(|r| (r, can_record)),
+            problem,
+        ) {
+            Some(Action::Cancel) => self.close(ctx),
+            Some(Action::Apply) => {
+                let next = &self.editor.draft;
+                if let Some(path) = self
+                    .preference_path
+                    .as_ref()
+                    .map(|p| p.with_file_name("station-coverage.json"))
+                    && let Err(e) = setup::save_preference(&path, next)
+                {
+                    self.error = Some(format!("Could not save station coverage. {e}"));
+                    return;
+                }
+                self.applied = Some(next.clone());
+                self.error = None;
+                self.close(ctx);
+            }
+            Some(Action::Recording(preset)) => {
+                let id = if preset == CoveragePreset::MetropolitanFrance {
+                    "metropolitan-france"
+                } else {
+                    "southern-california"
+                };
+                if let Some(catalog) = &self.catalog
+                    && let Some(index) = catalog.regions.iter().position(|r| r.id == id)
+                {
+                    self.selected = index;
+                    if current == Some(index) {
+                        self.confirmed(ctx, id);
+                    } else {
+                        requests.begin_region_open(backend, &catalog.regions[index]);
+                    }
+                }
+            }
+            None => {}
         }
     }
 }
@@ -396,18 +384,20 @@ mod tests {
             catalog: Some(catalog()),
             preference_path: Some(preference.clone()),
             open: true,
-            focus: true,
             ..RegionUi::default()
         };
         let mut requests = UiRequests::default();
         let mut backend = BackendView::default();
+        picker.open(&backend, None);
         let mut render = |backend: &BackendView| {
-            crate::a11y::tree_of(|ui| picker.show(ui.ctx(), None, backend, &mut requests))
+            crate::a11y::tree_of(|ui| {
+                picker.show(ui.ctx(), None, backend, &mut requests, None, false)
+            })
         };
         let waiting = render(&backend);
         for label in ["Southern California", "Metropolitan France"] {
             assert!(waiting.nodes.iter().any(|(_, node)| {
-                node.role() == accesskit::Role::RadioButton && node.label() == Some(label)
+                node.role() == accesskit::Role::CheckBox && node.label() == Some(label)
             }));
         }
         let open_disabled = |tree: &accesskit::TreeUpdate| {
@@ -417,9 +407,10 @@ mod tests {
         };
         assert_eq!(open_disabled(&waiting), Some(true));
         assert!(
-            waiting.nodes.iter().any(|(_, node)| {
-                node.label() == Some("Use this region") && !node.is_disabled()
-            })
+            waiting
+                .nodes
+                .iter()
+                .any(|(_, node)| { node.label() == Some("Apply coverage") && !node.is_disabled() })
         );
 
         backend.connection = Connection::Compatible;
@@ -441,23 +432,26 @@ mod tests {
         };
         picker.open(&backend, None);
         let mut requests = UiRequests::default();
+        picker.open(&backend, None);
         let mut frame = |events| {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 800.))),
                 events,
                 ..Default::default()
             };
-            ctx.run(input, |ctx| picker.show(ctx, None, &backend, &mut requests))
-                .platform_output
-                .accesskit_update
-                .expect("accessibility tree")
+            ctx.run(input, |ctx| {
+                picker.show(ctx, None, &backend, &mut requests, None, false)
+            })
+            .platform_output
+            .accesskit_update
+            .expect("accessibility tree")
         };
         frame(Vec::new());
         let before = frame(Vec::new());
         let apply = before
             .nodes
             .iter()
-            .find_map(|(id, node)| (node.label() == Some("Use this region")).then_some(*id))
+            .find_map(|(id, node)| (node.label() == Some("Apply coverage")).then_some(*id))
             .expect("region apply button");
         let after = frame(vec![egui::Event::AccessKitActionRequest(
             accesskit::ActionRequest {
@@ -468,7 +462,7 @@ mod tests {
         )]);
         assert!(after.nodes.iter().any(|(id, _)| *id == after.focus));
         assert!(!picker.is_open());
-        assert_eq!(picker.chosen_id(&backend), Some("southern-california"));
+        assert_eq!(picker.coverage_label(), Some("Southern California"));
     }
 
     #[test]

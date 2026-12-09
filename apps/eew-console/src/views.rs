@@ -278,7 +278,7 @@ pub(crate) fn lifecycle_details(ui: &mut Ui, projected: &Projected) {
     section(ui, "Event lifecycle");
     note(
         ui,
-        "Source solutions unavailable. Recorded leases have no client countdown; data age and host UTC quality are unqualified.",
+        "No source solution is available. Data age and host UTC are unverified. The recorded timings have no live countdown.",
     );
     if projected.lifecycle_views().is_empty() {
         note(ui, "No lifecycle owner view has been published.");
@@ -396,7 +396,7 @@ fn show_decision_details(
     );
     note(
         ui,
-        "Recorded bookkeeping. Scientific policy and notifications unavailable. Policy references are unverified; data age and host UTC quality are unqualified. Recorded leases have no client countdown.",
+        "These records show alert history. Their alert rules, data age and host UTC are unverified. This view has no live notifications or countdown.",
     );
     if projected.decision_views().is_empty() {
         note(ui, "No decision owner view has been published.");
@@ -1732,7 +1732,7 @@ fn station_motion_observations(ui: &mut Ui, projected: &Projected, clock_s: f64)
                 "Clipping",
                 match motion.clipped {
                     Some(true) => "Detected",
-                    Some(false) => "Not detected by declared assessment",
+                    Some(false) => "No detection in this assessment",
                     None => "Unknown",
                 },
             );
@@ -2105,7 +2105,7 @@ pub fn provenance(ui: &mut Ui, projected: &Projected) {
     section(
         ui,
         if projected.is_live_shadow() {
-            "Development live shadow"
+            "Experimental live monitoring"
         } else {
             "Replay"
         },

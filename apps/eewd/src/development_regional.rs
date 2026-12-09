@@ -2826,6 +2826,7 @@ pub async fn run_with_predecessor(
             shadow_dsp: false,
             station_motion: false,
             journal_segment_bytes: None,
+            response_designs: ResponseDesigns::default(),
         },
     )
     .await
@@ -2839,6 +2840,37 @@ pub struct RegionalRunOptions {
     pub shadow_dsp: bool,
     pub station_motion: bool,
     pub journal_segment_bytes: Option<usize>,
+    pub response_designs: ResponseDesigns,
+}
+
+/// Instrument-response designs kept between successive runs of one supervisor.
+/// A design is deterministic and keyed by the decoded response content and the
+/// complete filter configuration, so a successor reuses only identical work.
+/// The designs are kept for one declared station set and dropped when it changes.
+#[derive(Clone, Default)]
+pub struct ResponseDesigns(Arc<Mutex<Option<KeptDesigns>>>);
+
+type KeptDesigns = (Vec<SeedLinkStationKey>, ResponsePreparationCache);
+
+impl ResponseDesigns {
+    fn take(&self, stations: &[SeedLinkStationKey]) -> ResponsePreparationCache {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|mut kept| kept.take())
+            .filter(|(kept, _)| kept == stations)
+            // Each declared triplet needs up to three designs per family.
+            .map_or_else(
+                || ResponsePreparationCache::new(6 * stations.len()),
+                |(_, cache)| cache,
+            )
+    }
+
+    fn keep(&self, stations: Vec<SeedLinkStationKey>, cache: ResponsePreparationCache) {
+        if let Ok(mut kept) = self.0.lock() {
+            *kept = Some((stations, cache));
+        }
+    }
 }
 
 pub async fn run_with_options(
@@ -3234,14 +3266,16 @@ pub async fn run_with_admission(
     let response_preparation =
         if let Some(sample_utc) = config.verified_station_response_preparation_utc_nanos {
             let pinned_snapshots = snapshots.clone();
+            let designs = options.response_designs.clone();
             let preparation_started_at = clock.now()?;
             let (prepared, channels, reused_designs) = observe_owned_io(
                 "regional station response preparation",
                 RESPONSE_PREPARATION_TIMEOUT,
                 move || {
                     let mut channels = Vec::new();
-                    // Each declared triplet needs up to three designs per family.
-                    let mut cache = ResponsePreparationCache::new(6 * triplets.len());
+                    let stations = triplets.keys().cloned().collect::<Vec<_>>();
+                    let mut cache = designs.take(&stations);
+                    let earlier = cache.reused_designs();
                     for (key, selection) in &triplets {
                         channels.extend(
                             runtimes
@@ -3256,7 +3290,9 @@ pub async fn run_with_admission(
                                 )?,
                         );
                     }
-                    Ok((runtimes, channels, cache.reused_designs()))
+                    let reused = cache.reused_designs() - earlier;
+                    designs.keep(stations, cache);
+                    Ok((runtimes, channels, reused))
                 },
             )
             .await?;
@@ -4138,6 +4174,31 @@ mod tests {
     use eew_capture::FilesystemCaptureStorage;
     use eew_core::SystemClock;
     use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
+
+    #[test]
+    fn successive_runs_reuse_response_designs_only_for_the_same_stations() -> Result<()> {
+        let capacity = |cache: &ResponsePreparationCache| {
+            let debug = format!("{cache:?}");
+            debug.split("capacity: ").nth(1).map(|rest| {
+                rest.split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+        };
+        let one = vec![SeedLinkStationKey::new("CI", "PAS")?];
+        let other = vec![SeedLinkStationKey::new("CI", "USC")?];
+        let designs = ResponseDesigns::default();
+        assert_eq!(capacity(&designs.take(&one)).as_deref(), Some("6"));
+
+        designs.keep(one.clone(), ResponsePreparationCache::new(99));
+        let kept = designs.take(&one);
+        assert_eq!(capacity(&kept).as_deref(), Some("99"));
+        designs.keep(one.clone(), kept);
+        assert_eq!(capacity(&designs.take(&other)).as_deref(), Some("6"));
+        assert_eq!(capacity(&designs.take(&one)).as_deref(), Some("6"));
+        Ok(())
+    }
 
     #[test]
     fn witnessed_results_use_their_released_byte_bound_without_expanding_legacy_results()

@@ -4,8 +4,10 @@
 #include <sddl.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cwchar>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -236,6 +238,148 @@ Child start(JobStartup& job, const std::wstring& executable, const std::wstring&
     return {Handle(created.hProcess), created.dwProcessId};
 }
 
+// The notification-area icon shows that monitoring continues after the map
+// closes. Its menu reopens the map or stops ShakeMon. Without a shell (or if
+// any step fails) the launcher runs as before.
+class Tray {
+public:
+    bool open_requested = false;
+    bool quit_requested = false;
+
+    Tray() {
+        const auto instance = GetModuleHandleW(nullptr);
+        taskbar_created_ = RegisterWindowMessageW(L"TaskbarCreated");
+        WNDCLASSEXW type{sizeof(WNDCLASSEXW)};
+        type.lpfnWndProc = procedure;
+        type.hInstance = instance;
+        type.lpszClassName = L"ShakeMon.NotificationArea";
+        if (!RegisterClassExW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
+        window_ = CreateWindowExW(0, type.lpszClassName, L"ShakeMon", WS_OVERLAPPED, 0, 0, 0, 0,
+                                  nullptr, nullptr, instance, this);
+        if (!window_) return;
+        small_ = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                               GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
+        large_ = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                               GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0));
+        show();
+    }
+    Tray(const Tray&) = delete;
+    Tray& operator=(const Tray&) = delete;
+    ~Tray() {
+        if (shown_) Shell_NotifyIconW(NIM_DELETE, &data_);
+        if (window_) DestroyWindow(window_);
+        if (small_) DestroyIcon(small_);
+        if (large_) DestroyIcon(large_);
+    }
+
+    void pump() {
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+
+    // Once per session, explain where ShakeMon went when its window closes.
+    void notify_background() {
+        if (!shown_ || notified_) return;
+        notified_ = true;
+        NOTIFYICONDATAW info = data_;
+        info.uFlags = NIF_INFO;
+        info.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_RESPECT_QUIET_TIME;
+        info.hBalloonIcon = large_;
+        wcscpy_s(info.szInfoTitle, L"ShakeMon is still monitoring");
+        wcscpy_s(info.szInfo, L"Open the map or quit ShakeMon from its icon here.");
+        Shell_NotifyIconW(NIM_MODIFY, &info);
+    }
+
+private:
+    static constexpr UINT callback = WM_APP + 1;
+    static constexpr UINT open_item = 1;
+    static constexpr UINT quit_item = 2;
+    HWND window_{};
+    HICON small_{};
+    HICON large_{};
+    UINT taskbar_created_{};
+    NOTIFYICONDATAW data_{sizeof(NOTIFYICONDATAW)};
+    bool shown_ = false;
+    bool notified_ = false;
+
+    void show() {
+        data_.hWnd = window_;
+        data_.uID = 1;
+        data_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        data_.uCallbackMessage = callback;
+        data_.hIcon = small_;
+        wcscpy_s(data_.szTip, L"ShakeMon is monitoring");
+        shown_ = Shell_NotifyIconW(NIM_ADD, &data_) != FALSE;
+        if (!shown_) return;
+        data_.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconW(NIM_SETVERSION, &data_);
+    }
+
+    void menu(int x, int y) {
+        const HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        AppendMenuW(menu, MF_STRING, open_item, L"Open ShakeMon");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, quit_item, L"Quit ShakeMon");
+        SetMenuDefaultItem(menu, open_item, FALSE);
+        SetForegroundWindow(window_);
+        const UINT align = GetSystemMetrics(SM_MENUDROPALIGNMENT) ? TPM_RIGHTALIGN : TPM_LEFTALIGN;
+        TrackPopupMenuEx(menu, align | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON, x, y, window_, nullptr);
+        PostMessageW(window_, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+    }
+
+    static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM w, LPARAM l) {
+        if (message == WM_NCCREATE) {
+            SetWindowLongPtrW(window, GWLP_USERDATA,
+                              reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams));
+        }
+        auto* tray = reinterpret_cast<Tray*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (!tray) return DefWindowProcW(window, message, w, l);
+        if (message == tray->taskbar_created_ && message != 0) {
+            tray->show();
+            return 0;
+        }
+        switch (message) {
+        case callback:
+            switch (LOWORD(l)) {
+            case NIN_SELECT:
+            case NIN_KEYSELECT: tray->open_requested = true; return 0;
+            case WM_CONTEXTMENU:
+                tray->menu(static_cast<short>(LOWORD(w)), static_cast<short>(HIWORD(w)));
+                return 0;
+            default: return 0;
+            }
+        case WM_COMMAND:
+            if (LOWORD(w) == open_item) tray->open_requested = true;
+            if (LOWORD(w) == quit_item) tray->quit_requested = true;
+            return 0;
+        default: return DefWindowProcW(window, message, w, l);
+        }
+    }
+};
+
+// Bring the open map to the front when ShakeMon is opened again.
+void focus(const Child& console) {
+    struct Search { DWORD pid; HWND found; } search{console.pid, nullptr};
+    EnumWindows(
+        [](HWND window, LPARAM state) -> BOOL {
+            auto* search = reinterpret_cast<Search*>(state);
+            DWORD pid{};
+            GetWindowThreadProcessId(window, &pid);
+            if (pid != search->pid || !IsWindowVisible(window) || GetWindow(window, GW_OWNER)) return TRUE;
+            search->found = window;
+            return FALSE;
+        },
+        reinterpret_cast<LPARAM>(&search));
+    if (!search.found) return;
+    if (IsIconic(search.found)) ShowWindow(search.found, SW_RESTORE);
+    SetForegroundWindow(search.found);
+}
+
 bool pipe_owned_by(const std::wstring& pipe, const Child& daemon) {
     const auto raw = CreateFileW(pipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
         OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr);
@@ -348,9 +492,10 @@ PreferenceStamp preference_stamp(const std::wstring& path) {
     };
 }
 
-std::array<PreferenceStamp, 2> preferences(const OwnerFiles& files) {
+std::array<PreferenceStamp, 3> preferences(const OwnerFiles& files) {
     return {preference_stamp(files.folder + LR"(\startup-region.json)"),
-            preference_stamp(files.folder + LR"(\live-data.json)")};
+            preference_stamp(files.folder + LR"(\live-data.json)"),
+            preference_stamp(files.folder + LR"(\station-coverage.json)")};
 }
 
 void terminate_child(const Child& child) {
@@ -382,7 +527,15 @@ std::string_view offline_status(DWORD code) {
     case 11: return "disabled";
     case 12: return "unsupported";
     case 13: return "preferences-failed";
-    default: return "metadata-failed";
+    case 14: return "metadata-failed";
+    case 15: return "metadata-network";
+    case 16: return "metadata-rejected";
+    case 17: return "setup-storage";
+    case 18: return "setup-busy";
+    case 19: return "coverage-empty";
+    case 20: return "coverage-catalog";
+    case 21: return "coverage-metadata";
+    default: return "prepare-service-failed";
     }
 }
 
@@ -430,18 +583,27 @@ int own(Signals& signals, const Payload& payload) {
                                  files.status.empty() ? nullptr : files.status.c_str()) ||
         (!files.folder.empty() && !SetEnvironmentVariableW(L"SHAKEMON_CONFIG_DIR", files.folder.c_str())))
         win(L"Set the installed console environment");
+    // The map is a console-subsystem program; without CREATE_NO_WINDOW Windows
+    // opens a terminal beside it.
     const auto open_console = [&] {
         return start(startup, payload.console, payload.root,
-                     {L"--bundled-regions", payload.catalog, pins::catalog_sha}, 0);
+                     {L"--bundled-regions", payload.catalog, pins::catalog_sha}, CREATE_NO_WINDOW);
     };
     auto console = open_console();
     Child preparing;
     ULONGLONG prepare_deadline{};
     ULONGLONG live_deadline{};
+    ULONGLONG retry_at{};
+    DWORD retry_delay = 15'000;
+    const auto schedule_retry = [&] {
+        retry_at = GetTickCount64() + retry_delay;
+        retry_delay = (std::min)(retry_delay * 2, 300'000UL);
+    };
     bool live = false;
     bool restarted_offline = false;
     auto observed = preferences(files);
     const auto begin_preparation = [&] {
+        retry_at = 0;
         if (files.status.empty()) return;
         if (!files.publish("checking")) return;
         try {
@@ -449,7 +611,7 @@ int own(Signals& signals, const Payload& payload) {
                               {L"--prepare-installed-live", files.folder}, CREATE_NO_WINDOW);
             prepare_deadline = GetTickCount64() + prepare_ms;
         } catch (const std::wstring&) {
-            files.publish("metadata-failed");
+            files.publish("prepare-service-failed");
         }
     };
     const auto restore_offline = [&](std::string_view reason) {
@@ -458,9 +620,22 @@ int own(Signals& signals, const Payload& payload) {
         files.publish(reason);
     };
     begin_preparation();
+    Tray tray;
     for (;;) {
         const HANDLE handles[]{stopping.get(), opening.get(), daemon.process.get(), console.process.get()};
-        switch (WaitForMultipleObjects(console.process ? 4 : 3, handles, FALSE, 250)) {
+        const DWORD count = console.process ? 4 : 3;
+        DWORD signaled = MsgWaitForMultipleObjects(count, handles, FALSE, 250, QS_ALLINPUT);
+        if (signaled == WAIT_OBJECT_0 + count) {
+            tray.pump();
+            signaled = WAIT_TIMEOUT;
+        }
+        if (tray.quit_requested && signaled == WAIT_TIMEOUT) {
+            signaled = WAIT_OBJECT_0;
+        } else if (tray.open_requested && signaled == WAIT_TIMEOUT) {
+            tray.open_requested = false;
+            signaled = WAIT_OBJECT_0 + 1;
+        }
+        switch (signaled) {
         case WAIT_OBJECT_0:
             if (preparing.process) terminate_child(preparing);
             stop_daemon(files, daemon);
@@ -472,6 +647,7 @@ int own(Signals& signals, const Payload& payload) {
             if (console.process && WaitForSingleObject(console.process.get(), 0) == WAIT_OBJECT_0)
                 console.process.reset();
             if (!console.process) console = open_console();
+            else focus(console);
             break;
         case WAIT_OBJECT_0 + 2:
             if (live) {
@@ -486,7 +662,10 @@ int own(Signals& signals, const Payload& payload) {
                 fail(L"The offline service exited again after it restarted.");
             }
             break;
-        case WAIT_OBJECT_0 + 3: console.process.reset(); break;
+        case WAIT_OBJECT_0 + 3:
+            console.process.reset();
+            tray.notify_background();
+            break;
         case WAIT_TIMEOUT: break;
         default: win(L"Wait for ShakeMon application state");
         }
@@ -495,6 +674,7 @@ int own(Signals& signals, const Payload& payload) {
         const auto current = preferences(files);
         if (current != observed) {
             observed = current;
+            retry_delay = 15'000;
             if (preparing.process) {
                 terminate_child(preparing);
                 preparing.process.reset();
@@ -506,6 +686,8 @@ int own(Signals& signals, const Payload& payload) {
                 live_deadline = 0;
                 restore_offline("checking");
             }
+            begin_preparation();
+        } else if (retry_at != 0 && GetTickCount64() >= retry_at && !preparing.process && !live) {
             begin_preparation();
         }
         if (preparing.process) {
@@ -526,11 +708,13 @@ int own(Signals& signals, const Payload& payload) {
                     }
                 } else {
                     files.publish(offline_status(code));
+                    if (code == 15 || code == 16 || code == 18) schedule_retry();
                 }
             } else if (waited == WAIT_FAILED || GetTickCount64() >= prepare_deadline) {
                 terminate_child(preparing);
                 preparing.process.reset();
-                files.publish("metadata-failed");
+                files.publish("metadata-timeout");
+                schedule_retry();
             }
         }
         if (live_deadline != 0) {
@@ -583,6 +767,8 @@ int run(Action action) {
     const DWORD observed = GetLastError();
     const auto owner = open_handle(raw, L"Claim offline launcher ownership");
     if (observed == ERROR_ALREADY_EXISTS) {
+        // Let the running owner bring its map to the front.
+        AllowSetForegroundWindow(ASFW_ANY);
         signals.signal(false);
         return 0;
     }
@@ -599,6 +785,8 @@ int run(Action action) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    // Sharp notification-area icon and messages at display scaling.
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     Action action = Action::Open;
     try {
         int count{};

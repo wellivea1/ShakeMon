@@ -5,12 +5,14 @@
 mod a11y;
 mod alert_band;
 mod alert_card;
+mod alert_sound;
 mod alerts;
 mod archive_inspector;
 mod atlas;
 mod brand;
 mod client;
 mod context;
+mod coverage_ui;
 mod event_view;
 mod feeds;
 mod field_ui;
@@ -489,7 +491,7 @@ fn replay_timeline(
     use eew_protocol::BackendMode;
 
     if backend.mode == Some(BackendMode::LiveShadow) {
-        ui.label("Development live shadow · finite capture · host clocks unqualified · no warning delivery");
+        ui.label("Experimental live data · bounded capture · host clocks unverified · no external alerts");
         return None;
     }
     let Some(mut position) = backend.position_s() else {
@@ -751,6 +753,7 @@ struct Console {
     location_retry: Option<location::Candidate>,
     location_session_only: bool,
     guide: setup_guide::Guide,
+    sound: alert_sound::Sound,
     /// "Play the recorded demo": the restart awaiting acknowledgement before play.
     demo_restart: Option<eew_protocol::OpaqueId>,
     archive_inspector: archive_inspector::Inspector,
@@ -811,11 +814,15 @@ impl Console {
             operator: {
                 let mut w = operator::Workspace::default();
                 w.apply_startup_layout(home);
+                if setup.first_run() {
+                    w.map_only();
+                }
                 w.current_capture = std::env::args().any(|s| s == "--screenshot-at-current");
                 w
             },
             array: station_array::Array::default(),
             view: requested_view.unwrap_or(home.home),
+            sound: alert_sound::Sound::load(setup.sound_path()),
             setup,
             tab: SideTab::Inspect,
             inspector_visible: false,
@@ -1737,9 +1744,8 @@ impl eframe::App for Console {
                     self.operator.withdrawal = Some(format!("{producer} · {reason}"));
                     self.presentations.retain(|held| held.id != id);
                 }
-                // Audio is not delivered in this build. The gate is closed, so
-                // the router never emits these; matching them here keeps the
-                // decision explicit rather than a missing arm.
+                // The gated delivery router has no audio authority. The optional
+                // in-window cue follows the current selected-site assessment.
                 alerts::Action::StartAudio { .. } | alerts::Action::StopAudio { .. } => {}
             }
         }
@@ -1786,11 +1792,13 @@ impl eframe::App for Console {
             ctx.request_repaint();
         }
 
-        if self.view != View::Watch {
+        if !matches!(self.view, View::Map | View::Watch) {
             self.command_strip(ctx, replay_clock_stale);
-            if self.backend.mode != Some(eew_protocol::BackendMode::LiveShadow) {
-                self.transport(ctx, replay_clock_stale);
-            }
+        }
+        if self.view != View::Watch
+            && self.backend.mode != Some(eew_protocol::BackendMode::LiveShadow)
+        {
+            self.transport(ctx, replay_clock_stale);
         }
         if matches!(self.view, View::Map | View::Stations) {
             self.side_column(ctx);
@@ -1804,6 +1812,8 @@ impl eframe::App for Console {
         if self.view == View::Watch {
             self.watch_card(ctx, display_now);
         }
+        self.map_program_menu(ctx, display_now);
+        self.update_alert_sound(ctx, display_now);
         self.system_window(ctx);
         if self.view == View::Events && !self.capture_omits_private_sites() {
             self.archive_inspector.window(ctx);
@@ -1814,13 +1824,22 @@ impl eframe::App for Console {
             let card = (self.view == View::Watch)
                 .then_some(self.operator.card_rect)
                 .flatten();
-            self.regions
-                .show(ctx, card, &self.backend, &mut self.requests);
+            self.regions.show(
+                ctx,
+                card,
+                &self.backend,
+                &mut self.requests,
+                Some(&mut self.atlas),
+                self.operator.dark,
+            );
         } else {
             self.show_startup_setup(ctx, display_now, client::now_timestamp().ok());
         }
         self.show_location_sheet(ctx);
         self.show_setup_guide(ctx);
+        if !self.setup.is_open() && !self.guide.is_open() {
+            self.operator.end_map_only();
+        }
         // Text fields and controls resolve focus and consume input before the
         // canvas/global bindings run. A click-and-type frame must not leak a
         // space into replay control or a letter into a layer toggle.

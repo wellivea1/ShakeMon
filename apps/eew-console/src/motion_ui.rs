@@ -155,7 +155,7 @@ pub(crate) fn inspector(
     let mut values = values.show(ui, |ui| {
         qualified_values(ui, &item.payload, projected.is_live_shadow())
     });
-    theme::keyboard_scroll(ui, &mut values, "Motion values and qualifications");
+    theme::keyboard_scroll(ui, &mut values, "Shaking measurements and their limits");
     theme::rule(ui);
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt("motion-inspector-inputs")
@@ -186,7 +186,7 @@ fn qualified_values(ui: &mut egui::Ui, motion: &StationMotionObservation, live_s
         "Clipping",
         match motion.clipped {
             Some(true) => "Detected",
-            Some(false) => "Not detected by declared assessment",
+            Some(false) => "No detection in this assessment",
             None => "Unknown",
         },
     );
@@ -195,7 +195,7 @@ fn qualified_values(ui: &mut egui::Ui, motion: &StationMotionObservation, live_s
     if live_shadow {
         note(
             ui,
-            "Development live shadow; original monotonic display lease. Host UTC and source clocks unqualified.",
+            "Experimental live data. Expiry uses the service clock. Host UTC and source timing are unverified.",
         );
     }
 }

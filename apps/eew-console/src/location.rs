@@ -139,8 +139,8 @@ impl Gazetteer {
 
 impl Place {
     pub(crate) fn inside(&self, extent: Option<[f64; 4]>) -> bool {
-        extent.is_some_and(|[west, south, east, north]| {
-            (west..=east).contains(&self.longitude) && (south..=north).contains(&self.latitude)
+        extent.is_some_and(|bounds| {
+            eew_core::station_coverage::extent_contains(bounds, self.longitude, self.latitude)
         })
     }
 
@@ -307,6 +307,7 @@ pub(crate) enum Action {
 
 #[derive(Default)]
 pub(crate) struct Picker {
+    results_page: usize,
     open: bool,
     query: String,
     candidate: Option<Candidate>,
@@ -412,104 +413,149 @@ impl Picker {
                 }
             });
         });
-        ui.small("Saved on this computer for site-specific shaking estimates.");
         if let Some(site) = current {
-            ui.add_space(4.);
-            theme::stacked_field(
-                ui,
-                "Saved location",
-                &format!(
-                    "{} · {} · {}",
+            ui.add(
+                egui::Label::new(format!(
+                    "Saved · {} · {}",
                     site.label,
-                    format_position(site.latitude_degrees, site.longitude_degrees),
-                    precision_text(site.horizontal_uncertainty_metres)
-                ),
+                    format_position(site.latitude_degrees, site.longitude_degrees)
+                ))
+                .truncate(),
             );
         }
-        ui.separator();
-
-        let label = ui.strong("Town or city");
-        let search = ui.add(
-            egui::TextEdit::singleline(&mut self.query)
-                .hint_text("For example Pasadena or Lyon")
-                .desired_width(f32::INFINITY),
+        let method = theme::tabs(
+            ui,
+            "location entry method",
+            &["Town or city", "Coordinates", "Pick on map"],
         );
-        let search = search.labelled_by(label.id);
-        if self.focus_query {
-            search.request_focus();
-            self.focus_query = false;
+        if method != 2 {
+            self.map_armed = false;
         }
-        match gazetteer {
-            Ok(gazetteer) => {
-                let results = gazetteer.search(&self.query, extent);
-                if results.is_empty() && fold(&self.query).chars().count() >= 2 {
-                    ui.weak("No bundled place matches. Try the map or coordinates.");
-                }
-                for place in results {
-                    let mut text = format!(
-                        "{}  ·  {}",
-                        place.name,
-                        format_position(place.latitude, place.longitude)
-                    );
-                    if extent.is_some() && !place.inside(extent) {
-                        text.push_str("  ·  outside this region");
+        if method == 0 {
+            let label = ui.strong("Town or city");
+            let search = ui.add(
+                egui::TextEdit::singleline(&mut self.query)
+                    .hint_text("Pasadena or Lyon")
+                    .desired_width(f32::INFINITY),
+            );
+            let search = search.labelled_by(label.id);
+            if search.changed() {
+                self.results_page = 0;
+            }
+            if self.focus_query {
+                search.request_focus();
+                self.focus_query = false;
+            }
+            match gazetteer {
+                Ok(gazetteer) => {
+                    let results = gazetteer.search(&self.query, extent);
+                    if results.is_empty() && fold(&self.query).chars().count() >= 2 {
+                        ui.weak(
+                            "No matching place. Choose a point on the map or enter coordinates.",
+                        );
                     }
-                    if ui
-                        .selectable_label(
-                            self.candidate.as_ref().is_some_and(|candidate| {
-                                candidate.label == place.name
-                                    && candidate.latitude == place.latitude
-                                    && candidate.longitude == place.longitude
-                            }),
-                            text,
-                        )
-                        .clicked()
+                    let count = results.len();
+                    let rows = if ui.available_height() < 165. {
+                        2
+                    } else if ui.available_height() < 245. {
+                        4
+                    } else {
+                        6
+                    };
+                    self.results_page = self.results_page.min(count.saturating_sub(1) / rows);
+                    for place in results
+                        .into_iter()
+                        .skip(self.results_page * rows)
+                        .take(rows)
                     {
-                        self.candidate = Some(Candidate::from_place(place));
-                        self.map_armed = false;
+                        let mut text = format!(
+                            "{}  ·  {}",
+                            place.name,
+                            format_position(place.latitude, place.longitude)
+                        );
+                        if extent.is_some() && !place.inside(extent) {
+                            text.push_str("  ·  outside this region");
+                        }
+                        if ui
+                            .selectable_label(
+                                self.candidate.as_ref().is_some_and(|candidate| {
+                                    candidate.label == place.name
+                                        && candidate.latitude == place.latitude
+                                        && candidate.longitude == place.longitude
+                                }),
+                                text,
+                            )
+                            .clicked()
+                        {
+                            self.candidate = Some(Candidate::from_place(place));
+                            self.map_armed = false;
+                        }
+                    }
+                    if count > rows {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(self.results_page > 0, egui::Button::new("Previous"))
+                                .clicked()
+                            {
+                                self.results_page -= 1;
+                            }
+                            ui.small(format!(
+                                "{} of {}",
+                                self.results_page + 1,
+                                count.div_ceil(rows)
+                            ));
+                            if ui
+                                .add_enabled(
+                                    (self.results_page + 1) * rows < count,
+                                    egui::Button::new("Next"),
+                                )
+                                .clicked()
+                            {
+                                self.results_page += 1;
+                            }
+                        });
                     }
                 }
+                Err(error) => {
+                    ui.colored_label(
+                        theme::paint(eew_viz::tokens::status::WARN),
+                        format!("Place search is unavailable: {error}"),
+                    );
+                }
             }
-            Err(error) => {
-                ui.colored_label(
-                    theme::paint(eew_viz::tokens::status::WARN),
-                    format!("Place search is unavailable: {error}"),
-                );
+
+            ui.add_space(4.);
+        }
+        if method == 2 {
+            let map_text = if self.map_armed {
+                "Click your location on the map… (Cancel)"
+            } else {
+                "Choose on map"
+            };
+            if ui
+                .button(map_text)
+                .on_hover_text("Click the map to choose a location, then save it.")
+                .clicked()
+            {
+                self.map_armed = !self.map_armed;
             }
         }
-
-        ui.add_space(4.);
-        let map_text = if self.map_armed {
-            "Click your location on the map… (Cancel)"
-        } else {
-            "Choose on map"
-        };
-        if ui
-            .button(map_text)
-            .on_hover_text("The next click on the map sets your location")
-            .clicked()
-        {
-            self.map_armed = !self.map_armed;
-        }
-
-        egui::CollapsingHeader::new("Enter coordinates")
-            .id_salt("location coordinates")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let label = ui.label("Latitude");
-                    ui.add(egui::TextEdit::singleline(&mut self.latitude).desired_width(90.))
-                        .labelled_by(label.id);
-                    let label = ui.label("Longitude");
-                    ui.add(egui::TextEdit::singleline(&mut self.longitude).desired_width(90.))
-                        .labelled_by(label.id);
-                });
-                if ui.button("Use these coordinates").clicked() {
-                    self.use_typed();
-                }
-                if let Some(error) = &self.typed_error {
-                    ui.colored_label(theme::paint(eew_viz::tokens::status::WARN), error);
-                }
+        if method == 1 {
+            ui.horizontal(|ui| {
+                let label = ui.label("Latitude");
+                ui.add(egui::TextEdit::singleline(&mut self.latitude).desired_width(90.))
+                    .labelled_by(label.id);
+                let label = ui.label("Longitude");
+                ui.add(egui::TextEdit::singleline(&mut self.longitude).desired_width(90.))
+                    .labelled_by(label.id);
             });
+            if ui.button("Use these coordinates").clicked() {
+                self.use_typed();
+            }
+            if let Some(error) = &self.typed_error {
+                ui.colored_label(theme::paint(eew_viz::tokens::status::WARN), error);
+            }
+        }
 
         ui.separator();
         match &self.candidate {

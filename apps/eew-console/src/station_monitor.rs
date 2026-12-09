@@ -55,15 +55,15 @@ impl FeedActivity {
         match self {
             Self::AwaitingStatus => (
                 "Waiting for station status",
-                "Waiting for the local service to publish station status.".into(),
+                "ShakeMon is waiting for its station monitor to report.".into(),
             ),
             Self::Connecting => (
                 "Connecting to station feed",
-                "ShakeMon is opening the station stream automatically.".into(),
+                "ShakeMon will connect automatically.".into(),
             ),
             Self::AwaitingData => (
                 "Waiting for station data",
-                "The feed is connected. ShakeMon is waiting for current waveform data.".into(),
+                "The feed is connected. ShakeMon is waiting for fresh readings.".into(),
             ),
             Self::Receiving {
                 stations,
@@ -75,11 +75,11 @@ impl FeedActivity {
             ),
             Self::Delayed => (
                 "Station data delayed",
-                "The feed is connected. The last station data has gone stale.".into(),
+                "The feed is connected. The last readings are too old to use.".into(),
             ),
             Self::Disconnected => (
                 "Station feed disconnected",
-                "There is no active connection to the station feed.".into(),
+                "ShakeMon is disconnected from the station feed.".into(),
             ),
             Self::Unavailable(reason) => ("Station status unavailable", reason.into()),
         }
@@ -127,7 +127,7 @@ pub(crate) fn feed_activity(
             FeedActivity::AwaitingData
         }
         LinkState::Connected => {
-            FeedActivity::Unavailable("Current station receipts could not be verified.")
+            FeedActivity::Unavailable("ShakeMon could not verify recent station readings.")
         }
         LinkState::Reconnecting => FeedActivity::Connecting,
         LinkState::Lost => FeedActivity::Disconnected,
@@ -174,7 +174,9 @@ fn regional_feed_activity(backend: &BackendView, monitor: &Monitor, now: Instant
             refresh_after,
         }
     } else if missing_clock {
-        FeedActivity::Unavailable("Current station receipt timing is unavailable.")
+        FeedActivity::Unavailable(
+            "ShakeMon could not verify when the latest station readings arrived.",
+        )
     } else if earlier_receipt {
         FeedActivity::Delayed
     } else if connected {

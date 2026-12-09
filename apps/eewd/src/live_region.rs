@@ -15,6 +15,7 @@
 //! the development capture cap, and the last six are kept.
 
 mod installed;
+mod station_sources;
 pub use installed::{open_installed, prepare_installed};
 
 use std::{
@@ -61,12 +62,7 @@ pub struct Region {
 pub const SOUTHERN_CALIFORNIA: Region = Region {
     id: "southern-california",
     network: "CI",
-    stations: &[
-        "ADO", "BAK", "BAR", "BBR", "BC3", "BEL", "BFS", "CHF", "CIA", "DAN", "DEC", "DGR", "DJJ",
-        "EDW2", "FMP", "GMR", "GSC", "HEC", "IKP", "IRM", "ISA", "LRL", "MPM", "MPP", "MUR", "MWC",
-        "OSI", "PASC", "PHL", "PLM", "RPV", "RRX", "SBC", "SCI2", "SHO", "SLA", "SMM", "SNCC",
-        "SVD", "SWS", "TUQ", "USC", "VES", "VOG", "VTV",
-    ],
+    stations: eew_core::station_coverage::INSTALLED_CI_STATIONS,
     extent: [-121.2, 31.55, -115.1, 36.4],
     location: "",
     channels: "HN",
@@ -92,6 +88,12 @@ pub fn region(id: &str) -> Option<&'static Region> {
 
 const COMPONENTS: [&str; 3] = ["E", "N", "Z"];
 const GRID_SPACING_DEG: f64 = 0.2;
+/// The longest wait the complete-triplet release allows
+/// (`TripletRelease::maximum_wait_nanos`).
+const TRIPLET_WAIT_NANOS: u64 = 8_000_000_000;
+const _: () = assert!(
+    TRIPLET_WAIT_NANOS == eew_core::TripletRelease::CompleteTripletOrDeadline.maximum_wait_nanos()
+);
 // Development capture caps a run at 300 s, 4096 records and 8192 files.
 const RUN_MILLIS: u64 = 300_000;
 // A five-minute run of 44 stations keeps about 160-300 MB on disk.
@@ -100,6 +102,10 @@ const RETAINED_RUNS: u64 = 6;
 const JOURNAL_EPOCHS: u64 = 8;
 /// The journal segment size the daemon is started with (`--regional-journal-segment-bytes`).
 pub const JOURNAL_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
+// One grant admits up to 4,096 records. Scanning only the current 64-record
+// directory keeps the verified per-write storage accounting bounded as it fills.
+const CAPTURE_EPOCH_RECORDS: u32 = 64;
+const CAPTURE_EPOCHS: u32 = 64;
 const MAX_STATIONXML_BYTES: usize = 16 * 1024 * 1024;
 
 /// What `prepare` and `write` produced.
@@ -290,33 +296,70 @@ pub fn write(
         region,
         root,
         &root.join("rolling"),
-        stationxml,
-        retrieved_unix_nanos,
-        session,
-        source_url,
+        &Metadata::primary(
+            region,
+            stationxml,
+            retrieved_unix_nanos,
+            session,
+            source_url,
+        ),
     )
 }
 
-fn write_with_rolling_root(
-    region: &Region,
-    root: &Path,
-    rolling_root: &Path,
-    stationxml: &[u8],
+struct Metadata<'a> {
+    bytes: &'a [u8],
     retrieved_unix_nanos: i64,
-    session: &str,
-    source_url: &str,
-) -> Result<Prepared> {
-    ensure!(root.is_absolute(), "the live root must be an absolute path");
+    session: &'a str,
+    source_url: &'a str,
+    provider: &'static str,
+    endpoint: &'static str,
+    admission: StationXmlAdmissionProfile,
+}
+
+impl<'a> Metadata<'a> {
+    fn primary(
+        region: &Region,
+        bytes: &'a [u8],
+        retrieved_unix_nanos: i64,
+        session: &'a str,
+        source_url: &'a str,
+    ) -> Self {
+        Self {
+            bytes,
+            retrieved_unix_nanos,
+            session,
+            source_url,
+            provider: "earthscope-station",
+            endpoint: "earthscope-fdsnws-station-1",
+            admission: region.admission,
+        }
+    }
+}
+
+struct Channels {
+    stations: Vec<&'static str>,
+    skipped: Vec<&'static str>,
+    parser_identity: String,
+}
+
+fn admit_region(region: &Region, metadata: &Metadata<'_>) -> Result<Channels> {
+    let Metadata {
+        bytes: stationxml,
+        retrieved_unix_nanos,
+        session,
+        source_url,
+        ..
+    } = *metadata;
     let retrieved =
         ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(retrieved_unix_nanos)?);
     let provenance = StationXmlSnapshotProvenance::new(
-        ProviderId::new("earthscope-station")?,
-        EndpointId::new("earthscope-fdsnws-station-1")?,
+        ProviderId::new(metadata.provider)?,
+        EndpointId::new(metadata.endpoint)?,
         TransportSessionId::new(session)?,
         retrieved,
         source_url.to_owned(),
     )?
-    .with_admission_profile(region.admission);
+    .with_admission_profile(metadata.admission);
     let parser_identity = provenance.parser_identity().to_owned();
     let admitted = admit_stationxml(stationxml, provenance, StationXmlLimits::default())
         .context("the region's station metadata was not admitted")?;
@@ -336,6 +379,33 @@ fn write_with_rolling_root(
         region.id,
         region.channels
     );
+
+    Ok(Channels {
+        stations,
+        skipped,
+        parser_identity,
+    })
+}
+
+fn write_with_rolling_root(
+    region: &Region,
+    root: &Path,
+    rolling_root: &Path,
+    metadata: &Metadata<'_>,
+) -> Result<Prepared> {
+    ensure!(root.is_absolute(), "the live root must be an absolute path");
+    let Channels {
+        stations,
+        skipped,
+        parser_identity,
+    } = admit_region(region, metadata).map_err(station_sources::Rejected)?;
+    let Metadata {
+        bytes: stationxml,
+        retrieved_unix_nanos,
+        session,
+        source_url,
+        ..
+    } = *metadata;
 
     let base = root.join("base");
     fs::create_dir_all(&base)?;
@@ -366,22 +436,23 @@ fn write_with_rolling_root(
         &serde_json::to_vec_pretty(&policy(region))?,
         &format!("shakemon.live.{}", region.id),
     )?;
-    let descriptor = json!({
+    let mut descriptor = json!({
         "schema_version": "eew.development-regional/1",
         "format": "mini_seed2",
         "connections": [{"id": "earthscope", "profiles": profiles}],
         "stations": stations.iter().map(|station| json!({"network": region.network,
             "station": station, "selected_connection": "earthscope"})).collect::<Vec<_>>(),
         "metadata": [{"path": metadata_path, "sha256": sha256(stationxml),
-            "provider_id": "earthscope-station", "endpoint_id": "earthscope-fdsnws-station-1",
+            "provider_id": metadata.provider, "endpoint_id": metadata.endpoint,
             "session_id": session, "retrieved_at": retrieved_unix_nanos,
             "source_url": source_url, "parser_identity": parser_identity}],
         "metadata_rights_reference": region.rights_reference,
         "station_queue_capacity": 48,
         "verified_station_assembly": {"release": "complete_triplet_or_deadline",
-            "maximum_wait_nanos": 5_000_000_000_u64,
-            "triplets": stations.iter().map(|station| COMPONENTS.map(|component|
-                canonical(region, station, component))).collect::<Vec<_>>()},
+            "maximum_wait_nanos": eew_core::MAX_COMPONENT_REORDER_WINDOW_NANOS,
+            "triplets": stations.iter().map(|station| json!({
+                "sources": COMPONENTS.map(|component| canonical(region, station, component)),
+                "maximum_wait_nanos": TRIPLET_WAIT_NANOS})).collect::<Vec<_>>()},
         "verified_station_response_preparation_utc_nanos": retrieved_unix_nanos,
         "verified_station_diagnostics": false,
         // Measured live on 2026-12-03: 44 stations write about 3 MB/s of
@@ -402,6 +473,9 @@ fn write_with_rolling_root(
         "verified_direct_motion": grid,
         "verified_observed_policy": policy,
     });
+    if region.id == SOUTHERN_CALIFORNIA.id {
+        set_installed_intake(&mut descriptor);
+    }
     let descriptor_path = base.join("regional.json");
     fs::write(&descriptor_path, serde_json::to_vec_pretty(&descriptor)?)?;
     let rolling_path = root.join("rolling.json");
@@ -424,6 +498,47 @@ fn write_with_rolling_root(
             .map(|station| (*station).to_owned())
             .collect(),
     })
+}
+
+fn set_installed_intake(descriptor: &mut Value) -> bool {
+    let waits_changed = set_triplet_waits(descriptor);
+    let epochs =
+        json!({"records_per_epoch": CAPTURE_EPOCH_RECORDS, "maximum_epochs": CAPTURE_EPOCHS});
+    if descriptor["verified_buffered_capture"] == true
+        && descriptor["verified_raw_capture_epochs"] == epochs
+    {
+        return waits_changed;
+    }
+    descriptor["verified_buffered_capture"] = json!(true);
+    descriptor["verified_raw_capture_epochs"] = epochs;
+    true
+}
+
+/// Quiet HN records span about 6-7 s, so a station's three components finish
+/// up to 6.8 s apart (live, 2026-12-04). The shared 5 s wait released 30% of
+/// windows with two components, which leaves no PGA and resets the motion
+/// filters. The shared wait stops at 5 s; each declared triplet may select
+/// the complete-triplet release's 8 s ceiling. Older caches list each triplet
+/// as a bare source array, which keeps the shared wait.
+fn set_triplet_waits(descriptor: &mut Value) -> bool {
+    let assembly = &mut descriptor["verified_station_assembly"];
+    if assembly["release"] != "complete_triplet_or_deadline" {
+        return false;
+    }
+    let Some(triplets) = assembly["triplets"].as_array_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for triplet in triplets {
+        if triplet.is_array() {
+            *triplet = json!({"sources": triplet.take()});
+        }
+        if triplet["maximum_wait_nanos"] != TRIPLET_WAIT_NANOS {
+            triplet["maximum_wait_nanos"] = json!(TRIPLET_WAIT_NANOS);
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn grid_cells(region: &Region) -> u64 {
@@ -480,9 +595,51 @@ fn prepare_for_rolling(
         region,
         root,
         rolling_root,
-        &response.body,
-        now_unix_nanos,
-        &session,
-        &request.url,
+        &Metadata::primary(
+            region,
+            &response.body,
+            now_unix_nanos,
+            &session,
+            &request.url,
+        ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::regional_station::assembly::PhysicalAssembly;
+
+    #[test]
+    fn installed_triplets_wait_for_all_three_components() -> Result<()> {
+        let sources = [
+            "FDSN:CI_USC__H_N_E",
+            "FDSN:CI_USC__H_N_N",
+            "FDSN:CI_USC__H_N_Z",
+        ];
+        // An older installed cache: bare source arrays under the shared wait.
+        let mut descriptor = json!({"verified_station_assembly": {
+            "release": "complete_triplet_or_deadline",
+            "maximum_wait_nanos": eew_core::MAX_COMPONENT_REORDER_WINDOW_NANOS,
+            "triplets": [sources]}});
+        assert!(set_triplet_waits(&mut descriptor));
+        assert_eq!(
+            descriptor["verified_station_assembly"]["triplets"],
+            json!([{"sources": sources, "maximum_wait_nanos": TRIPLET_WAIT_NANOS}])
+        );
+        assert!(!set_triplet_waits(&mut descriptor));
+        let assembly = &descriptor["verified_station_assembly"];
+        serde_json::from_value::<PhysicalAssembly>(assembly.clone())?.resolve()?;
+
+        // The shared wait itself stays under its five-second ceiling.
+        let mut shared = assembly.clone();
+        shared["maximum_wait_nanos"] = json!(TRIPLET_WAIT_NANOS);
+        shared["triplets"] = json!([sources]);
+        assert!(
+            serde_json::from_value::<PhysicalAssembly>(shared)?
+                .resolve()
+                .is_err()
+        );
+        Ok(())
+    }
 }

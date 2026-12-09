@@ -72,6 +72,7 @@ mod rt0_windows_host_verification;
 mod runtime;
 mod sample_grid;
 mod seedlink_ingress;
+pub mod station_coverage;
 mod station_motion;
 mod stationxml_refresh;
 mod stationxml_store;

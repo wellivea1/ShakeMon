@@ -160,6 +160,52 @@ pub fn field_coloured(ui: &mut Ui, label: &str, value: &str, colour: Rgb) {
     });
 }
 
+pub(super) fn tab_button(ui: &mut Ui, selected: bool, title: &str) -> egui::Response {
+    let text = egui::WidgetText::from(title).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        ui.available_width(),
+        egui::TextStyle::Button,
+    );
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(text.size().x + 18., 26.), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, title)
+    });
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, 2., paint(neutral::SURFACE_2));
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.shrink(1.),
+            2.,
+            egui::Stroke::new(1_f32, paint(neutral::BORDER_STRONG)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    ui.painter().galley(
+        rect.center() - text.size() * 0.5,
+        text,
+        paint(if selected {
+            neutral::TEXT_PRIMARY
+        } else {
+            neutral::TEXT_SECONDARY
+        }),
+    );
+    if selected {
+        let y = rect.bottom() - 1.;
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.left() + 5., y),
+                egui::pos2(rect.right() - 5., y),
+            ],
+            egui::Stroke::new(2_f32, paint(neutral::ACCENT)),
+        );
+    }
+    response
+}
+
 /// Fixed-position tab row; its selection is local to this instance of the workspace.
 pub(super) fn tabs(ui: &mut Ui, id: &str, labels: &[&str]) -> usize {
     let key = ui.make_persistent_id(id);
@@ -169,7 +215,9 @@ pub(super) fn tabs(ui: &mut Ui, id: &str, labels: &[&str]) -> usize {
         .min(labels.len().saturating_sub(1));
     ui.horizontal_wrapped(|ui| {
         for (index, label) in labels.iter().enumerate() {
-            ui.selectable_value(&mut selected, index, *label);
+            if tab_button(ui, selected == index, label).clicked() {
+                selected = index;
+            }
         }
     });
     ui.data_mut(|d| d.insert_temp(key, selected));

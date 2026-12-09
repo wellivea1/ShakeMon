@@ -68,16 +68,16 @@ impl BackendService {
             return Ok(None);
         }
         let now = self.publication_clock.now()?;
-        let (product, timed) = self.regional_decision_product(nowcast, None, now)?;
+        let (product, needs_heartbeat) = self.regional_decision_product(nowcast, None, now)?;
         let Some(product) = product else {
-            if timed
+            if needs_heartbeat
                 && let Some(owner) = self
                     .live_station
                     .as_mut()
                     .and_then(|station| station.regional_decision.as_mut())
                 && owner.heartbeat_due(now.monotonic)
             {
-                // Advance the writer clock with the original product and lease.
+                // Advance the writer clock without revising the status or its evidence.
                 return Ok(self.with_clock_if_continuous(None));
             }
             return Ok(None);
@@ -153,9 +153,13 @@ impl BackendService {
                 reason: Reason::RegistryMismatch,
             }
         };
-        let timed = matches!(
+        let needs_heartbeat = matches!(
             &status,
-            Status::Active { .. } | Status::EvaluatedBelowThreshold { .. }
+            Status::Active { .. }
+                | Status::EvaluatedBelowThreshold { .. }
+                | Status::Unavailable {
+                    reason: Reason::AwaitingDecision | Reason::ParentUnavailable,
+                }
         );
         let payload = serde_json::to_value(CurrentSiteDecision {
             schema_version: SCHEMA.to_owned(),
@@ -185,7 +189,7 @@ impl BackendService {
         let id = identity(PRODUCT_ID)?;
         let previous = store.get(&id);
         if previous.is_some_and(|p| p.payload == payload && p.lineage == lineage) {
-            return Ok((None, timed));
+            return Ok((None, needs_heartbeat));
         }
         let at = ProtocolTimestamp::from_utc(now.utc.utc());
         let product = ProductEnvelope {
@@ -206,7 +210,7 @@ impl BackendService {
             canonical_content: None,
             payload,
         };
-        Ok((Some(product), timed))
+        Ok((Some(product), needs_heartbeat))
     }
 }
 

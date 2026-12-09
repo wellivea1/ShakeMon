@@ -954,6 +954,7 @@ fn path_identity_bytes(path: &Path) -> Vec<u8> {
 pub struct ImmutableObjectWriter {
     temporary: NamedTempFile,
     final_path: PathBuf,
+    publish_path: PathBuf,
     root: PathBuf,
     bytes_written: u64,
 }
@@ -970,15 +971,25 @@ impl ImmutableObjectWriter {
         if final_path.exists() {
             return Err(CaptureError::ImmutableObjectExists { path: final_path });
         }
+        // tempfile uses the supplied names directly for Win32 promotion.
+        // Keep the configured name for receipts and use the verbatim directory
+        // for both filesystem operations, as FilesystemCaptureStorage does.
+        #[cfg(windows)]
+        let operation_root = fs::canonicalize(&root)
+            .map_err(|e| CaptureError::io("identify_object_directory", &root, e))?;
+        #[cfg(not(windows))]
+        let operation_root = root.clone();
+        let publish_path = operation_root.join(file_name);
         let temporary = Builder::new()
             .prefix(".eew-object-")
             .suffix(".tmp")
-            .tempfile_in(&root)
+            .tempfile_in(&operation_root)
             .map_err(|source| CaptureError::io("create_temporary_object", &root, source))?;
         Ok(Self {
             temporary,
             final_path,
-            root,
+            publish_path,
+            root: operation_root,
             bytes_written: 0,
         })
     }
@@ -1019,7 +1030,7 @@ impl ImmutableObjectWriter {
         let final_path = self.final_path.clone();
         let finalized = self
             .temporary
-            .persist_noclobber(&final_path)
+            .persist_noclobber(&self.publish_path)
             .map_err(|error| {
                 if error.error.kind() == std::io::ErrorKind::AlreadyExists {
                     CaptureError::ImmutableObjectExists {
@@ -1368,6 +1379,26 @@ mod tests {
         let link_request = deletion_request("link.eewc", bytes)?;
         assert!(storage.delete_exact_object(&link_request).is_err());
         assert_eq!(fs::read(target)?, bytes);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn long_station_policy_path_publishes_without_changing_the_configured_receipt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let mut root = temp.path().to_path_buf();
+        while root.as_os_str().len() < 240 {
+            root = root.join("nested-station-directory");
+        }
+        fs::create_dir_all(&root)?;
+        let name = format!("{}.bin", "a".repeat(64));
+        let mut w = ImmutableObjectWriter::create(&root, &name)?;
+        w.write(b"original station proof")?;
+        let receipt = w.promote()?;
+        assert_eq!(receipt, root.join(&name));
+        assert_eq!(fs::read(&receipt)?, b"original station proof");
+        assert!(ImmutableObjectWriter::create(&root, &name).is_err());
         Ok(())
     }
 

@@ -102,8 +102,10 @@ If intake reaches a different epoch without a prepared response, the affected
 channel reports
 `displacement_response_not_prepared`. Response design happens during the bounded
 preparation stage. Identical response and filter inputs can share a design.
-The `station_response_preparation.reused_designs` count records those shared
-calculations. Each channel retains its own snapshot and epoch identity.
+Successive runs of one rolling supervisor also share designs while the declared
+station set is unchanged. The `station_response_preparation.reused_designs`
+count records the shared calculations in that run. Each channel retains its own
+snapshot and epoch identity.
 The measurement remains experimental.
 
 In working-state mode, a processed station input records `assembly_started_at`
@@ -770,6 +772,11 @@ continues in order. The original run policy covers all directories together,
 including record and byte limits, free-space stops, duration, and reconnects.
 The recorded regional reader and cold checkpoint recovery use the layout
 retained in the original `start.json`.
+
+The installed Southern California profile uses 48 capture slots and 64 records
+per raw directory, with up to 64 directories per bounded run. The installed
+launcher can reuse a valid earlier metadata cache with these settings. Earlier
+descriptors and recordings retain their original pins.
 
 For each station, the configured capacity of 1–64 waiting references applies
 separately to its configured primary, its verified standby (if present), and

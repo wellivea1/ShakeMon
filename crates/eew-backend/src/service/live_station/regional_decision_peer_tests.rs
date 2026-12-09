@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use std::{error::Error, sync::Arc};
 
 use super::{
-    BackendService, CurrentSiteDecision, DirectMotionParent, PRODUCT_ID, Status,
+    BackendService, CurrentSiteDecision, DirectMotionParent, PRODUCT_ID, Reason, Status,
     below_issue_threshold,
 };
 
@@ -152,6 +152,28 @@ fn current_site_can_follow_a_new_quiet_grid_after_a_recorded_cancellation()
     let (decision_tx, decision_rx) =
         regional_publication_channel(&policy, &decisions, started.monotonic);
     service.attach_development_regional_decision(decision_rx)?;
+
+    // A healthy worker still publishes its clock when there is no alert or
+    // usable assessment for the console to display.
+    for reason in [Reason::AwaitingDecision, Reason::ParentUnavailable] {
+        let waiting = Status::Unavailable { reason };
+        if reason == Reason::ParentUnavailable {
+            decision_tx.offer_admitted(waiting.clone());
+        }
+        assert!(service.poll_development_regional_decision()?.is_some());
+        let _ = service.take_execution_snapshot();
+        assert_eq!(current_status(&mut service)?, waiting);
+        assert!(service.poll_development_regional_decision()?.is_none());
+        clock.advance(DurationNanos::from_nanos(250_000_000))?;
+        decision_tx.progress(clock.now()?.monotonic);
+        let heartbeat = service
+            .poll_development_regional_decision()?
+            .ok_or("waiting status heartbeat")?;
+        assert!(heartbeat.changes.is_empty());
+        assert_eq!(heartbeat.sequence, heartbeat.previous_sequence);
+        assert_eq!(current_status(&mut service)?, waiting);
+    }
+    let started = clock.now()?;
 
     let grids = publisher.update(&[healthy.clone(), strong.clone()], &clock)?;
     let initial = DirectMotionParent::of(grids.first().ok_or("original PGA grid")?)?;

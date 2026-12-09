@@ -56,7 +56,7 @@ ShakeMon                           Offline replay · Metropolitan France
 
                      Map fitted to admitted stations
 
-[Policy unavailable]
+[Shaking alerts unavailable]
  Offline station replay · 3 authored stations
  [Details]                         Details → Change region · Station feeds
 ~~~
@@ -75,7 +75,7 @@ sample and replay clocks, and current availability.
 | Switch confirmed | Bind the command to its expected service, prior epoch and requested session. Update region, map fit, roster, source and Watch together after matching completion and a coherent new snapshot. Delayed cuts from a prior epoch stay historical. Save the new region preference at this point. |
 | Slow verification | Keep tracking the submitted command. Hold the previous map and show **Still verifying the recording** until the command completes or the connection is lost. |
 | Refusal, loss or mismatch | Explain the failure and obtain a current cut. A new connection cancels any unfinished pinned preparation. Display the actual admitted session when ready. Withhold current numeric products until the clock and connection are established. |
-| Replay current | Identify **Offline station replay**. Use **Policy unavailable** when the pack has no applicable evaluation. An evaluated quiet interval has its own decision state. |
+| Replay current | Identify **Offline station replay**. Use **Shaking alerts unavailable** when the pack has no assessment for the location. An evaluated quiet interval has its own decision state. |
 
 Use native labelled choices with visible focus and selection. Tab reaches
 Region, Layout and Open. The arrow keys move within each choice group.

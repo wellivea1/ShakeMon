@@ -251,19 +251,19 @@ impl State {
         backend: &BackendView,
     ) -> Result<&'a MonitoredSite, &'static str> {
         let target = watch::Target::current(projected, backend)
-            .ok_or("No applicable registered site and observed-motion policy")?;
+            .ok_or("The alert service has not confirmed a saved location it can monitor.")?;
         if self
             .watch_site
             .saved
             .as_ref()
             .is_some_and(|saved| saved != &target)
         {
-            return Err("Remembered site or policy differs. Review it in Sites.");
+            return Err("The saved location or alert settings changed. Review them in Sites.");
         }
         projected
             .site(&target.site)
             .map(|site| &site.payload)
-            .ok_or("No applicable registered site and observed-motion policy")
+            .ok_or("The alert service has not confirmed a saved location it can monitor.")
     }
 
     pub(crate) fn can_remember_watch_site(&self) -> bool {
@@ -454,8 +454,9 @@ impl State {
         self.select_site(site_id.clone());
         if !backend_current {
             self.notice = Some(Notice {
-                text: "The frozen site is selected locally; backend verification waits for a coherent connection."
-                    .to_owned(),
+                text:
+                    "This location is selected. ShakeMon will check it when the service reconnects."
+                        .to_owned(),
                 error: true,
             });
             return;
@@ -888,7 +889,7 @@ fn selected_detail(
     if !backend_current {
         small(
             ui,
-            "Site mutations are unavailable until a coherent backend snapshot is current.",
+            "Wait for the service to reconnect before changing saved locations.",
         );
         ui.add_space(6.0);
     }

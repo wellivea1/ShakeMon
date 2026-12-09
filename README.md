@@ -19,7 +19,7 @@
 
 ## Try ShakeMon
 
-**Have a Windows x64 tester?** Check the MSI against the checksum supplied with your tester, then open it to install. Start the app from the versioned **ShakeMon** entry in Start. In the 0.1.14 tester, you can also leave **Open ShakeMon** selected on the Finish screen. The unsigned tester installs per user and includes the map, station service, and two recordings you can play offline. [Windows installation guide](guide/windows-install.md)
+**Have a Windows x64 PC?** Download the MSI and `SHA256SUMS.txt` from the [latest release](https://github.com/wellivea1/ShakeMon/releases/latest). Check the MSI against the checksum, then open it to install. Leave **Open ShakeMon** selected on the Finish screen, or start the app from the versioned **ShakeMon** entry in Start. The unsigned tester installs per user and includes the map, station service, and two recordings you can play offline. [Windows installation guide](guide/windows-install.md)
 
 <a id="historical-console"></a>
 <details>
@@ -43,9 +43,11 @@ Select **Use map + alert now**. The card identifies the local recording as **Aut
 
 ### Set up regional monitoring
 
-In the Windows tester, open **Monitoring setup**, choose **Southern California**, select **Use this region**, and leave **Connect to live data** enabled to receive selected stations through EarthScope. Turn live data off to switch to offline replay. **Metropolitan France** opens as an offline recording in this tester. [Supported regions and setup](guide/windows-install.md#install-and-start-monitoring)
+In the Windows tester, open **Tools → Station coverage**. Expand a preset to include or remove providers, search for individual stations under **Custom**, or select an area with **Box** or **Polygon** on the **Map** tab. **Apply coverage** saves the exact station subscriptions. The installed live profile processes the selected Southern California CI strong-motion stations. Other sources remain visible as catalog selections. [Station coverage and monitoring](guide/windows-install.md#install-and-start-monitoring)
 
 Open **Your location** and search for a place, pick a point on the map, or enter coordinates. Select **Save location** to store it privately on this computer. [Set your location](guide/console.md#set-your-location)
+
+Move the pointer to the top center of either map, or press **F10**, to open the program menu. **Workspaces** opens the station and network views. Under **Tools → Alert display and sound**, choose a sound and select **Test sound** to hear it: **Tap** and **Blip** are short, **Electro** is half a second, **Triad** and **Rise** last about a second and **Pulse** repeats for over three seconds. New installations start with sound off.
 
 ### Preview a sample alert
 
@@ -61,10 +63,12 @@ In **Map + alert**, open **Details → Preview an alert**. Select **End test** t
 
 | What changed | Where to look |
 | --- | --- |
-| **Stations, events, and shaking are on by default** | Open **Map + alert**. The layers show the data available in this session. Change them under **Details → Workspaces and map layers**. [Map and alert guide](guide/console.md#watch-map) |
+| **Stations, events, and shaking are on by default** | Open **Map + alert**. The layers show the data available in this session. Change them under **Details → Map**. [Map and alert guide](guide/console.md#watch-map) |
 | **Live feed startup shows progress** | Open **Details → Setup and status → Seismic data**. ShakeMon prepares station responses, connects, and waits for data automatically while the map is open. Preparation can take a minute or more. **Receiving** counts stations with current verified data. **Station data delayed** appears when those readings age out. Use **Retry live data** after a reported startup failure. [Seismic data status](guide/console.md#set-up-shakemon) |
-| **Your saved location is easier to see at night** | Turn on **Night palette** under **Details → Workspaces and map layers**. The **Your location** label has more space beside the marker and stays legible on the dark map. [Set your location](guide/console.md#set-your-location) |
+| **Your saved location is easier to see at night** | Turn on **Night palette** under **Details → Map**. The **Your location** label has more space beside the marker and stays legible on the dark map. [Set your location](guide/console.md#set-your-location) |
 | **Clearer alert status in Windows tester 0.1.14** | The lower-left card says **No shaking alert** while ShakeMon is monitoring your location and there is no active alert. Open **Details → Setup and status → Alerts** for **On in this window**, **Waiting for usable measurements**, or the reason alerts are paused. [Map and alert guide](guide/console.md#watch-map) |
+| **ShakeMon keeps monitoring after you close the map** | Closing the map leaves the ShakeMon icon in the notification area. Select it to reopen the map, or open its menu and choose **Quit ShakeMon** to stop monitoring. [Restart and removal](guide/windows-install.md#restart-repair-and-removal) |
+| **A first install opens on the map** | The setup guide appears over a map without station or science panels. Your chosen layout returns after setup. [Set up ShakeMon](guide/console.md#set-up-shakemon) |
 | **Setup wizard in Windows tester 0.1.14** | Open the MSI to see the installation folder, review, progress, and Finish screens. Reopen the same version’s MSI for **Repair** or **Remove**. [Install and maintain ShakeMon](guide/windows-install.md#restart-repair-and-removal) |
 
 <a id="what-works"></a>
@@ -72,7 +76,7 @@ In **Map + alert**, open **Details → Preview an alert**. Select **End test** t
 
 ## Three workspaces
 
-Choose what opens first. From **Map + alert**, use **Details → Workspaces and map layers** to visit the other workspaces. [Choose your starting layout](guide/getting-started.md#choose-your-starting-layout)
+Choose what opens first. From **Map + alert**, use **Details → Workspaces** to visit the other workspaces. [Choose your starting layout](guide/getting-started.md#choose-your-starting-layout)
 
 | Workspace | What you can do |
 | --- | --- |
@@ -86,7 +90,7 @@ Choose what opens first. From **Map + alert**, use **Details → Workspaces and 
 
 ## Trust and project status
 
-ShakeMon has received live Southern California station data. Controlled and retained sessions exercise in-app alert updates and expiry. Alert accuracy, warning lead time, and long-term service availability are still being evaluated. Desktop notifications, sound, public delivery, and automated protective action are disabled. [GlobalQuake workflow comparison and remaining work](guide/operator-parity.md)
+ShakeMon has received live Southern California station data. Controlled and retained sessions exercise in-app alert updates and expiry. Alert accuracy, warning lead time, and long-term service availability are still being evaluated. Optional sound accompanies a current in-window alert at the saved location. Desktop notifications, public delivery, and automated protective action are disabled. [GlobalQuake workflow comparison and remaining work](guide/operator-parity.md)
 
 ShakeMon distinguishes station readings, shaking measured nearby, and estimates based on an earthquake source. When the data cannot support an estimate for an area, the map leaves it blank. [Reading the data](guide/reading-the-data.md) · [Historical replay](guide/historical-replay.md)
 

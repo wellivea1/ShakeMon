@@ -2,6 +2,11 @@
 
 [Install the Windows tester](windows-install.md) · [Windows developer rehearsal](windows-test-release.md) · [Desktop design language](design-language.md) · [Local service](reference/local-service.md)
 
+The Windows tester MSI opens a per-user setup wizard. It shows the version and
+folder, asks for confirmation before installing, and reports progress and
+completion. **Finish** can open ShakeMon. Rerunning the same MSI offers
+**Repair** and **Remove**. [Tester installation](windows-install.md)
+
 The proposed Windows x64 installer opens a branded, per-user wizard from `ShakeMon-Setup-x64.exe`. A clean installation includes the desktop console, its paired background daemon and two offline station replays. **Finish** can open ShakeMon, where the user chooses a region and can set up personal live test alerts. **Map + alert** is the default starting layout.
 
 ## Installer screens
@@ -83,10 +88,14 @@ and catalog. `ShakeMon.exe --check-payload` verifies those installed bytes
 without opening a window or starting the pair. Opening `ShakeMon.exe` starts
 the offline daemon and verifies that its owned process is serving the new
 local pipe before opening the console. The console receives the absolute
-catalog path and its original digest. Closing the console leaves the offline
-daemon available. Opening `ShakeMon.exe` again uses the same owner for that
-Windows user, session and version directory. `ShakeMon.exe --stop`
-terminates that owner's offline process group.
+catalog path and its original digest. The console starts without a
+terminal window. While the owner runs, ShakeMon shows an icon in the
+notification area. Its menu opens the map or quits ShakeMon, which stops
+the service the same way as `--stop`. Closing the console leaves the
+daemon available and, once per session, says so in a notification.
+Opening `ShakeMon.exe` again uses the same owner for that Windows user,
+session and version directory and brings an open map to the front.
+`ShakeMon.exe --stop` terminates that owner's offline process group.
 
 An offline rehearsal stage compiles an offline-only launcher. A bounded
 regional development tester stage also starts the offline service and opens
@@ -145,9 +154,12 @@ exact candidate and its bundled authored replay.
 
 Use the staged launcher and its independently recorded receipt SHA-256.
 Use a new three-part Windows Installer version for each candidate.
-The Windows x64 build path has been exercised with WiX 5.0.2.
+Install the WixToolset.UI extension that matches the packaging host's WiX
+version. The wizard build has been exercised with WiX 7.0.1.
 
 ```powershell
+wix extension add -g WixToolset.UI.wixext/7.0.1
+
 python tools/build-windows-msi.py FRESH_STAGE FRESH_MSI_OUTPUT `
     --launcher-receipt-sha256 LAUNCHER_RECEIPT_SHA256 `
     --version 0.1.1 --wix PATH_TO_WIX_EXE
@@ -156,7 +168,8 @@ python tools/build-windows-msi.py FRESH_STAGE FRESH_MSI_OUTPUT `
 This builds the unsigned `ShakeMon-x64.msi` and its `msi-build-receipt.json`.
 The builder checks the pinned receipt chain and snapshots the verified files
 before WiX reads them. Standard Windows Installer validation runs before the
-output appears. WiX reports the current-user file locations.
+output appears. The receipt identifies the wizard authoring and WiX UI
+extension used for the build.
 
 The MSI installs the paired runtime, both offline replays and the icon under
 `Versions\VERSION` in the program directory. The default program directory
@@ -243,11 +256,11 @@ Keep the setup sheet above the map, at the upper right on wide windows. The lowe
 | Monitored site | **Set your location…**: search the bundled place names offline, **Choose on map**, or enter coordinates; review the private local save. [Set your location](console.md#set-your-location) | Reuse the existing site registry, revision and profile. An out-of-scope site needs a supported site or region. A refusal leaves the prior site valid for its prior scope. |
 | Feed checks | Show the test feed profile and one row each for connection, eligible receipts, clock quality and applicable local policy. **Check again** or **Open offline replay** when unavailable. | Use one current coherent cut. Distinguish no configured profile, feed connection loss, unusable or stale data, unavailable clock and unavailable policy. Show the original sample time and receipt age in Details. |
 | Review local alerts | Review the site, the observed or conditional basis supported by the active profile and the in-app presentation. Offer **Try a display test** and **Enable personal test alerts**. | Display the test in a clearly labelled sample card in the sheet. The current Watch card stays visible. A real alert closes the display test. The sample never enters policy or decision history. Enabling binds the site and eligible policy to Watch. The current cut determines the next state. |
-| Watch | Single card with source, local state and **Details**. Include **Personal testing setup…**, **Change region…** and **Startup layout…** in Details and the analytical Tools menu. **Open offline replay** returns directly to the selected region's bundled replay. | Retain the exact mode, site, policy, input lineage, decision identity, revision and lease. Historical terminal records keep their original state and are never shown as a new alert on a fresh connection. |
+| Watch | Single card with source, local state and **Details**. Include **Review alert setup…**, **Change region…** and **Startup layout…** in Details and the analytical Tools menu. **Open offline replay** returns directly to the selected region's bundled replay. | Retain the exact mode, site, policy, input lineage, decision identity, revision and lease. Historical terminal records keep their original state and are never shown as a new alert on a fresh connection. |
 
 During a region change, the draft lives in the sheet. Keep the admitted map and its original source label. On submission, mark the change pending and withhold current decisions once their source authority is uncertain. Accept a matching terminal command result and a coherent snapshot for the requested session before saving the new preference. Keep tracking a slow command and show progress. On connection loss or refusal, refresh and present the actual admitted session. An accepted region transition updates map extent, traces and Watch together. [Session switching contract](windows-test-release.md#region-selection-and-the-quiet-map)
 
-The card has distinct **Insufficient input**, **Policy unavailable**, **Site evaluated below threshold**, and **Alert status unavailable** states. Issue and update include the admitted revision. Cancellation and expiry use explicit terminal text. A disconnect removes the old current decision and its map action. On reconnect use the latest signed admitted state and retain its original clocks. A recovering feed first has to supply usable current evidence for a new evaluation. [Operator parity and acceptance](operator-parity.md#how-to-test-the-milestone)
+The card distinguishes **No shaking alert** during verified monitoring, **Waiting for usable shaking data** when measurements fall short of coverage, and **Alert status unavailable** for a lost or unverifiable state. Issue and update include the admitted revision. Cancellation and expiry use explicit terminal text. A disconnect removes the old current decision and its map action. On reconnect use the latest signed admitted state and retain its original clocks. A recovering feed first has to supply usable current evidence for a new evaluation. [Operator parity and acceptance](operator-parity.md#how-to-test-the-milestone)
 
 For a lab profile that allows unqualified host UTC, a usable producer monotonic lease can support the local Watch test. Keep the clock qualification visible. Missing, regressing or unbound lease timing withholds current decisions. Apply any stronger clock checks declared by the live profile. A connection alone supplies no evaluated quiet state.
 

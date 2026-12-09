@@ -142,3 +142,36 @@ class MsiMaintenanceFolderTest(TestCase):
         self.assertEqual(folders["UseSavedInstallFolder"], "Installed AND SAVEDINSTALLFOLDER")
         self.assertTrue(folders["UseRequestedInstallFolder"].startswith("NOT Installed AND "))
         self.assertTrue(folders["UseDefaultInstallFolder"].startswith("NOT Installed AND "))
+
+
+class MsiWizardTest(TestCase):
+    def setUp(self):
+        folder = Path(__file__).parent / "windows-installer"
+        self.ns = {"w": builder["NAMESPACE"]}
+        self.product = ElementTree.parse(folder / "Product.wxs").getroot()
+        self.ui = ElementTree.parse(folder / "SetupUI.wxs").getroot()
+
+    def test_the_msi_opens_setup_or_maintenance_before_progress(self):
+        self.assertIsNotNone(self.product.find(".//w:UIRef[@Id='ShakeMonSetup']", self.ns))
+        visible = {
+            item.attrib["Dialog"]: item.attrib
+            for item in self.ui.findall(".//w:InstallUISequence/w:Show", self.ns)
+        }
+        self.assertEqual(visible["ShakeMonWelcome"]["Condition"], "NOT Installed")
+        self.assertIn("Installed", visible["ShakeMonMaintenance"]["Condition"])
+        self.assertIn("NOT Preselected", visible["ShakeMonMaintenance"]["Condition"])
+        self.assertTrue(all(dialog["Before"] == "ProgressDlg" for dialog in visible.values()))
+        self.assertIsNotNone(self.ui.find(".//w:DialogRef[@Id='ProgressDlg']", self.ns))
+
+    def test_finish_only_opens_the_launcher_after_a_selected_fresh_install(self):
+        finish = {
+            item.attrib["Event"]: item.attrib
+            for item in self.ui.findall(".//w:Publish[@Dialog='ExitDialog'][@Control='Finish']", self.ns)
+        }
+        self.assertEqual(finish["DoAction"]["Value"], "OpenInstalledShakeMon")
+        self.assertEqual(finish["DoAction"]["Condition"], "NOT Installed AND WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1")
+        self.assertGreater(int(finish["EndDialog"]["Order"]), int(finish["DoAction"].get("Order", 1)))
+        launch = self.ui.find(".//w:CustomAction[@Id='OpenInstalledShakeMon']", self.ns)
+        self.assertEqual(launch.attrib["FileRef"], "ShakeMonLauncher")
+        self.assertEqual(launch.attrib["Execute"], "immediate")
+        self.assertIsNone(self.ui.find(".//w:InstallExecuteSequence", self.ns))

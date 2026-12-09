@@ -10,6 +10,7 @@ inspect changing products and replay controls before preparing a dataset.
 - Use a working Rust installation with the native build and linker tools for
   your platform. The repository selects **Rust 1.97.0**, Rust 2024, Clippy and
   rustfmt through [rust-toolchain.toml](../rust-toolchain.toml).
+- Linux console builds require ALSA development headers (the Debian and Ubuntu package is `libasound2-dev`).
 - Run the console in a desktop graphics session. Its wgpu backends cover
   Windows, Linux and macOS; a configured backend is not a claim that every
   device or platform is qualified.

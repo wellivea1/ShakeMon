@@ -41,10 +41,12 @@ pub(super) fn paint(painter: &Painter, rect: Rect, ink: Color32) {
 pub(super) fn icon() -> IconData {
     const SIZE: u16 = 64;
     let mut rgba = Vec::with_capacity(usize::from(SIZE).pow(2) * 4);
+    // Center the traces on their ink bounds, as assets/brand/app-icon.svg does.
+    let ink = Rect::from_points(&TRACES.concat()).center();
     for y in 0..SIZE {
         for x in 0..SIZE {
             let at = pos2(f32::from(x) + 0.5, f32::from(y) + 0.5);
-            let p = (at - pos2(32., 32.)) / 0.85 + pos2(32., 34.).to_vec2();
+            let p = (at - pos2(32., 32.)) / 0.85 + ink.to_vec2();
             let distance = TRACES
                 .iter()
                 .flat_map(|line| line.windows(2))
@@ -72,5 +74,21 @@ pub(super) fn icon() -> IconData {
         rgba,
         width: u32::from(SIZE),
         height: u32::from(SIZE),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_window_icon_centers_the_traces_in_the_tile() {
+        let icon = super::icon();
+        let lit = |row: usize| {
+            icon.rgba[row * 64 * 4..(row + 1) * 64 * 4]
+                .chunks(4)
+                .any(|pixel| pixel[1] > 150)
+        };
+        let top = (0..64).find(|&row| lit(row)).unwrap_or(0);
+        let bottom = (0..64).rev().find(|&row| lit(row)).unwrap_or(0);
+        assert!(top.abs_diff(63 - bottom) <= 1, "{top} {bottom}");
     }
 }

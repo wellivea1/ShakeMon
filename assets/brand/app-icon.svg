@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
   <title id="title">ShakeMon application icon</title>
   <rect width="64" height="64" rx="8" fill="#183638"/>
-  <g transform="translate(4.8 3.1) scale(.85)">
+  <g transform="translate(4.8 7.775) scale(0.85)">
   <g fill="none" stroke="#dae9d8" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
     <polyline points="5,21 18,21 24,17 28,24 34,9 39,22 46,19 59,19"/>
     <polyline points="5,33 16,33 23,30 28,36 34,22 39,34 47,30 59,30"/>

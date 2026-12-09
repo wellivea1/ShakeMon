@@ -33,7 +33,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use super::{
-    MAX_DESCRIPTOR_BYTES, PredecessorInput, RegionalRunOptions, read_bounded, run_with_options,
+    MAX_DESCRIPTOR_BYTES, PredecessorInput, RegionalRunOptions, ResponseDesigns, read_bounded,
+    run_with_options,
 };
 
 pub const LEDGER_SCHEMA: &str = "eew.development-regional.rolling-ledger/1";
@@ -594,6 +595,7 @@ where
         "working_state":options.working_retirement,"continuation":"local_public_terms"}))?;
     let mut runs = 0_u64;
     let mut stop_reason = "shutdown";
+    let response_designs = ResponseDesigns::default();
     loop {
         if *shutdown.borrow() {
             break;
@@ -628,6 +630,7 @@ where
                 shadow_dsp: options.shadow_dsp,
                 station_motion: options.station_motion,
                 journal_segment_bytes: options.journal_segment_bytes,
+                response_designs: response_designs.clone(),
             },
             run_stop,
         );

@@ -7,9 +7,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use eew_core::station_coverage::StationCoverage;
 use serde::{Deserialize, Serialize};
 
-use super::{Prepared, SOUTHERN_CALIFORNIA, prepare_for_rolling, sha256};
+use super::{Prepared, SOUTHERN_CALIFORNIA, sha256, station_sources};
 
 const METADATA_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_PREFERENCE_BYTES: u64 = 8192;
@@ -32,7 +33,13 @@ pub enum SetupOutcome {
     Disabled = 11,
     Unsupported = 12,
     Unreadable = 13,
-    PreparationFailed = 14,
+    MetadataUnreachable = 15,
+    MetadataRejected = 16,
+    LocalFailure = 17,
+    Busy = 18,
+    NoStations = 19,
+    InventoryOnly = 20,
+    NoSelectedMetadata = 21,
 }
 
 impl From<SetupOutcome> for ExitCode {
@@ -71,12 +78,25 @@ fn read_preference<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Op
     }
 }
 
+fn coverage(settings: &Path) -> io::Result<Option<StationCoverage>> {
+    StationCoverage::load(&settings.join("station-coverage.json"))
+}
+
 fn live_choice(settings: &Path) -> SetupOutcome {
     match read_preference::<Choice>(&settings.join("live-data.json")) {
         Ok(Some(choice)) if choice.schema_version == 1 && choice.connect => {}
         Ok(Some(choice)) if choice.schema_version == 1 => return SetupOutcome::Disabled,
         Ok(None) => {}
         _ => return SetupOutcome::Unreadable,
+    }
+    match coverage(settings) {
+        Ok(Some(plan)) if plan.stations.is_empty() => return SetupOutcome::NoStations,
+        Ok(Some(plan)) if plan.installed_stations().next().is_none() => {
+            return SetupOutcome::InventoryOnly;
+        }
+        Ok(Some(_)) => return SetupOutcome::Ready,
+        Ok(None) => {}
+        Err(_) => return SetupOutcome::Unreadable,
     }
     match read_preference::<String>(&settings.join("startup-region.json")) {
         Ok(Some(region)) if region == SOUTHERN_CALIFORNIA.id => SetupOutcome::Ready,
@@ -90,6 +110,10 @@ fn live_root(settings: &Path) -> PathBuf {
     settings.join("live").join(SOUTHERN_CALIFORNIA.id)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("another ShakeMon process owns the installed live setup")]
+struct Busy;
+
 fn lock(root: &Path) -> Result<File> {
     fs::create_dir_all(root)?;
     let file = OpenOptions::new()
@@ -98,8 +122,11 @@ fn lock(root: &Path) -> Result<File> {
         .create(true)
         .truncate(false)
         .open(root.join("installed-owner.lock"))?;
-    file.try_lock()
-        .context("another ShakeMon process owns the installed live setup")?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Err(Busy.into()),
+        Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
     Ok(file)
 }
 
@@ -116,7 +143,13 @@ fn generation_root(root: &Path, generation: i64) -> PathBuf {
     root.join(format!("metadata-{generation}"))
 }
 
-fn read_cache(root: &Path) -> Result<(PathBuf, PathBuf)> {
+struct CachedSetup {
+    descriptor: PathBuf,
+    original_bytes: Vec<u8>,
+    rolling: PathBuf,
+}
+
+fn read_cache(root: &Path) -> Result<CachedSetup> {
     let ready = root.join(READY);
     let age = fs::metadata(&ready)?.modified()?.elapsed()?;
     ensure!(
@@ -131,17 +164,132 @@ fn read_cache(root: &Path) -> Result<(PathBuf, PathBuf)> {
     let generation = generation_root(root, cache.generation);
     let descriptor = generation.join("base").join("regional.json");
     let rolling = generation.join("rolling.json");
+    let original_bytes = read_bounded(&descriptor, 1_048_576)?;
     ensure!(
-        sha256(&read_bounded(&descriptor, 1_048_576)?) == cache.descriptor_sha256
+        sha256(&original_bytes) == cache.descriptor_sha256
             && sha256(&read_bounded(&rolling, MAX_PREFERENCE_BYTES)?) == cache.rolling_sha256,
         "installed metadata cache pins did not match"
     );
-    Ok((descriptor, rolling))
+    Ok(CachedSetup {
+        descriptor,
+        original_bytes,
+        rolling,
+    })
 }
 
-fn prepare_cache(root: &Path, now_unix_nanos: i64) -> Result<()> {
+#[derive(Debug, thiserror::Error)]
+#[error("the selected station sources have no admitted three-component response in this inventory")]
+struct NoSelectedMetadata;
+
+fn select_stations(descriptor: &mut serde_json::Value, choice: &StationCoverage) -> Result<bool> {
+    use std::collections::BTreeSet;
+    let requested: BTreeSet<_> = choice.installed_stations().collect();
+    let slots = descriptor["stations"]
+        .as_array_mut()
+        .context("installed station list")?;
+    let original = slots.len();
+    slots.retain(|s| {
+        s["network"] == "CI"
+            && s["station"]
+                .as_str()
+                .is_some_and(|code| requested.contains(code))
+    });
+    if slots.is_empty() {
+        return Err(NoSelectedMetadata.into());
+    }
+    if slots.len() == original {
+        return Ok(false);
+    }
+    let selected: BTreeSet<String> = slots
+        .iter()
+        .filter_map(|s| s["station"].as_str().map(str::to_owned))
+        .collect();
+    let profiles = descriptor["connections"][0]["profiles"]
+        .as_array_mut()
+        .context("installed station profiles")?;
+    // Generated installed profile filenames carry the exact station code.
+    profiles.retain(|p| {
+        p["path"]
+            .as_str()
+            .and_then(|path| {
+                Path::new(path)
+                    .file_stem()?
+                    .to_str()?
+                    .strip_prefix("profile-")
+            })
+            .is_some_and(|code| selected.contains(code))
+    });
+    ensure!(
+        profiles.len() == selected.len(),
+        "selected station profile pins do not match"
+    );
+    let groups = descriptor["verified_station_assembly"]["triplets"]
+        .as_array_mut()
+        .context("installed component groups")?;
+    groups.retain(|g| {
+        // Older caches list bare source arrays; current ones use objects.
+        g.get("sources")
+            .unwrap_or(g)
+            .get(0)
+            .and_then(serde_json::Value::as_str)
+            .and_then(|name| name.strip_prefix("FDSN:CI_")?.split_once('_'))
+            .is_some_and(|(code, _)| selected.contains(code))
+    });
+    ensure!(
+        groups.len() == selected.len(),
+        "selected station profile pins do not match"
+    );
+    Ok(true)
+}
+
+/// Older installed caches can reuse their verified instrument metadata even
+/// during a provider outage. Publish an additive, content-addressed run
+/// descriptor so all earlier run and descriptor pins keep their meaning.
+fn installed_descriptor(
+    original: PathBuf,
+    bytes: &[u8],
+    choice: Option<&StationCoverage>,
+) -> Result<PathBuf> {
+    let mut descriptor: serde_json::Value = serde_json::from_slice(bytes)?;
+    ensure!(
+        descriptor.is_object(),
+        "invalid installed regional descriptor"
+    );
+    let intake_changed = super::set_installed_intake(&mut descriptor);
+    let selection_changed = if let Some(choice) = choice {
+        select_stations(&mut descriptor, choice)?
+    } else {
+        false
+    };
+    if !intake_changed && !selection_changed {
+        return Ok(original);
+    }
+    let bytes = serde_json::to_vec_pretty(&descriptor)?;
+    let digest = sha256(&bytes);
+    let target = original.with_file_name(format!("regional-{digest}.json"));
+    if target.try_exists()? {
+        ensure!(
+            sha256(&read_bounded(&target, 1_048_576)?) == digest,
+            "upgraded descriptor pin did not match"
+        );
+    } else {
+        use std::io::Write;
+        let mut temp = tempfile::NamedTempFile::new_in(
+            original
+                .parent()
+                .context("installed descriptor directory")?,
+        )?;
+        temp.write_all(&bytes)?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(&target)?;
+    }
+    Ok(target)
+}
+
+fn prepare_cache(root: &Path, now_unix_nanos: i64, choice: Option<&StationCoverage>) -> Result<()> {
     let _owner = lock(root)?;
-    if read_cache(root).is_ok() {
+    if let Ok(cached) = read_cache(root) {
+        installed_descriptor(cached.descriptor, &cached.original_bytes, choice)?;
         return Ok(());
     }
     // Fresh preparations have their own paths. Prior run descriptors still
@@ -152,12 +300,17 @@ fn prepare_cache(root: &Path, now_unix_nanos: i64) -> Result<()> {
         descriptor,
         rolling,
         ..
-    } = prepare_for_rolling(
+    } = station_sources::prepare(
         &SOUTHERN_CALIFORNIA,
         &destination,
         &root.join("rolling"),
         now_unix_nanos,
-    )?;
+    )
+    .inspect_err(|_| {
+        // A network outage can last days. Reclaim an empty failed generation
+        // while retaining any materialized artifacts after a local write fault.
+        let _empty_generation = fs::remove_dir(&destination);
+    })?;
     let cache = Cache {
         schema_version: 1,
         generation: now_unix_nanos,
@@ -168,6 +321,10 @@ fn prepare_cache(root: &Path, now_unix_nanos: i64) -> Result<()> {
     serde_json::to_writer(temporary.as_file(), &cache)?;
     temporary.as_file().sync_all()?;
     temporary.persist(root.join(READY))?;
+    if choice.is_some() {
+        let cached = read_cache(root)?;
+        installed_descriptor(cached.descriptor, &cached.original_bytes, choice)?;
+    }
     Ok(())
 }
 
@@ -181,12 +338,28 @@ pub fn prepare_installed(settings: &Path) -> SetupOutcome {
     }
     let result = eew_core::Clock::now(&eew_core::SystemClock::new())
         .map_err(anyhow::Error::from)
-        .and_then(|now| prepare_cache(&live_root(settings), now.utc.utc().unix_nanos()));
+        .and_then(|now| {
+            prepare_cache(
+                &live_root(settings),
+                now.utc.utc().unix_nanos(),
+                coverage(settings)?.as_ref(),
+            )
+        });
     match result {
         Ok(()) => SetupOutcome::Ready,
         Err(error) => {
             tracing::warn!(%error, "station metadata preparation is unavailable");
-            SetupOutcome::PreparationFailed
+            if error.is::<NoSelectedMetadata>() {
+                SetupOutcome::NoSelectedMetadata
+            } else if error.is::<station_sources::Rejected>() {
+                SetupOutcome::MetadataRejected
+            } else if error.is::<station_sources::Unreachable>() {
+                SetupOutcome::MetadataUnreachable
+            } else if error.is::<Busy>() {
+                SetupOutcome::Busy
+            } else {
+                SetupOutcome::LocalFailure
+            }
         }
     }
 }
@@ -200,12 +373,18 @@ pub fn open_installed(settings: &Path) -> Result<(File, PathBuf, PathBuf)> {
     );
     let root = live_root(settings);
     let owner = lock(&root)?;
-    let (descriptor, rolling) = read_cache(&root)?;
+    let selection = coverage(settings)?;
+    let cached = read_cache(&root)?;
+    let descriptor = installed_descriptor(
+        cached.descriptor,
+        &cached.original_bytes,
+        selection.as_ref(),
+    )?;
     ensure!(
-        live_choice(settings) == SetupOutcome::Ready,
+        live_choice(settings) == SetupOutcome::Ready && coverage(settings)? == selection,
         "installed live station data preference changed during startup"
     );
-    Ok((owner, descriptor, rolling))
+    Ok((owner, descriptor, cached.rolling))
 }
 
 #[cfg(test)]
@@ -260,6 +439,56 @@ mod tests {
     }
 
     #[test]
+    fn custom_coverage_filters_every_subscribed_profile_and_preserves_original_metadata()
+    -> Result<()> {
+        use eew_core::station_coverage::{CoverageProvider, StationCoverage, StationSubscription};
+        use serde_json::json;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("regional.json");
+        let old = json!({"stations":[{"network":"CI","station":"USC"},{"network":"CI","station":"RPV"}],
+            "connections":[{"id":"earthscope","profiles":[{"path":"base/profile-RPV.toml","sha256":"r"},{"path":"base/profile-USC.toml","sha256":"u"}]}],
+            "verified_station_assembly":{"triplets":[["FDSN:CI_RPV__H_N_E","FDSN:CI_RPV__H_N_N","FDSN:CI_RPV__H_N_Z"],["FDSN:CI_USC__H_N_E","FDSN:CI_USC__H_N_N","FDSN:CI_USC__H_N_Z"]]},
+            "metadata":[{"sha256":"original"}]});
+        let bytes = serde_json::to_vec(&old)?;
+        fs::write(&path, &bytes)?;
+        let plan_path = dir.path().join("station-coverage.json");
+        let mut plan = StationCoverage::empty();
+        fs::write(&plan_path, serde_json::to_vec(&plan)?)?;
+        assert_eq!(live_choice(dir.path()), SetupOutcome::NoStations);
+        plan.stations.insert(StationSubscription {
+            provider: CoverageProvider::Resif,
+            network: "FR".into(),
+            station: "TEST".into(),
+        });
+        fs::write(&plan_path, serde_json::to_vec(&plan)?)?;
+        assert_eq!(live_choice(dir.path()), SetupOutcome::InventoryOnly);
+        plan.stations.insert(StationSubscription {
+            provider: CoverageProvider::Earthscope,
+            network: "CI".into(),
+            station: "USC".into(),
+        });
+        fs::write(&plan_path, serde_json::to_vec(&plan)?)?;
+        assert_eq!(live_choice(dir.path()), SetupOutcome::Ready);
+        let derived = installed_descriptor(path.clone(), &bytes, Some(&plan))?;
+        let output: serde_json::Value = serde_json::from_slice(&fs::read(derived)?)?;
+        assert_eq!(
+            output["stations"],
+            json!([{"network":"CI","station":"USC"}])
+        );
+        assert_eq!(
+            output["connections"][0]["profiles"],
+            json!([{"path":"base/profile-USC.toml","sha256":"u"}])
+        );
+        assert_eq!(
+            output["verified_station_assembly"]["triplets"],
+            json!([old["verified_station_assembly"]["triplets"][1]])
+        );
+        assert_eq!(output["metadata"], old["metadata"]);
+        assert_eq!(fs::read(path)?, bytes);
+        Ok(())
+    }
+
+    #[test]
     fn installed_preparation_is_pinned_and_live_ownership_is_exclusive() -> Result<()> {
         let home = tempfile::tempdir()?;
         let settings = home.path();
@@ -272,21 +501,32 @@ mod tests {
         fs::create_dir_all(generation.join("base"))?;
         let descriptor = generation.join("base").join("regional.json");
         let rolling = generation.join("rolling.json");
-        fs::write(&descriptor, b"descriptor")?;
+        let previous = br#"{"schema_version":"eew.development-regional/1","metadata":[{"sha256":"test pin"}]}"#;
+        fs::write(&descriptor, previous)?;
         fs::write(&rolling, b"rolling")?;
         fs::write(
             root.join(READY),
             serde_json::to_vec(&Cache {
                 schema_version: 1,
                 generation: 1,
-                descriptor_sha256: sha256(b"descriptor"),
+                descriptor_sha256: sha256(previous),
                 rolling_sha256: sha256(b"rolling"),
             })?,
         )?;
         let (owner, read_descriptor, read_rolling) = open_installed(settings)?;
+        assert_ne!(read_descriptor, descriptor);
+        assert_eq!(read_rolling, rolling);
+        assert_eq!(fs::read(&descriptor)?, previous);
+        let effective: serde_json::Value = serde_json::from_slice(&fs::read(&read_descriptor)?)?;
+        assert_eq!(effective["verified_buffered_capture"], true);
         assert_eq!(
-            (read_descriptor, read_rolling),
-            (descriptor.clone(), rolling)
+            effective["verified_raw_capture_epochs"]["records_per_epoch"],
+            64
+        );
+        assert_eq!(effective["metadata"][0]["sha256"], "test pin");
+        assert_eq!(
+            installed_descriptor(descriptor.clone(), previous, None)?,
+            read_descriptor
         );
         assert!(open_installed(settings).is_err());
         drop(owner);

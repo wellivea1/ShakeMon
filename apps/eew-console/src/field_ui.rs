@@ -441,7 +441,7 @@ fn unavailable(ui: &mut egui::Ui, projected: &Projected, selection: &Selection) 
     if selection.watch.is_some() {
         note(
             ui,
-            "The original Watch decision evidence is no longer current. Open the current assessment from Watch Details.",
+            "This assessment is out of date. Open Details on Map + alert to see current measurements.",
         );
         return;
     }
@@ -469,7 +469,7 @@ fn unavailable(ui: &mut egui::Ui, projected: &Projected, selection: &Selection) 
             if selection.original.is_some() {
                 "Selected source field is unavailable. Open the current revision in Events."
             } else {
-                "Field unavailable in the current coherent backend state."
+                "This layer is unavailable in the latest data from ShakeMon."
             }
         }),
     );
@@ -607,7 +607,7 @@ pub(crate) fn inspect_native_field(
                 } else {
                     note(
                         ui,
-                        "Values withheld: original publication/expiry or clock basis unavailable.",
+                        "Values are hidden because their timing or expiry could not be verified.",
                     );
                 }
                 field(
@@ -647,7 +647,7 @@ pub(crate) fn inspect_native_field(
                 } else {
                     note(
                         ui,
-                        "Values withheld: original source publication/expiry or replay clock unavailable.",
+                        "Values are hidden because the source timing or playback clock is unavailable.",
                     );
                 }
             }
@@ -690,7 +690,7 @@ pub(crate) fn inspect_native_field(
                 } else {
                     note(
                         ui,
-                        "Values withheld: original prediction parent clock/lease unavailable.",
+                        "Values are hidden because the forecast timing or expiry is unavailable.",
                     );
                 }
             }
@@ -722,7 +722,7 @@ pub(crate) fn inspect_native_field(
             } else {
                 note(
                     ui,
-                    "Values withheld: cell unavailable or current clock basis unknown.",
+                    "This cell has no usable value or its timing is unknown.",
                 );
             }
             field(ui, "Quality", &format!("{quality:?}"));
@@ -732,7 +732,7 @@ pub(crate) fn inspect_native_field(
     if live {
         note(
             ui,
-            "Development live shadow; host/source clocks and delivery accuracy unqualified.",
+            "Experimental live data. The system clock, source timing and delivery time are unverified.",
         );
     }
 }
@@ -1013,7 +1013,7 @@ mod tests {
         let p = projected(&[arrival(&grid, "selected")]);
         let outside = GeoPoint::new(38.0, -118.0, 0.0).expect("point");
         assert!(text(&p, "selected", &outside, Some(0.0)).contains("outside this original grid"));
-        assert!(text(&p, "gone", &outside, Some(0.0)).contains("Field unavailable"));
+        assert!(text(&p, "gone", &outside, Some(0.0)).contains("This layer is unavailable"));
         assert!(
             accessibility_text(&p, Some(&Selection::product("gone".into())), Some(&outside))
                 .contains("no retained values")

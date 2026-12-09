@@ -254,18 +254,33 @@ impl Atlas {
     pub(super) fn ready(&self) -> bool {
         !self.sheets.is_empty()
     }
+    pub(super) fn base(&mut self, p: &Painter, tx: DisplayTransform, dark: bool) {
+        self.base_extent(
+            p,
+            geographic_rect(tx, p.clip_rect()),
+            tx.kilometres_per_logical_pixel(),
+            |b| rect(tx, b),
+            dark,
+        );
+    }
     #[expect(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "Bundled sheet dimensions, source tile indices, and clamped display opacity are bounded."
     )]
-    pub(super) fn base(&mut self, p: &Painter, tx: DisplayTransform, dark: bool) {
+    pub(super) fn base_extent(
+        &mut self,
+        p: &Painter,
+        geo: Bounds,
+        km_per_point: f64,
+        project_bounds: impl Fn(Bounds) -> Rect + Copy,
+        dark: bool,
+    ) {
         self.poll();
         let view = p.clip_rect();
-        let geo = geographic_rect(tx, view);
         let dpi = p.pixels_per_point();
-        let detailed = tx.kilometres_per_logical_pixel() / f64::from(dpi) <= 4.;
+        let detailed = km_per_point / f64::from(dpi) <= 4.;
         if detailed {
             for (id, spec) in SPECS.iter().enumerate().skip(2) {
                 if !self.requested[id]
@@ -282,7 +297,7 @@ impl Atlas {
         let water = raster::colours(dark, true, false)[0];
         p.rect_filled(view, 0., water);
         if vector {
-            let earth = rect(tx, WORLD).intersect(view);
+            let earth = project_bounds(WORLD).intersect(view);
             if earth.is_positive() {
                 p.rect_filled(earth, 0., shade[0]);
             }
@@ -296,7 +311,7 @@ impl Atlas {
             if !intersects(geo, spec.bounds) {
                 continue;
             }
-            let bounds = rect(tx, spec.bounds);
+            let bounds = project_bounds(spec.bounds);
             let visible = view.intersect(bounds);
             if !visible.is_positive() {
                 continue;
@@ -310,7 +325,7 @@ impl Atlas {
                         return false;
                     }
                     let region = &SPECS[s.id];
-                    let r = rect(tx, region.bounds);
+                    let r = project_bounds(region.bounds);
                     r.shrink2(vec2(
                         r.width() / region.size[0] as f32 * 25.,
                         r.height() / region.size[1] as f32 * 25.,
@@ -395,7 +410,7 @@ impl Atlas {
             }
         }
         if vector && let Some(surfaces) = &self.surfaces {
-            surfaces.paint(p, tx, dark, water);
+            surfaces.paint(p, geo, project_bounds, dark, water);
         }
     }
 

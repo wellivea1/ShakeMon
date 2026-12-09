@@ -39,3 +39,5 @@ assets/brand/*.svg text eol=lf
 /AGENTS.md export-ignore
 /docs export-ignore
 /docs/** export-ignore
+
+assets/station-coverage/*.tsv text eol=lf

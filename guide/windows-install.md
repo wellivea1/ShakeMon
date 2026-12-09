@@ -11,53 +11,69 @@ Java or separate ShakeMon checkout. The package also opens offline.
    PowerShell command.
 
    ~~~powershell
-   Get-FileHash .\ShakeMon-x64.msi -Algorithm SHA256
+   Get-FileHash .\ShakeMon-*-x64.msi -Algorithm SHA256
    ~~~
 
    The unsigned tester shows an unknown publisher. Follow the installation
    rules for your device.
-2. Open the MSI, then open **ShakeMon** followed by its version in Start. The
-   default program folder is
+2. Open the MSI. The wizard shows the version and installation folder.
+   Select **Next**, review the installation, then select **Install**.
+   When setup is complete, leave **Open ShakeMon** selected and choose
+   **Finish**. You can also open the versioned **ShakeMon** entry in Start.
+   The default program folder is
    ~~~text
    %LOCALAPPDATA%\Programs\ShakeMon\Versions\<version>
    ~~~
-3. In **Monitoring setup**, choose **Southern California** and **Use this
-   region**. In **Live data**, leave **Connect to live data** enabled. The map
-   opens while ShakeMon checks station metadata and connects to EarthScope.
-   **Setup and status → Seismic data** shows each step. Preparing station
-   responses can take a minute or more. ShakeMon connects automatically and
-   shows how many configured stations have current verified receipts.
-   Turn that checkbox off to stop live acquisition and return to the recording.
-   **Metropolitan France** has a bundled offline recording.
+3. Open **Station coverage** in the setup guide or from the map’s **Tools**
+   menu. **Presets** contains expandable regions with provider checkboxes.
+   **Custom** searches the inventory by network, station or name. **Map** lets
+   you pan, draw a box or finish a polygon. Choose **Add** or **Remove** before
+   drawing. All three tabs edit the same selection. **Cancel** discards edits.
+   **Apply coverage** saves the exact provider and station identifiers.
+   The footer identifies how many selected sources belong to the installed CI
+   strong-motion profile. Epos-France and other catalog stations can be included
+   in the plan. They do not open an unprovisioned stream. Clearing all stations
+   pauses input. **Open offline replay** opens a bundled recording separately.
+   In **Live data**, leave **Connect to live data** enabled for acquisition.
+   Setup shows metadata preparation and reports verified station receipts.
 4. Open **Your location**. Search for a place, choose a point on the map or enter
-   coordinates. Scroll within the panel if needed to reach **Save location**.
+   coordinates. Use the location entry tabs, then select **Save location**.
    Start with **Map + alert**, which shows stations, events and shaking by
    default. A location edit can take up to the next eligible rolling boundary
    before evaluation begins at the revised site.
-5. Open **Details → Setup and status** to check the feed, saved location and
-   assessment. A recorded session, unavailable source or stale station data has
-   its own status. Use **Retry live data** after a preparation or startup
-   failure. The location, starting layout and feed choice survive relaunch.
+5. Open **Details → Setup and status**. **Seismic data** shows whether
+   stations are reporting. **Alerts** shows whether ShakeMon is monitoring
+   your location, waiting for usable shaking data, or unable to alert.
+   **No shaking alert** appears on the map while monitoring is ready and
+   there is no active alert. A connection failure shows its stage and retries
+   automatically. **Retry live data** starts another attempt immediately. The location, starting layout and live data choice survive
+   relaunch.
 
 ShakeMon shows experimental, uncalibrated alerts in its window. Use official
-earthquake alerts as your primary source. Sound, system notifications, public
-distribution and automated protective action are disabled.
+earthquake alerts as your primary source. Move the pointer to the top center
+of the map or press **F10**. Open **Tools → Alert display and sound** to choose
+and test an optional local sound. It plays once per new active decision for
+your location while the window is running. The map preview is silent.
+System notifications, public distribution and automated protective action are disabled.
 
 ## Restart, repair and removal
 
-Closing the map keeps the measurement service running. Opening the same
-version from Start reopens the map. For a full restart or before maintenance,
-ask that version's launcher to stop the background service. From PowerShell
-replace the example version with your installed version.
+Closing the map keeps the measurement service running. ShakeMon stays in
+the notification area while it runs. Select its icon or open the same version
+from Start to reopen the map. Choose **Quit ShakeMon** from the icon's menu to
+stop the background service. Before maintenance you can also ask that
+version's launcher to stop the service. From PowerShell replace the example
+version with your installed version.
 
 ~~~powershell
 $launcher = Join-Path $env:LOCALAPPDATA 'Programs\ShakeMon\Versions\0.1.11\ShakeMon.exe'
 Start-Process -FilePath $launcher -ArgumentList '--stop' -Wait
 ~~~
 
-Rerun the same MSI to repair it, or remove that version through
-**Settings → Apps → Installed apps**. The installer leaves your preferences,
-private location and retained research data in `%LOCALAPPDATA%\ShakeMon`.
+Rerun the same MSI and choose **Repair** to restore this version or **Remove**
+to uninstall it. You can also remove it through **Settings → Apps →
+Installed apps**. Setup leaves your preferences, private location and retained
+research data in `%LOCALAPPDATA%\ShakeMon`.
 A newer tester installs beside the previous version. Stop the old version,
 open the new Start entry, and confirm the saved settings before removing the
 older version.

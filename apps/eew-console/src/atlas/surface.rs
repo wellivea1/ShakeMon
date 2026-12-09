@@ -1,6 +1,5 @@
 //! Display-only water and land-cover meshes. Cells share geographic edges.
-use super::{Bounds, geographic_rect, rect};
-use eew_viz::camera::DisplayTransform;
+use super::Bounds;
 use egui::{Color32, Mesh, Painter, Pos2, Stroke, pos2};
 use flate2::read::GzDecoder;
 use serde::Deserialize;
@@ -97,9 +96,14 @@ impl Surfaces {
         clippy::cast_precision_loss,
         reason = "Clamped atlas coordinates index 120 by 60 cells; local u16 fractions project to screen points."
     )]
-    pub(super) fn paint(&self, p: &Painter, tx: DisplayTransform, dark: bool, water: Color32) {
-        let view = p.clip_rect();
-        let [w, s, e, n] = geographic_rect(tx, view);
+    pub(super) fn paint(
+        &self,
+        p: &Painter,
+        [w, s, e, n]: Bounds,
+        project_bounds: impl Fn(Bounds) -> egui::Rect,
+        dark: bool,
+        water: Color32,
+    ) {
         if w > 180. || e < -180. || s > 90. || n < -90. {
             return;
         }
@@ -126,7 +130,7 @@ impl Surfaces {
                 let west = x as f64 * STEP - 180.;
                 let south = y as f64 * STEP - 90.;
                 let bounds: Bounds = [west, south, west + STEP, south + STEP];
-                let r = rect(tx, bounds);
+                let r = project_bounds(bounds);
                 for layer in layers {
                     let colour = match layer.role {
                         0 => water,

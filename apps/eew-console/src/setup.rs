@@ -153,38 +153,50 @@ impl Draft {
         personal: Option<&PersonalWatchReview<'_>>,
         display_test_available: bool,
     ) {
-        ui.strong(self.layout.profile.title());
-        if self.layout.profile != Profile::Personal {
-            ui.horizontal_wrapped(|ui| {
-                let label = ui.label("Start in");
-                egui::ComboBox::from_id_salt("startup workspace")
-                    .selected_text(self.layout.home.label())
-                    .show_ui(ui, |ui| {
-                        for view in View::all() {
-                            ui.selectable_value(&mut self.layout.home, view, view.label());
-                        }
-                    })
-                    .response
-                    .labelled_by(label.id);
-            });
-            if self.layout.home == View::Map {
+        let compact = ui.available_height() < 345.;
+        let tab = if compact {
+            crate::theme::tabs(ui, "startup review sections", &["Layout", "Service"])
+        } else {
+            0
+        };
+        if tab == 0 {
+            ui.strong(self.layout.profile.title());
+            if self.layout.profile != Profile::Personal {
                 ui.horizontal_wrapped(|ui| {
-                    let label = ui.label("Station traces");
-                    egui::ComboBox::from_id_salt("startup trace dock")
-                        .selected_text(self.layout.dock.label())
+                    let label = ui.label("Start in");
+                    egui::ComboBox::from_id_salt("startup workspace")
+                        .selected_text(self.layout.home.label())
                         .show_ui(ui, |ui| {
-                            for dock in [TraceDock::Closed, TraceDock::Below, TraceDock::Beside] {
-                                ui.selectable_value(&mut self.layout.dock, dock, dock.label());
+                            for view in View::all() {
+                                ui.selectable_value(&mut self.layout.home, view, view.label());
                             }
                         })
                         .response
                         .labelled_by(label.id);
                 });
+                if self.layout.home == View::Map {
+                    ui.horizontal_wrapped(|ui| {
+                        let label = ui.label("Station traces");
+                        egui::ComboBox::from_id_salt("startup trace dock")
+                            .selected_text(self.layout.dock.label())
+                            .show_ui(ui, |ui| {
+                                for dock in [TraceDock::Closed, TraceDock::Below, TraceDock::Beside]
+                                {
+                                    ui.selectable_value(&mut self.layout.dock, dock, dock.label());
+                                }
+                            })
+                            .response
+                            .labelled_by(label.id);
+                    });
+                }
             }
+            ui.small("Layout preview");
+            layout_preview(ui, self.layout);
+            ui.add_space(3.);
         }
-        ui.small("Layout preview");
-        layout_preview(ui, self.layout);
-        ui.add_space(3.);
+        if compact && tab == 0 {
+            return;
+        }
         service_facts(ui, source, connection);
         if self.layout.profile == Profile::Personal {
             if let Some(personal) = personal {
@@ -221,7 +233,7 @@ impl Draft {
             && ui
                 .add_enabled(
                     personal.ready,
-                    egui::Button::new("Remember this site and open Watch"),
+                    egui::Button::new("Use this location for alerts"),
                 )
                 .clicked()
         {
@@ -308,6 +320,15 @@ pub(crate) enum FeedStartup {
     Unsupported,
     PreferencesFailed,
     MetadataFailed,
+    MetadataNetwork,
+    MetadataRejected,
+    MetadataTimeout,
+    SetupStorage,
+    SetupBusy,
+    CoverageEmpty,
+    CoverageCatalog,
+    CoverageMetadata,
+    PrepareServiceFailed,
     ServiceFailed,
     OfflineRecovered,
     Live,
@@ -330,6 +351,15 @@ impl FeedStartup {
             b"disabled" => Self::Disabled,
             b"unsupported" => Self::Unsupported,
             b"preferences-failed" => Self::PreferencesFailed,
+            b"metadata-network" => Self::MetadataNetwork,
+            b"metadata-rejected" => Self::MetadataRejected,
+            b"metadata-timeout" => Self::MetadataTimeout,
+            b"setup-storage" => Self::SetupStorage,
+            b"coverage-empty" => Self::CoverageEmpty,
+            b"coverage-catalog" => Self::CoverageCatalog,
+            b"coverage-metadata" => Self::CoverageMetadata,
+            b"setup-busy" => Self::SetupBusy,
+            b"prepare-service-failed" => Self::PrepareServiceFailed,
             b"metadata-failed" => Self::MetadataFailed,
             b"service-failed" => Self::ServiceFailed,
             b"offline-recovered" => Self::OfflineRecovered,
@@ -349,8 +379,8 @@ impl FeedStartup {
                 "The map stays available while the local station service starts.",
             ),
             Self::ChooseRegion => (
-                "Choose a monitoring region",
-                "Select the region for your station feed.",
+                "Choose station coverage",
+                "Select station sources in Presets, Custom or Map.",
             ),
             Self::Disabled => (
                 "Live data off",
@@ -364,13 +394,49 @@ impl FeedStartup {
                 "Live settings unreadable",
                 "Review the live-data choice or choose a region again.",
             ),
+            Self::MetadataNetwork => (
+                "Station services unreachable",
+                "ShakeMon will retry EarthScope and SCEDC automatically. Check your network or proxy settings.",
+            ),
+            Self::MetadataRejected => (
+                "Station responses unavailable",
+                "The station services did not provide usable instrument metadata. ShakeMon will retry automatically.",
+            ),
+            Self::MetadataTimeout => (
+                "Station request timed out",
+                "ShakeMon will retry automatically. You can also retry now in Live data.",
+            ),
+            Self::SetupStorage => (
+                "Live setup could not be saved",
+                "Check free space and write access to your ShakeMon settings folder, then retry.",
+            ),
+            Self::CoverageEmpty => (
+                "Station coverage paused",
+                "Select stations in Station coverage to resume a feed.",
+            ),
+            Self::CoverageCatalog => (
+                "Coverage saved",
+                "These station sources are in the catalog. The installed live profile processes Southern California CI strong-motion stations.",
+            ),
+            Self::CoverageMetadata => (
+                "Selected responses unavailable",
+                "The current instrument metadata has no complete three-component response for these stations. Review Station coverage.",
+            ),
+            Self::SetupBusy => (
+                "Live setup is in use",
+                "Another ShakeMon process owns the station setup. ShakeMon will retry automatically.",
+            ),
+            Self::PrepareServiceFailed => (
+                "Station setup could not start",
+                "Reopen ShakeMon or repair the installation, then retry Live data.",
+            ),
             Self::MetadataFailed => (
                 "Station metadata unavailable",
-                "The map is offline. Retry from the Live data setup.",
+                "The map is using a recording. Open Live data to retry.",
             ),
             Self::ServiceFailed => (
                 "Live service unavailable",
-                "The map is offline. Retry from the Live data setup.",
+                "The map is using a recording. Open Live data to retry.",
             ),
             Self::OfflineRecovered => (
                 "Offline service restored",
@@ -378,7 +444,7 @@ impl FeedStartup {
             ),
             Self::Unavailable => (
                 "Live setup status unavailable",
-                "The local launcher did not provide current setup status.",
+                "ShakeMon could not read the current live data settings.",
             ),
             Self::Live => (
                 "Preparing station responses",
@@ -392,10 +458,24 @@ impl FeedStartup {
         matches!(self, Self::Preparing | Self::Starting | Self::Live)
     }
 
+    pub(crate) const fn awaiting_live_snapshot(
+        self,
+        mode: Option<eew_protocol::BackendMode>,
+    ) -> bool {
+        self.is_preparing() && !matches!(mode, Some(eew_protocol::BackendMode::LiveShadow))
+    }
+
     pub(crate) const fn can_retry(self) -> bool {
         matches!(
             self,
             Self::PreferencesFailed
+                | Self::MetadataNetwork
+                | Self::MetadataRejected
+                | Self::MetadataTimeout
+                | Self::SetupStorage
+                | Self::CoverageMetadata
+                | Self::SetupBusy
+                | Self::PrepareServiceFailed
                 | Self::MetadataFailed
                 | Self::ServiceFailed
                 | Self::OfflineRecovered
@@ -480,12 +560,22 @@ impl Setup {
         self.current
     }
 
+    /// A fresh install: no saved layout yet, and setup opened by itself.
+    pub(super) fn first_run(&self) -> bool {
+        !self.completed && self.draft.as_ref().is_some_and(|draft| draft.automatic)
+    }
+
     pub(super) fn watch_site_path(&self) -> Option<PathBuf> {
         self.path
             .as_ref()
             .map(|path| path.with_file_name("watch-site.json"))
     }
-    /// The saved answer to "Connect to live data" (ADR-0115).
+    pub(super) fn sound_path(&self) -> Option<PathBuf> {
+        self.path
+            .as_ref()
+            .map(|path| path.with_file_name("alert-sound.json"))
+    }
+
     pub(super) fn live_data_path(&self) -> Option<PathBuf> {
         self.path
             .as_ref()
@@ -637,11 +727,12 @@ impl Setup {
                     54.
                 };
                 let body_height = (bounds.bottom() - ui.cursor().min.y - actions_height).max(32.);
-                egui::ScrollArea::vertical()
-                    .id_salt(("setup content", draft.step == Step::Review))
-                    .max_height(body_height)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                        ui.cursor().min,
+                        egui::vec2(ui.available_width(), body_height),
+                    )),
+                    |ui| {
                         match draft.step {
                             Step::Layout => draft.choose_profile(ui),
                             Step::Review => draft.review(
@@ -655,7 +746,8 @@ impl Setup {
                         if let Some(msg) = draft.error.as_deref().or(read_notice) {
                             ui.colored_label(theme::paint(eew_viz::tokens::status::WARN), msg);
                         }
-                    });
+                    },
+                );
                 ui.separator();
                 if let Some(action) = draft.actions(ui, first_run, personal) {
                     decision = Some(action);
@@ -744,7 +836,19 @@ pub(crate) fn save_preference(path: &Path, value: &impl Serialize) -> io::Result
 pub(super) fn sheet_bounds(screen: Rect, card: Option<Rect>) -> Rect {
     let inset = if screen.width() < 800. { 8. } else { 16. };
     let available = screen.shrink(inset);
-    let left = (available.right() - 448.).max(available.left());
+    let target = if screen.width() < 800. {
+        available.width()
+    } else if screen.height() < 620. {
+        570.
+    } else {
+        492.
+    };
+    let mut left = (available.right() - target).max(available.left());
+    if let Some(c) =
+        card.filter(|c| c.top() > available.top() && available.right() - c.right() > 380.)
+    {
+        left = left.max(c.right() + 9.);
+    }
     let mut top = available.top();
     let mut bottom = available.bottom();
     if let Some(r) = card.filter(|r| r.right() + 8. > left && r.left() < available.right()) {
@@ -791,7 +895,7 @@ pub(super) fn service_facts(ui: &mut Ui, source: &str, connection: &str) {
             for (label, value) in [
                 ("Local service", connection),
                 ("Data source", source),
-                ("Alert output", "In-app display only"),
+                ("Alert delivery", "ShakeMon window only"),
             ] {
                 ui.weak(label);
                 ui.label(value);
@@ -803,7 +907,7 @@ pub(super) fn service_facts(ui: &mut Ui, source: &str, connection: &str) {
 pub(super) fn display_test(ui: &mut Ui, open: &mut bool) {
     if *open {
         ui.add_space(4.);
-        ui.label("A sample alert is shown across the top of the map. It is not a real earthquake.");
+        ui.label("The banner is a sample that lets you check how alerts look.");
         if ui.button("End test").clicked() {
             *open = false;
         }
@@ -925,6 +1029,49 @@ fn layout_preview(ui: &mut Ui, layout: StartupLayout) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_fresh_install_opens_on_a_bare_map() -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("startup-layout.json");
+        assert!(Setup::from_path(Some(path.clone()), true).first_run());
+        // A capture or a requested session never counts as a first run.
+        assert!(!Setup::from_path(Some(path.clone()), false).first_run());
+        assert!(!Setup::isolated().first_run());
+        save_preference(&path, &StartupLayout::default())?;
+        assert!(!Setup::from_path(Some(path), true).first_run());
+
+        let mut workspace = crate::operator::Workspace::default();
+        workspace.apply_startup_layout(StartupLayout::default());
+        assert!(workspace.watch_stations);
+        workspace.map_only();
+        assert!(!workspace.watch_stations && !workspace.linked_dock);
+        // Closing setup without finishing brings the stations back.
+        workspace.end_map_only();
+        assert!(workspace.watch_stations);
+        // Finishing setup applies its layout, and closing then changes nothing.
+        workspace.map_only();
+        workspace.apply_startup_layout(StartupLayout::default());
+        workspace.watch_stations = false;
+        workspace.end_map_only();
+        assert!(!workspace.watch_stations);
+        Ok(())
+    }
+
+    #[test]
+    fn preparing_an_installed_feed_withholds_offline_map_products_until_a_live_snapshot() {
+        use eew_protocol::BackendMode;
+        for stage in [
+            FeedStartup::Preparing,
+            FeedStartup::Starting,
+            FeedStartup::Live,
+        ] {
+            assert!(stage.awaiting_live_snapshot(Some(BackendMode::OfflineDemo)));
+            assert!(stage.awaiting_live_snapshot(Some(BackendMode::ArchiveReplay)));
+            assert!(!stage.awaiting_live_snapshot(Some(BackendMode::LiveShadow)));
+        }
+        assert!(!FeedStartup::Disabled.awaiting_live_snapshot(Some(BackendMode::ArchiveReplay)));
+    }
 
     #[test]
     fn presets_open_distinct_workspaces_and_restore_station_visibility() {
@@ -1296,14 +1443,11 @@ mod tests {
         frame(&mut console, now, Some(wall), Vec::new());
         assert!(console.setup.is_open());
         console.setup.open_personal_review();
-        const OPEN: &str = "Remember this site and open Watch";
+        const OPEN: &str = "Use this location for alerts";
 
         let unavailable = frame(&mut console, now, Some(wall), Vec::new());
         assert!(widget(&unavailable, OPEN).is_some_and(|(_, disabled)| disabled));
-        assert!(text(
-            &unavailable,
-            "Waiting for a coherent local connection"
-        ));
+        assert!(text(&unavailable, "Connecting to the ShakeMon service"));
         assert!(!text(&unavailable, &site.label));
 
         console.backend = Arc::new(BackendView {
@@ -1314,7 +1458,7 @@ mod tests {
         assert!(widget(&archive, OPEN).is_some_and(|(_, disabled)| disabled));
         assert!(text(
             &archive,
-            "A configured regional live feed is required"
+            "Connect to live station data to check alerts"
         ));
         assert!(!text(&archive, &site.label));
 
@@ -1324,7 +1468,7 @@ mod tests {
         assert!(text(&stale, "Station data delayed"));
         let missing_clock = frame(&mut console, now, None, Vec::new());
         assert!(widget(&missing_clock, OPEN).is_some_and(|(_, disabled)| disabled));
-        assert!(text(&missing_clock, "Local publication timing unavailable"));
+        assert!(text(&missing_clock, "Alert timing is unavailable"));
 
         let ready = frame(&mut console, now, Some(wall), Vec::new());
         let (action, false) = widget(&ready, OPEN).ok_or("current selected site action")? else {
@@ -1334,11 +1478,11 @@ mod tests {
         assert!(text(&ready, "test.setup.policy"));
         assert!(text(
             &ready,
-            "Observed motion · awaiting a current site evaluation"
+            "Alert settings are in place for this location"
         ));
         assert!(text(
             &ready,
-            "Host UTC unqualified · local timing available"
+            "Local timing available · system UTC unverified"
         ));
         assert!(!watch_path.exists() && !layout_path.exists());
         frame(&mut console, now, Some(wall), click(action));
@@ -1373,7 +1517,7 @@ mod tests {
         assert!(widget(&mismatch, OPEN).is_some_and(|(_, disabled)| disabled));
         assert!(text(
             &mismatch,
-            "Remembered site or policy differs. Review it in Sites."
+            "The saved location or alert settings changed. Review them in Sites."
         ));
         assert!(
             console
