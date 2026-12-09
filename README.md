@@ -104,6 +104,7 @@ ShakeMon organizes monitoring into three linked workspaces. Choose your preferre
 - [Using the console](guide/console.md) — detailed reference for map layers, waveforms, and status cards
 - [Architecture](guide/architecture.md) and [Desktop design](guide/design-language.md) — how `eewd` and `eew-console` fit together
 - [Development guide](guide/development.md) — building, testing, and contributing
+- [Project planning, ADRs, and evaluation records](https://github.com/wellivea1/ShakeMon-docs) — planning documents, architecture decision records, and scientific evaluation reports
 
 <a id="license-contributions-and-publication"></a>
 
