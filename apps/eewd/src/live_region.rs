@@ -231,7 +231,8 @@ network = "{network}"
 station = "{station}"
 selectors = [{selectors}]
 connection_timeout_ms = 10000
-negotiation_timeout_ms = 10000
+# 44 pooled stations need ~224 sequential SeedLink v4 round trips; 45 s covers up to ~200 ms RTT.
+negotiation_timeout_ms = 45000
 frame_timeout_ms = 30000
 max_v4_payload_bytes = 1024
 max_frame_bytes = 1296
