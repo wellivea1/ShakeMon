@@ -643,7 +643,7 @@ pub(crate) fn show(
                 let state = input_state(backend, station, latest.is_some(), age, lease);
                 let identity = format!("{}.{}", station.network, station.station);
                 ui.vertical(|ui| {
-                    ui.strong(&identity);
+                    ui.add(egui::Label::new(egui::RichText::new(&identity).strong()).extend());
                     if let Some(display) = &station.display_ratio
                         && age.is_some_and(|a| a < lease)
                         && backend
@@ -660,7 +660,13 @@ pub(crate) fn show(
                         } else {
                             "display"
                         };
-                        ui.small(format!("2–5 Hz 60 s peak · {peak:.2} ({tag})"));
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("2–5 Hz 60 s peak · {peak:.2} ({tag})"))
+                                    .small(),
+                            )
+                            .extend(),
+                        );
                     }
                     for lane in station
                         .health
