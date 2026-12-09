@@ -3,7 +3,8 @@ use eew_protocol::ProductEnvelope;
 
 use super::{BackendError, BackendService, Delta, invalid, regional_source::apply_product};
 use crate::{
-    live_station::nowcast::RegionalNowcastReceiver, site::policy::current::PARENT_PAIRING_NANOS,
+    live_station::nowcast::{AdmitOutcome, RegionalNowcastReceiver},
+    site::policy::current::PARENT_PAIRING_NANOS,
 };
 
 impl BackendService {
@@ -75,12 +76,21 @@ impl BackendService {
                     owner.held = Some((batch, since));
                     return Ok(None);
                 }
+                let mut next_skipped = owner.skipped_head.clone();
+                let mut skipped_active = false;
                 let result = (|| {
                     let mut next = self.store.fork_committed()?;
                     let mut changes = Vec::new();
                     for product in batch {
-                        owner.admit(&product, &next, now)?;
-                        apply_product(&mut next, product, &mut changes)?;
+                        match owner.admit(&product, &next, now, &mut next_skipped)? {
+                            AdmitOutcome::Publish => {
+                                apply_product(&mut next, product, &mut changes)?;
+                            }
+                            AdmitOutcome::ExpiredInTransit => {
+                                skipped_active = true;
+                            }
+                            AdmitOutcome::SkipTerminal => {}
+                        }
                     }
                     owner.validate_pair(&next)?;
                     if owner.cuts.failed() {
@@ -88,15 +98,32 @@ impl BackendService {
                             "regional nowcast desktop relay missed an admitted cut",
                         ));
                     }
+                    if changes.is_empty() {
+                        return Ok(None);
+                    }
                     self.project_regional_decision(owner, &mut next, &mut changes, now)?;
                     self.commit_regional_products(next, changes, now)
                 })();
-                if let Err(error) = result {
-                    tracing::warn!(%error, "refused regional direct-motion desktop cut");
-                    failure = Some("regional direct-motion desktop cut refused");
-                    break;
+                match result {
+                    Err(error) => {
+                        tracing::warn!(%error, "refused regional direct-motion desktop cut");
+                        failure = Some("regional direct-motion desktop cut refused");
+                        break;
+                    }
+                    Ok(Some(delta)) => {
+                        owner.skipped_head = next_skipped;
+                        return Ok(Some(delta));
+                    }
+                    Ok(None) => {
+                        owner.skipped_head = next_skipped;
+                        if skipped_active {
+                            tracing::debug!(
+                                "skipped regional direct-motion cut whose lease elapsed in transit"
+                            );
+                        }
+                        continue;
+                    }
                 }
-                return result;
             }
         }
         let Some(failure) = failure else {

@@ -56,6 +56,13 @@ const REGIONAL_HEARTBEAT_DEADLINE: Duration =
     REGIONAL_DECISION_HEARTBEAT_INTERVAL.saturating_mul(4);
 /// Requests drained per pass, so a resize storm cannot starve backend replies.
 const REQUEST_BURST: usize = 16;
+/// Maximum handshake delay accepted for the initial local site-clock anchor.
+/// If `eewd` bound its named pipe while still finishing startup negotiation,
+/// the initial `ClientHello -> Snapshot` round-trip can take seconds and bake
+/// that entire startup delay into `writer_age` for the rest of the connection.
+/// Reconnecting once the daemon is serving establishes a tight (< 10 ms) anchor
+/// without weakening the causal upper bound.
+const MAX_SITE_CLOCK_HANDSHAKE_LAG: Duration = Duration::from_millis(500);
 /// Completed answers retained for UI workflows waiting on an explicit mutation.
 const COMMAND_RESULT_CAPACITY: usize = 64;
 
@@ -238,6 +245,12 @@ pub struct BackendView {
     pub latest_message_transit: Option<MessageTransitTiming>,
     pub latest_publication_monotonic: Option<eew_domain::MonotonicTimestamp>,
     pub(crate) site_publication_clock: Option<SitePublicationClock>,
+    /// Backend-reported NTP clock offset (`ntp_utc - host_utc`, nanoseconds)
+    /// when synchronized, extracted from the regional station monitor product.
+    /// Reconciles same-host UTC lease checks when `eewd` applies an
+    /// application-level SNTP offset that the console's raw `SystemTime` does
+    /// not share. Does not qualify host UTC.
+    pub(crate) ntp_offset_nanos: Option<i64>,
     /// A same-service, same-epoch lower bound used by the regional station roster.
     pub(crate) station_roster_clock_floor: Option<(u64, Instant)>,
     /// Local monotonic receipt of the last applied snapshot or delta.
@@ -269,6 +282,7 @@ impl Default for BackendView {
             latest_message_transit: None,
             latest_publication_monotonic: None,
             site_publication_clock: None,
+            ntp_offset_nanos: None,
             station_roster_clock_floor: None,
             publication_received_at: Instant::now(),
         }
@@ -440,20 +454,39 @@ impl BackendView {
             return None;
         };
         let wall_utc = wall_utc?;
-        if received_utc < writer_utc || wall_utc < received_utc {
+        if wall_utc < received_utc {
             return None;
         }
+        let offset = self.ntp_offset_nanos.unwrap_or(0);
+        let adjusted_received = i128::from(received_utc.unix_nanos())
+            .checked_add(i128::from(offset))
+            .and_then(|nanos| i64::try_from(nanos).ok())?;
+        let adjusted_wall = i128::from(wall_utc.unix_nanos())
+            .checked_add(i128::from(offset))
+            .and_then(|nanos| i64::try_from(nanos).ok())?;
+        // When `eewd` runs with an NTP offset, its `NtpClock` advances from a
+        // monotonic anchor while the console samples raw `SystemTime`. Allow
+        // bounded inter-sample drift / refresh jitter without ever extending
+        // the UTC lease below `writer_floor`; larger regressions fail closed.
+        const NTP_ANCHOR_DRIFT_SLACK_NANOS: i64 = 500_000_000;
+        let writer_nanos = writer_utc.unix_nanos();
+        let slack = if self.ntp_offset_nanos.is_some() {
+            NTP_ANCHOR_DRIFT_SLACK_NANOS
+        } else {
+            0
+        };
+        if adjusted_received.saturating_add(slack) < writer_nanos {
+            return None;
+        }
+        let effective_received = adjusted_received.max(writer_nanos);
         // A positive wall step can spend the original UTC cap immediately.
         // Both monotonic projections prevent slower wall time replenishing it.
-        let received_floor = received_utc
-            .unix_nanos()
-            .checked_add(i64::try_from(received_age.as_nanos()).ok()?)?;
-        let writer_floor = writer_utc
-            .unix_nanos()
-            .checked_add(i64::try_from(writer_age_nanos).ok()?)?;
+        let received_floor =
+            effective_received.checked_add(i64::try_from(received_age.as_nanos()).ok()?)?;
+        let writer_floor = writer_nanos.checked_add(i64::try_from(writer_age_nanos).ok()?)?;
         Some(SitePublicationTime {
             monotonic_nanos,
-            utc_nanos: wall_utc.unix_nanos().max(received_floor).max(writer_floor),
+            utc_nanos: adjusted_wall.max(received_floor).max(writer_floor),
             writer_age: Duration::from_nanos(writer_age_nanos),
         })
     }
@@ -1117,6 +1150,18 @@ async fn session(
                 "The current site stream changed and requires a fresh local hello.".to_owned(),
             );
         }
+        if let Some(hello_at) = first_hello
+            && view
+                .lock()
+                .ok()
+                .and_then(|v| v.publication_received_at.checked_duration_since(hello_at))
+                .is_some_and(|lag| lag >= MAX_SITE_CLOCK_HANDSHAKE_LAG)
+        {
+            break Err(
+                "The initial site clock handshake was delayed; reconnecting for a fresh local hello."
+                    .to_owned(),
+            );
+        }
         if regional_deadline.is_some() {
             if !view.lock().is_ok_and(|view| view.connection.is_current()) {
                 break Err(
@@ -1635,11 +1680,15 @@ fn publish(
 ) {
     let products = (replace_products && matches!(reducer.state(), ReducerState::Coherent))
         .then(|| Arc::from(reducer.products().into_iter().cloned().collect::<Vec<_>>()));
+    let ntp_offset = products.as_deref().map(monitor_ntp_offset);
     let Ok(mut guard) = view.lock() else {
         return;
     };
     let view = Arc::make_mut(&mut guard);
     let retired_products = products.map(|products| std::mem::replace(&mut view.products, products));
+    if let Some(offset) = ntp_offset {
+        view.ntp_offset_nanos = offset;
+    }
     if matches!(reducer.state(), ReducerState::Coherent) {
         view.sequence = reducer.applied_sequence().get();
     }
@@ -1654,6 +1703,19 @@ fn publish(
     }
     drop(guard);
     drop(retired_products);
+}
+
+fn monitor_ntp_offset(products: &[ProductEnvelope]) -> Option<i64> {
+    let monitor = products.iter().find(|product| {
+        product.payload_schema_version == eew_backend::live_station::monitor::SCHEMA
+            && product.lifecycle.is_current()
+    })?;
+    let ntp = monitor.payload.get("ntp_clock")?;
+    if ntp.get("synced")?.as_bool()? {
+        ntp.get("offset_nanos")?.as_i64()
+    } else {
+        None
+    }
 }
 
 fn current_message_transit(
@@ -3259,5 +3321,207 @@ mod tests {
             .unwrap();
         assert!(received.recv().await.unwrap().is_err());
         pump.await.unwrap();
+    }
+
+    #[test]
+    fn site_publication_clock_reconciles_positive_and_negative_ntp_offsets_while_failing_closed_on_steps()
+     {
+        use super::{SitePublicationClock, SitePublicationError};
+        use eew_domain::{MonotonicTimestamp, UtcTimestamp};
+        use eew_protocol::MessageTransitTiming;
+        use std::time::Duration;
+
+        let start = Instant::now();
+        let host_base: i64 = 1_787_572_800_000_000_000;
+        let ts =
+            |nanos: i64| ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(nanos).unwrap());
+
+        for offset_nanos in [679_000_000_i64, 5_000_000_000_i64, -5_000_000_000_i64] {
+            let writer_utc = ts(host_base + offset_nanos);
+            let received_utc = ts(host_base + 10_000_000);
+            let wall_utc = ts(host_base + 50_000_000);
+            let writer = BackendPublication::host_unqualified(
+                writer_utc,
+                MonotonicTimestamp::from_nanos(1_100_000_000),
+            );
+            let transit = MessageTransitTiming::current_with_publication(
+                OpaqueId::new("fixture", "site.ntp").unwrap(),
+                writer_utc,
+                &writer,
+                received_utc,
+            )
+            .unwrap();
+            let backend = BackendView {
+                latest_message_transit: Some(transit),
+                latest_publication_monotonic: Some(writer.at_monotonic),
+                site_publication_clock: Some(SitePublicationClock {
+                    hello_started_at: start,
+                    first_writer_nanos: 1_000_000_000,
+                }),
+                ntp_offset_nanos: Some(offset_nanos),
+                publication_received_at: start + Duration::from_millis(120),
+                ..Default::default()
+            };
+            let now = start + Duration::from_millis(160);
+            let observed = backend
+                .site_publication_time_at(now, Some(wall_utc))
+                .expect("NTP-reconciled publication time");
+            let remaining = backend.site_publication_remaining(
+                Some(observed),
+                MonotonicTimestamp::from_nanos(1_050_000_000),
+                MonotonicTimestamp::from_nanos(2_100_000_000),
+                writer_utc.unix_nanos() + 1_000_000_000,
+            );
+            assert!(remaining.is_ok(), "offset={offset_nanos}: {remaining:?}");
+
+            // A raw host wall clock stepping backward still fails closed.
+            let stepped_back = ts(host_base);
+            assert!(
+                backend
+                    .site_publication_time_at(now, Some(stepped_back))
+                    .is_none()
+            );
+
+            // A forward host wall step still expires the UTC deadline immediately.
+            let stepped_forward = ts(host_base + 2_000_000_000);
+            let jumped = backend.site_publication_time_at(now, Some(stepped_forward));
+            assert_eq!(
+                backend.site_publication_remaining(
+                    jumped,
+                    MonotonicTimestamp::from_nanos(1_050_000_000),
+                    MonotonicTimestamp::from_nanos(5_000_000_000),
+                    writer_utc.unix_nanos() + 1_000_000_000,
+                ),
+                Err(SitePublicationError::Elapsed)
+            );
+        }
+
+        // Small NTP anchor drift (< 500 ms) does not break timing, whereas a
+        // multi-second backward divergence still fails closed.
+        let writer_utc = ts(host_base + 679_000_000);
+        let writer = BackendPublication::host_unqualified(
+            writer_utc,
+            MonotonicTimestamp::from_nanos(1_100_000_000),
+        );
+        let small_drift_received = ts(host_base - 100_000_000);
+        let large_drift_received = ts(host_base - 1_000_000_000);
+        let make_view = |received| BackendView {
+            latest_message_transit: Some(
+                MessageTransitTiming::current_with_publication(
+                    OpaqueId::new("fixture", "site.drift").unwrap(),
+                    writer_utc,
+                    &writer,
+                    received,
+                )
+                .unwrap(),
+            ),
+            latest_publication_monotonic: Some(writer.at_monotonic),
+            site_publication_clock: Some(SitePublicationClock {
+                hello_started_at: start,
+                first_writer_nanos: 1_000_000_000,
+            }),
+            ntp_offset_nanos: Some(679_000_000),
+            publication_received_at: start + Duration::from_millis(120),
+            ..Default::default()
+        };
+        assert!(
+            make_view(small_drift_received)
+                .site_publication_time_at(
+                    start + Duration::from_millis(120),
+                    Some(small_drift_received),
+                )
+                .is_some()
+        );
+        assert!(
+            make_view(large_drift_received)
+                .site_publication_time_at(
+                    start + Duration::from_millis(120),
+                    Some(large_drift_received),
+                )
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_initial_site_handshake_requests_fresh_local_hello() {
+        use super::{MAX_SITE_CLOCK_HANDSHAKE_LAG, Wake, now_timestamp, queue, session};
+        use eew_backend::{DEFAULT_MAX_FRAME_BYTES, read_frame, write_frame};
+        use eew_protocol::{HelloDirection, SERVER_HELLO_SCHEMA, ServerHello};
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().expect("local endpoint directory");
+        let (endpoint, listener) = local_test_listener(directory.path());
+        let view = Arc::new(Mutex::new(Arc::new(BackendView::default())));
+        let (_commands, mut requests) = queue::channel(Arc::clone(&view));
+        let wake = Wake::new(egui::Context::default());
+        let engine = session(
+            &endpoint,
+            &view,
+            &mut requests,
+            "console.slow-hello.test",
+            &wake,
+            None,
+        );
+        let peer = async {
+            #[cfg(windows)]
+            let mut wire = {
+                listener.connect().await.expect("connect");
+                listener
+            };
+            #[cfg(unix)]
+            let (mut wire, _) = listener.accept().await.expect("connect");
+            let client_hello: LogicalMessage = read_frame(&mut wire, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .expect("client hello");
+            assert!(matches!(client_hello, LogicalMessage::ClientHello(_)));
+            // Simulate daemon finishing startup negotiation before replying.
+            tokio::time::sleep(MAX_SITE_CLOCK_HANDSHAKE_LAG + Duration::from_millis(50)).await;
+            let service = OpaqueId::new("test", "service.slow-hello").expect("service");
+            let stream = OpaqueId::new("test", "stream.slow-hello").expect("stream");
+            let mut state = snapshot(&service, &stream);
+            state.mode = BackendMode::LiveShadow;
+            state.capabilities.modes = vec![BackendMode::LiveShadow];
+            state.capabilities.product_schema_versions =
+                vec![eew_backend::site::policy::current::SCHEMA.to_owned()];
+            let hello = ServerHello {
+                schema_version: SERVER_HELLO_SCHEMA.to_owned(),
+                protocol_version: PROTOCOL_VERSION.to_owned(),
+                direction: HelloDirection::ServerToClient,
+                message_id: OpaqueId::new("test", "server.hello").expect("id"),
+                generated_utc: state.generated_utc,
+                service_instance_id: service,
+                stream_epoch: stream,
+                mode: state.mode,
+                build: super::console_build(),
+                selected_protocol_version: PROTOCOL_VERSION.to_owned(),
+                capabilities: state.capabilities.clone(),
+                resnapshot_required: true,
+            };
+            hello.validate().expect("server hello");
+            write_frame(
+                &mut wire,
+                &LogicalMessage::ServerHello(Box::new(hello)),
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            .expect("send server hello");
+            state.backend_publication = Some(BackendPublication::host_unqualified(
+                now_timestamp().expect("utc"),
+                MonotonicTimestamp::from_nanos(1_000_000_000),
+            ));
+            write_frame(
+                &mut wire,
+                &LogicalMessage::Snapshot(Box::new(state)),
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            .expect("send snapshot");
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(engine, peer) })
+                .await
+                .expect("bounded slow-hello test");
+        let reason = result.expect_err("delayed initial handshake must request reconnect");
+        assert!(reason.contains("fresh local hello"), "{reason}");
     }
 }

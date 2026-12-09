@@ -70,7 +70,7 @@ version's launcher to stop the service. From PowerShell replace the example
 version with your installed version.
 
 ~~~powershell
-$launcher = Join-Path $env:LOCALAPPDATA 'Programs\ShakeMon\Versions\0.1.18\ShakeMon.exe'
+$launcher = Join-Path $env:LOCALAPPDATA 'Programs\ShakeMon\Versions\0.1.19\ShakeMon.exe'
 Start-Process -FilePath $launcher -ArgumentList '--stop' -Wait
 ~~~
 

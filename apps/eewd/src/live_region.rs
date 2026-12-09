@@ -100,6 +100,12 @@ const _: () = assert!(
     TRIPLET_WAIT_NANOS
         == eew_core::TripletRelease::PrecisionAlignedTripletOrDeadline.maximum_wait_nanos()
 );
+/// Quiet HN SeedLink packets span ~6-7 s and three-component triplets can
+/// stagger up to `TRIPLET_WAIT_NANOS` (15 s). A 25 s ceiling keeps live cells
+/// supported between normal packets while remaining 5 s below the 30 s
+/// per-station motion lease (`motion::LEASE_NANOS`).
+pub(super) const LIVE_MAXIMUM_DATA_AGE_NANOS: i64 = 25_000_000_000;
+pub(super) const LIVE_POLICY_MAXIMUM_LEASE_NANOS: u64 = 25_000_000_000;
 /// Newer datalogger filters in the default network need one to three more
 /// samples of equalization delay than the fixed seven-sample /5 correction
 /// allows; /7 searches that registered ladder with unchanged limits.
@@ -273,7 +279,7 @@ fn grid(region: &Region) -> Value {
             "min_latitude_deg": south, "max_latitude_deg": north,
             "min_longitude_deg": west, "max_longitude_deg": east},
         "radius_km": 40.0, "decay_exponent": 1.0, "extrapolation_radius_km": 15.0,
-        "maximum_data_age_nanos": 10_000_000_000_i64
+        "maximum_data_age_nanos": LIVE_MAXIMUM_DATA_AGE_NANOS
     })
 }
 
@@ -292,7 +298,7 @@ fn policy(region: &Region) -> Value {
         "policy": {"profiles": [{"policy_id": eew_backend::site::policy::current::INSTALLED_OBSERVED_PROFILE, "policy_class": "human",
             "measure": "pga", "rule": {"kind": "observed_finite_window"},
             "levels": [{"ordinal": 1, "issue_score": 0.39, "retain_score": 0.30}],
-            "maximum_lease_nanos": 10_000_000_000_u64}]},
+            "maximum_lease_nanos": LIVE_POLICY_MAXIMUM_LEASE_NANOS}]},
         "evidence_class": "component_only"
     })
 }

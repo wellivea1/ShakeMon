@@ -37,13 +37,13 @@ pub const WATCH_REGISTRY_LINEAGE: &str = "site.registry.identity";
 const PENDING_CUTS: usize = 8;
 const HEARTBEAT_INTERVAL_NANOS: u64 = 250_000_000;
 pub const PUBLICATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
-pub(crate) const MAX_WORKER_SILENCE_NANOS: u64 = 1_000_000_000;
+pub(crate) const MAX_WORKER_SILENCE_NANOS: u64 = 3_000_000_000;
 /// How long a new grid revision waits for the worker's status for it, and a
 /// status waits for its grid, so that both are published in one delta. The
 /// worker evaluates a grid only after the grid is admitted, so its status
 /// otherwise reaches the console after the grid it supersedes and the site
 /// briefly shows its decision as unavailable.
-pub(crate) const PARENT_PAIRING_NANOS: u64 = 400_000_000;
+pub(crate) const PARENT_PAIRING_NANOS: u64 = 800_000_000;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

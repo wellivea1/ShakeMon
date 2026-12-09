@@ -643,6 +643,9 @@ impl Worker {
                             None,
                         )?;
                     }
+                    if let Some(view) = &self.view {
+                        view.progress(self.clock.now()?.monotonic);
+                    }
                     self.processed_batches += 1;
                 }
                 inbox::Work::Gap(gap) => {
@@ -653,6 +656,9 @@ impl Worker {
                         None,
                         Some(CutControl::GridGap(gap)),
                     )?;
+                    if let Some(view) = &self.view {
+                        view.progress(self.clock.now()?.monotonic);
+                    }
                     self.omitted_grid_batches += gap.omitted_grids;
                 }
                 inbox::Work::Idle => {}

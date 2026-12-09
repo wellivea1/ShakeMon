@@ -10,7 +10,10 @@ use anyhow::{Context, Result, ensure};
 use eew_core::station_coverage::StationCoverage;
 use serde::{Deserialize, Serialize};
 
-use super::{Prepared, SOUTHERN_CALIFORNIA, sha256, station_sources};
+use super::{
+    LIVE_MAXIMUM_DATA_AGE_NANOS, LIVE_POLICY_MAXIMUM_LEASE_NANOS, Prepared, SOUTHERN_CALIFORNIA,
+    sha256, station_sources,
+};
 
 const METADATA_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_PREFERENCE_BYTES: u64 = 8192;
@@ -242,6 +245,105 @@ fn select_stations(descriptor: &mut serde_json::Value, choice: &StationCoverage)
     Ok(true)
 }
 
+/// Atomically writes a content-addressed JSON file under `directory`, verifying
+/// existing bytes when the identical digest was already materialized.
+fn write_content_addressed(
+    directory: &Path,
+    name: &str,
+    bytes: &[u8],
+    digest: &str,
+) -> Result<PathBuf> {
+    let target = directory.join(name);
+    if target.try_exists()? {
+        ensure!(
+            sha256(&read_bounded(&target, 1_048_576)?) == digest,
+            "upgraded pin did not match"
+        );
+    } else {
+        use std::io::Write;
+        let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+        temp.write_all(bytes)?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(&target)?;
+    }
+    Ok(target)
+}
+
+/// Upgrades older cached 10 s grid/policy timing pins to the 25 s live ceilings
+/// using additive content-addressed sibling files, leaving originals untouched.
+fn upgrade_live_timing_pins(descriptor: &mut serde_json::Value, base_dir: &Path) -> Result<bool> {
+    let mut changed = false;
+    if let Some(grid_pin) = descriptor.get_mut("verified_direct_motion")
+        && let (Some(path_str), Some(expected_sha)) =
+            (grid_pin["path"].as_str(), grid_pin["sha256"].as_str())
+    {
+        let pin_path = Path::new(path_str);
+        if pin_path.is_file() {
+            let raw = read_bounded(pin_path, 1_048_576)?;
+            if sha256(&raw) == expected_sha {
+                let mut config: serde_json::Value = serde_json::from_slice(&raw)?;
+                if config["maximum_data_age_nanos"]
+                    .as_i64()
+                    .is_some_and(|age| age < LIVE_MAXIMUM_DATA_AGE_NANOS)
+                {
+                    config["maximum_data_age_nanos"] =
+                        serde_json::json!(LIVE_MAXIMUM_DATA_AGE_NANOS);
+                    let upgraded = serde_json::to_vec_pretty(&config)?;
+                    let digest = sha256(&upgraded);
+                    let target = write_content_addressed(
+                        base_dir,
+                        &format!("grid-{digest}.json"),
+                        &upgraded,
+                        &digest,
+                    )?;
+                    grid_pin["path"] = serde_json::json!(target);
+                    grid_pin["sha256"] = serde_json::json!(digest);
+                    changed = true;
+                }
+            }
+        }
+    }
+    if let Some(policy_pin) = descriptor.get_mut("verified_observed_policy")
+        && let (Some(path_str), Some(expected_sha)) =
+            (policy_pin["path"].as_str(), policy_pin["sha256"].as_str())
+    {
+        let pin_path = Path::new(path_str);
+        if pin_path.is_file() {
+            let raw = read_bounded(pin_path, 1_048_576)?;
+            if sha256(&raw) == expected_sha {
+                let mut config: serde_json::Value = serde_json::from_slice(&raw)?;
+                if let Some(profiles) = config["policy"]["profiles"].as_array_mut() {
+                    let mut policy_changed = false;
+                    for profile in profiles {
+                        if profile["maximum_lease_nanos"]
+                            .as_u64()
+                            .is_some_and(|lease| lease < LIVE_POLICY_MAXIMUM_LEASE_NANOS)
+                        {
+                            profile["maximum_lease_nanos"] =
+                                serde_json::json!(LIVE_POLICY_MAXIMUM_LEASE_NANOS);
+                            policy_changed = true;
+                        }
+                    }
+                    if policy_changed {
+                        let upgraded = serde_json::to_vec_pretty(&config)?;
+                        let digest = sha256(&upgraded);
+                        let target = write_content_addressed(
+                            base_dir,
+                            &format!("policy-{digest}.json"),
+                            &upgraded,
+                            &digest,
+                        )?;
+                        policy_pin["path"] = serde_json::json!(target);
+                        policy_pin["sha256"] = serde_json::json!(digest);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    Ok(changed)
+}
+
 /// Older installed caches can reuse their verified instrument metadata even
 /// during a provider outage. Publish an additive, content-addressed run
 /// descriptor so all earlier run and descriptor pins keep their meaning.
@@ -255,35 +357,27 @@ fn installed_descriptor(
         descriptor.is_object(),
         "invalid installed regional descriptor"
     );
+    let base_dir = original
+        .parent()
+        .context("installed descriptor directory")?;
     let intake_changed = super::set_installed_intake(&mut descriptor);
+    let timing_changed = upgrade_live_timing_pins(&mut descriptor, base_dir)?;
     let selection_changed = if let Some(choice) = choice {
         select_stations(&mut descriptor, choice)?
     } else {
         false
     };
-    if !intake_changed && !selection_changed {
+    if !intake_changed && !timing_changed && !selection_changed {
         return Ok(original);
     }
     let bytes = serde_json::to_vec_pretty(&descriptor)?;
     let digest = sha256(&bytes);
-    let target = original.with_file_name(format!("regional-{digest}.json"));
-    if target.try_exists()? {
-        ensure!(
-            sha256(&read_bounded(&target, 1_048_576)?) == digest,
-            "upgraded descriptor pin did not match"
-        );
-    } else {
-        use std::io::Write;
-        let mut temp = tempfile::NamedTempFile::new_in(
-            original
-                .parent()
-                .context("installed descriptor directory")?,
-        )?;
-        temp.write_all(&bytes)?;
-        temp.as_file().sync_all()?;
-        temp.persist_noclobber(&target)?;
-    }
-    Ok(target)
+    write_content_addressed(
+        base_dir,
+        &format!("regional-{digest}.json"),
+        &bytes,
+        &digest,
+    )
 }
 
 fn prepare_cache(root: &Path, choice: Option<&StationCoverage>) -> Result<()> {
@@ -539,6 +633,80 @@ mod tests {
         drop(owner);
         fs::write(&descriptor, b"tampered")?;
         assert!(open_installed(settings).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn installed_descriptor_upgrades_legacy_10s_grid_and_policy_pins_additively() -> Result<()> {
+        use serde_json::json;
+        let dir = tempfile::tempdir()?;
+        let base = dir.path();
+        let grid_path = base.join("grid.json");
+        let grid_bytes = serde_json::to_vec_pretty(&json!({
+            "grid": {"grid_id": "test.0p2deg", "crs": "EPSG:4326", "rows": 2, "columns": 2,
+                "min_latitude_deg": 33.0, "max_latitude_deg": 34.0,
+                "min_longitude_deg": -119.0, "max_longitude_deg": -118.0},
+            "radius_km": 40.0, "decay_exponent": 1.0, "extrapolation_radius_km": 15.0,
+            "maximum_data_age_nanos": 10_000_000_000_i64
+        }))?;
+        fs::write(&grid_path, &grid_bytes)?;
+        let policy_path = base.join("policy.json");
+        let policy_bytes = serde_json::to_vec_pretty(&json!({
+            "policy": {"profiles": [{"policy_id": "shakemon.experimental.pga-mmi5",
+                "maximum_lease_nanos": 10_000_000_000_u64}]}
+        }))?;
+        fs::write(&policy_path, &policy_bytes)?;
+        let descriptor_path = base.join("regional.json");
+        let descriptor_bytes = serde_json::to_vec_pretty(&json!({
+            "schema_version": "eew.development-regional/1",
+            "verified_buffered_capture": true,
+            "verified_raw_capture_epochs": {"records_per_epoch": 64, "maximum_epochs": 64},
+            "verified_direct_motion": {"path": grid_path, "sha256": sha256(&grid_bytes), "authority": "test"},
+            "verified_observed_policy": {"path": policy_path, "sha256": sha256(&policy_bytes), "authority": "test"}
+        }))?;
+        fs::write(&descriptor_path, &descriptor_bytes)?;
+
+        let upgraded_path = installed_descriptor(descriptor_path.clone(), &descriptor_bytes, None)?;
+        assert_ne!(upgraded_path, descriptor_path);
+        // Originals remain untouched.
+        assert_eq!(fs::read(&grid_path)?, grid_bytes);
+        assert_eq!(fs::read(&policy_path)?, policy_bytes);
+        assert_eq!(fs::read(&descriptor_path)?, descriptor_bytes);
+
+        let upgraded: serde_json::Value = serde_json::from_slice(&fs::read(&upgraded_path)?)?;
+        let new_grid_path =
+            PathBuf::from(upgraded["verified_direct_motion"]["path"].as_str().unwrap());
+        let new_grid_bytes = fs::read(&new_grid_path)?;
+        assert_eq!(
+            sha256(&new_grid_bytes),
+            upgraded["verified_direct_motion"]["sha256"]
+        );
+        let new_grid: serde_json::Value = serde_json::from_slice(&new_grid_bytes)?;
+        assert_eq!(
+            new_grid["maximum_data_age_nanos"],
+            LIVE_MAXIMUM_DATA_AGE_NANOS
+        );
+
+        let new_policy_path = PathBuf::from(
+            upgraded["verified_observed_policy"]["path"]
+                .as_str()
+                .unwrap(),
+        );
+        let new_policy_bytes = fs::read(&new_policy_path)?;
+        assert_eq!(
+            sha256(&new_policy_bytes),
+            upgraded["verified_observed_policy"]["sha256"]
+        );
+        let new_policy: serde_json::Value = serde_json::from_slice(&new_policy_bytes)?;
+        assert_eq!(
+            new_policy["policy"]["profiles"][0]["maximum_lease_nanos"],
+            LIVE_POLICY_MAXIMUM_LEASE_NANOS
+        );
+        // Re-running is idempotent and returns the same content-addressed path.
+        assert_eq!(
+            installed_descriptor(descriptor_path, &descriptor_bytes, None)?,
+            upgraded_path
+        );
         Ok(())
     }
 }
