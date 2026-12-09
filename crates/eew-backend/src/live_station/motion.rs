@@ -147,6 +147,48 @@ impl Publisher {
     pub fn authority(&self) -> (ContentHash, UtcTimestamp) {
         (self.namespace, self.start)
     }
+
+    /// Rebinds a cleanly finalized working motion publisher for a contiguous
+    /// in-process rolling successor run. Keeps warmed motion and Wood–Anderson
+    /// filter states while resetting per-run authority, start time, and counters.
+    pub fn rebind_for_warm_successor(
+        &mut self,
+        authority: &str,
+        start: UtcTimestamp,
+    ) -> Result<(), crate::BackendError> {
+        if !self.working
+            || !self.groups.is_empty()
+            || self.summary.failure.is_some()
+            || self.magnitude_failed
+        {
+            return Err(bad(
+                "warm motion handover requires cleanly finalized working motion",
+            ));
+        }
+        eew_protocol::OpaqueId::new("live_motion_authority", authority)?;
+        let digest = self.summary.configuration_sha256.clone();
+        let namespace = ContentHash::from_bytes(
+            Sha256::digest(
+                serde_json::to_vec(&("eew-live-motion-authority/1", authority, &digest))
+                    .map_err(bad)?,
+            )
+            .into(),
+        );
+        self.namespace = namespace;
+        self.start = start;
+        self.invalidated = false;
+        self.magnitude_windows.clear();
+        self.summary = Summary {
+            configuration_sha256: digest,
+            windows: 0,
+            pga_available: 0,
+            pgv_available: 0,
+            expiry_products: 0,
+            conversion_resets: 0,
+            failure: None,
+        };
+        Ok(())
+    }
     pub fn new(
         producer: &ProducerIdentity,
         pipeline: &str,
@@ -162,6 +204,9 @@ impl Publisher {
             }
             eew_core::ResponseCorrectionProfile::NyquistRegularizedV6 if working => {
                 StationMotionObserver::for_nyquist_regularized_response(MAX_GROUPS)
+            }
+            eew_core::ResponseCorrectionProfile::CompensatedDelaySearchV7 if working => {
+                StationMotionObserver::for_delay_search_response(MAX_GROUPS)
             }
             _ => return Err(bad("unsupported physical response for station motion")),
         }
@@ -226,6 +271,9 @@ impl Publisher {
             ResponseCorrectionProfile::CompensatedAnchorV5 => WoodAndersonObserver::new(MAX_GROUPS),
             ResponseCorrectionProfile::NyquistRegularizedV6 => {
                 WoodAndersonObserver::for_nyquist_regularized_response(MAX_GROUPS)
+            }
+            ResponseCorrectionProfile::CompensatedDelaySearchV7 => {
+                WoodAndersonObserver::for_delay_search_response(MAX_GROUPS)
             }
             _ => return Err(bad("unsupported physical response for local magnitude")),
         }

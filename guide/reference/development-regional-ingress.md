@@ -39,12 +39,26 @@ A complete triplet can close its window when each source covers every native sam
 An object entry can override the shared wait for that triplet with
 `maximum_wait_nanos`. The shared wait and deadline-only release accept up to
 five seconds. An explicit triplet using `complete_triplet_or_deadline` or
-`precision_aligned_triplet_or_deadline` can select up to eight seconds.
+`precision_aligned_triplet_or_deadline` can select up to fifteen seconds.
+A window opened before all three components have arrived waits at most
+eight seconds, so stations starting together do not release their held
+windows at once.
 The precision-aligned setting uses the assembled window's existing timing
 basis and precision limits to accept contiguous, uniquely owned coverage.
 Late delivery and incomplete, conflicting or discontinuous coverage retain
 the deadline behavior. An object entry can omit `response_profile` to
 use compensated-anchor /5.
+
+`compensated_delay_search_v7` selects correction /7 (ADR-0118). It keeps the
+/5 design for a response that /5 already corrects. For a longer datalogger
+filter it tries equalization delays from 8 up to 50 samples in turn and uses
+the smallest one that meets the unchanged accuracy, gain and transient limits.
+A linear-phase datalogger filter can need most of that range, which adds up to
+half a second of latency at 100 Hz for that station.
+Each channel's design records the delay it selected, and the frame's residual
+delay includes it. A frame reports a residual delay only when its three
+channels agree on it. Installed Southern California setups select /7 for
+every triplet; an older installed setup gains it on its next start.
 
 The assembly object can select `detector` as `baer_kradolfer` for a fixed
 unselected comparison on the same declared triplets. The default
@@ -809,7 +823,7 @@ When the flat journal closes and syncs successfully, `result.json` records the
 SHA-256 of its emitted bytes alongside the byte and line counts. Segmented
 journals retain their segment and terminal receipts.
 
-The separate journal queue holds 128 records. Its dedicated writer checks a
+The separate journal queue holds 1024 records. Its dedicated writer checks a
 64 MiB total / 8 MiB line bound and the configured storage stop floor. Journal
 pressure/failure explicitly stops the run. Raw capture retains its original
 duration, record, received-frame, byte, file, storage, retry and deadline limits;
@@ -1309,8 +1323,22 @@ starts cold. An authority failure or a refused run stops the supervisor. On
 restart the supervisor continues the sequence from the ledger and pins the last
 run only if it finished cleanly and its result is unchanged.
 
-Each run boundary is a cold start, so the gap between runs is recorded by the
-runs themselves; provider sequence resume across runs is not restored.
+Within one running rolling supervisor, clean finite run boundaries
+(`RegisteredRecordLimit`, `DurationLimit`, `FrameLimit`, or `IngressLimit` with
+zero excluded frames and identical session configuration) use in-process
+persistent SeedLink session carryover and warm station handover (ADR-0119).
+Each run still keeps its own capture directory, finite caps, sealed journals,
+and verified `closed_progress_witnesses` on disk, while carrying the live
+SeedLink TLS session, warmed response/filter/motion/detector runtimes, live
+waveform history, and display ratio trackers across the boundary so connected
+consoles avoid reconnect refusals, cold warmup blackouts, and transient
+"Stopped" states. When warm handover succeeds, the successor journal records
+`signal_history_restored: true` and `warm_handover_policy: "contiguous_in_process_v1"`,
+and `result.json` records `verified_station_motion.motion_state_restored: true`
+and `warm_handover_stations`. Any process restart, failure, shutdown, or
+configuration mismatch falls back cleanly to a cold start from disk pins.
+Served regional runs use a 30-second bounded shutdown drain timeout so
+44-station rosters finalize cleanly on Windows NTFS.
 
 Add `--serve --regional-station-monitor` to serve the console across the
 runs. The first run's station monitor, regional source, direct-motion and site
@@ -1318,8 +1346,11 @@ decision views attach before serving starts. Each successor's views replace
 them at a new stream epoch in the same service, so a connected console receives
 a fresh snapshot rather than the finished run's state. A successor whose views
 fail to start or attach leaves the finished run's last state in place and is
-logged. `--regional-station-view` cannot be combined with rolling. Starting a
-rolling session from the installed launcher is a later ADR-0115 step.
+logged. `--regional-station-view` cannot be combined with rolling. The Windows
+launcher starts this rolling setup via `--prepare-installed-live` and
+`--installed-live`. Live regional runs synchronize an in-process SNTPv4 clock
+offset automatically (without altering the OS clock, falling back to host time
+if unreachable, and keeping prospective latency unqualified).
 
 ### Default live region setup
 
@@ -1339,12 +1370,12 @@ keeps 12 runs and follows the saved site. Start the daemon with `--serve
 --regional-station-monitor --regional-working-state --regional-station-motion
 --regional-journal-segment-bytes 8388608 --site-registry SITES`.
 
-This setup cannot yet run continuously. A live check on 2026-12-03 ingested
-all 44 stations and served the console, but the station journal grew about
-3 MB/s and reached its capacity in 22 s, which stops the run and the rolling
-supervisor. Gzip segments raise the bound to 256 MiB of decoded events per
-run; the rotating compact journal needs a checkpoint that serving refuses.
-The launcher does not start this setup yet.
+Installed rolling runs use rotating gzip journal segments (`--regional-journal-segment-bytes 8388608`
+with checkpointing), delay-search response equalization `/7` across all 44
+default CI stations (ADR-0118), automatic SNTP clock offset handling, and
+in-process persistent SeedLink + warm rolling handover (ADR-0119). Continuous
+runtime, alert accuracy, and prospective warning latency remain experimental
+and unqualified.
 
 ### Following the saved site
 

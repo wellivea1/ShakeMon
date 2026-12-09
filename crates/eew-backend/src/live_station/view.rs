@@ -227,6 +227,8 @@ pub struct View {
     pub count_lane: Option<RegionalCountLane>,
     /// Declared vertical-only station motion (ADR-0114 stage 1b).
     pub vertical_motion: Option<super::vertical_motion::Lane>,
+    /// Continuous display-only 2–5 Hz short/long ratio for map labels.
+    pub display_ratio: Option<super::display_ratio::DisplayRatio>,
     pub waveform_support: Vec<crate::waveform::LiveWaveformSupportChannel>,
 }
 

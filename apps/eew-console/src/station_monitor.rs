@@ -355,6 +355,171 @@ pub(crate) fn detector_ratio_text(observation: &Observation) -> Option<String> {
     Some(format!("Peak STA/LTA {peak:.2} of {threshold:.2} to open"))
 }
 
+/// Largest tested STA/LTA ratio of a station's current detector windows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DetectorRatio {
+    pub(crate) peak_millis: u64,
+    pub(crate) threshold_millis: u64,
+}
+
+impl DetectorRatio {
+    pub(crate) const fn open(self) -> bool {
+        self.peak_millis >= self.threshold_millis
+    }
+
+    /// Map label text. The word carries the threshold state, not colour.
+    pub(crate) fn label(self) -> String {
+        #[expect(clippy::cast_precision_loss, reason = "display of a thousandths ratio")]
+        let peak = self.peak_millis as f64 / 1000.0;
+        if self.open() {
+            format!("{peak:.2} open")
+        } else {
+            format!("{peak:.2}")
+        }
+    }
+}
+
+/// The largest peak among the current completed detector windows of `sources`.
+///
+/// A window counts only while its channel's receipt is fresh, it belongs to
+/// the channel's latest intake and its frame has been published, as in the
+/// monitor and trace views. Without opening tests there is no ratio; that is
+/// reported as absent, never as zero.
+pub(crate) fn current_detector_ratio(
+    backend: &BackendView,
+    projected: &Projected,
+    sources: &[String],
+    now: Instant,
+) -> Option<DetectorRatio> {
+    let monitor = projected.regional_station_monitor()?;
+    sources
+        .iter()
+        .filter_map(|source| {
+            let lane = projected.regional_count_lane(source)?;
+            let (station, channel) = monitor.stations.iter().find_map(|station| {
+                let channel = station
+                    .health
+                    .channels
+                    .iter()
+                    .find(|channel| channel.canonical_source == *source)?;
+                Some((station, channel))
+            })?;
+            receipt_remaining(backend, station, channel, now)?;
+            let frame = lane.last_completed.as_ref().filter(|frame| {
+                frame.matches_channel(channel)
+                    && backend
+                        .latest_publication_monotonic
+                        .is_some_and(|published| {
+                            frame.detector_input_completed_monotonic <= published
+                        })
+            })?;
+            Some(DetectorRatio {
+                peak_millis: frame.peak_tested_ratio_millis?,
+                threshold_millis: frame.opening_threshold_millis?,
+            })
+        })
+        .max_by_key(|ratio| ratio.peak_millis)
+}
+
+/// Live ratio shown on a map label: either a count-detector tested ratio or
+/// the continuous 2–5 Hz 60-second sliding peak display ratio.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct MapRatio {
+    pub(crate) peak_millis: u64,
+    pub(crate) threshold_millis: u64,
+    pub(crate) settling: bool,
+    pub(crate) display_only: bool,
+}
+
+impl MapRatio {
+    pub(crate) const fn open(self) -> bool {
+        self.peak_millis >= self.threshold_millis
+    }
+
+    /// Map label text. The word carries the threshold state, not colour alone.
+    pub(crate) fn label(self) -> String {
+        #[expect(clippy::cast_precision_loss, reason = "display of a thousandths ratio")]
+        let peak = self.peak_millis as f64 / 1000.0;
+        let prefix = if self.settling { "~" } else { "" };
+        if self.open() {
+            format!("{prefix}{peak:.2} open")
+        } else {
+            format!("{prefix}{peak:.2}")
+        }
+    }
+}
+
+/// Returns the freshest live ratio for a station's map label.
+///
+/// Uses a current count-detector window ratio when available, and otherwise
+/// falls back to the station's continuous 2–5 Hz 60-second display ratio while
+/// at least one channel receipt is fresh. Requests a repaint at the remaining
+/// receipt lease so labels never silently linger past staleness.
+pub(crate) fn current_map_ratio(
+    backend: &BackendView,
+    projected: &Projected,
+    sources: &[String],
+    now: Instant,
+    ctx: Option<&egui::Context>,
+) -> Option<MapRatio> {
+    if let Some(ratio) = current_detector_ratio(backend, projected, sources, now) {
+        return Some(MapRatio {
+            peak_millis: ratio.peak_millis,
+            threshold_millis: ratio.threshold_millis,
+            settling: false,
+            display_only: false,
+        });
+    }
+    let monitor = projected.regional_station_monitor()?;
+    let published = backend.latest_publication_monotonic?;
+    let station = monitor.stations.iter().find(|station| {
+        station
+            .health
+            .configured_sources
+            .iter()
+            .any(|configured| sources.iter().any(|s| s == configured))
+    })?;
+    let fresh_remaining = station
+        .health
+        .channels
+        .iter()
+        .filter_map(|channel| current_receipt_remaining(backend, station, channel, now))
+        .max()?;
+    if let Some(ctx) = ctx {
+        ctx.request_repaint_after(fresh_remaining);
+    }
+    let display = station.display_ratio.as_ref()?;
+    if display.updated_monotonic > published {
+        return None;
+    }
+    Some(MapRatio {
+        peak_millis: display.peak_60s_millis,
+        threshold_millis: display.threshold_millis,
+        settling: display.settling,
+        display_only: true,
+    })
+}
+
+/// Concise human-readable live display-ratio line for the station popup and roster.
+pub(crate) fn display_ratio_line(
+    backend: &BackendView,
+    projected: &Projected,
+    sources: &[String],
+    now: Instant,
+) -> Option<String> {
+    let ratio = current_map_ratio(backend, projected, sources, now, None)?;
+    if !ratio.display_only {
+        return None;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "display of a thousandths ratio")]
+    let peak = ratio.peak_millis as f64 / 1000.0;
+    let settling = if ratio.settling { " · settling" } else { "" };
+    let elevated = if ratio.open() { " · elevated" } else { "" };
+    Some(format!(
+        "2–5 Hz 60 s peak · {peak:.2}{elevated}{settling} (display)"
+    ))
+}
+
 pub(crate) fn count_window_explanation(
     disposition: Option<&Disposition>,
     observation: &Observation,
@@ -409,6 +574,36 @@ pub(crate) fn count_window_explanation(
     Some(text)
 }
 
+/// Concise operator-facing summary of the daemon's SNTP clock offset state.
+///
+/// Public SNTP corrects PC clock drift for live motion validation without
+/// mutating the OS clock, while keeping prospective scientific latency
+/// explicitly unqualified.
+pub(crate) fn ntp_clock_summary(monitor: &Monitor) -> Option<(String, bool)> {
+    let ntp = monitor.ntp_clock.as_ref()?;
+    if ntp.synced {
+        let offset_ms = ntp.offset_nanos.unwrap_or(0) / 1_000_000;
+        let uncertainty_ms = ntp.uncertainty_nanos.unwrap_or(0) / 1_000_000;
+        let server = ntp.server.as_deref().unwrap_or("NTP");
+        let stratum = ntp.stratum.unwrap_or(0);
+        Some((
+            format!(
+                "Clock sync · NTP {offset_ms:+} ms (±{uncertainty_ms} ms, {server}, stratum {stratum})"
+            ),
+            true,
+        ))
+    } else {
+        let reason = ntp
+            .failure_reason
+            .as_deref()
+            .unwrap_or("waiting for NTP response");
+        Some((
+            format!("Clock sync · host clock fallback ({reason})"),
+            false,
+        ))
+    }
+}
+
 pub(crate) fn show(
     ui: &mut egui::Ui,
     backend: &BackendView,
@@ -418,6 +613,13 @@ pub(crate) fn show(
 ) -> Option<String> {
     ui.heading("Regional station monitor");
     ui.label("Receipt age since verified transport input · host clock unqualified");
+    if let Some((summary, synced)) = ntp_clock_summary(monitor) {
+        if synced {
+            ui.small(summary);
+        } else {
+            ui.colored_label(crate::theme::paint(eew_viz::tokens::status::WARN), summary);
+        }
+    }
     let monotonic = backend.station_roster_monotonic_at(now);
     let mut selected = None;
     egui::Grid::new("regional-station-monitor")
@@ -441,7 +643,31 @@ pub(crate) fn show(
                 let state = input_state(backend, station, latest.is_some(), age, lease);
                 let identity = format!("{}.{}", station.network, station.station);
                 ui.vertical(|ui| {
-                    ui.strong(&identity);
+                    ui.add(egui::Label::new(egui::RichText::new(&identity).strong()).extend());
+                    if let Some(display) = &station.display_ratio
+                        && age.is_some_and(|a| a < lease)
+                        && backend
+                            .latest_publication_monotonic
+                            .is_some_and(|published| display.updated_monotonic <= published)
+                    {
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            reason = "display of a thousandths ratio"
+                        )]
+                        let peak = display.peak_60s_millis as f64 / 1000.0;
+                        let tag = if display.settling {
+                            "settling · display"
+                        } else {
+                            "display"
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("2–5 Hz 60 s peak · {peak:.2} ({tag})"))
+                                    .small(),
+                            )
+                            .extend(),
+                        );
+                    }
                     for lane in station
                         .health
                         .configured_sources
@@ -610,6 +836,7 @@ mod tests {
             station: "DIF01".to_owned(),
             health,
             active_transport_session: Some(session.to_owned()),
+            display_ratio: None,
         }
     }
 
@@ -639,6 +866,7 @@ mod tests {
         let monitor = Monitor {
             schema_version: SCHEMA.to_owned(),
             stations: vec![lost, active],
+            ntp_clock: None,
         };
         let legacy = development_station_health_for_tests();
         let mut item = legacy.clone();
@@ -822,6 +1050,7 @@ mod tests {
         let mut monitor = Monitor {
             schema_version: SCHEMA.to_owned(),
             stations: vec![station],
+            ntp_clock: None,
         };
         let mut station_cut = development_station_health_for_tests();
         station_cut.product_id = OpaqueId::new("product_id", PRODUCT_ID).unwrap();
@@ -1133,6 +1362,118 @@ mod tests {
     }
 
     #[test]
+    fn map_ratio_needs_a_fresh_published_tested_window() {
+        use eew_backend::live_station::{count_window, vertical_counts};
+        use eew_protocol::{OpaqueId, Sha256Hex};
+
+        let now = Instant::now();
+        let mut backend = BackendView {
+            connection: Connection::Compatible,
+            latest_publication_monotonic: Some(MonotonicTimestamp::from_nanos(3_000_000_010)),
+            publication_received_at: now,
+            waveform_viewport_supported: true,
+            ..Default::default()
+        };
+        let source = vertical_counts::SOURCES[0].to_owned();
+        let mut station = station("CI", "original");
+        station.station = "PASC".to_owned();
+        station.health.configured_sources = vec![source.clone()];
+        station.health.channels[0].canonical_source = source.clone();
+        station.health.channels[0].receipt_monotonic =
+            MonotonicTimestamp::from_nanos(2_000_000_010);
+        station.health.observed.monotonic = MonotonicTimestamp::from_nanos(2_000_000_012);
+        let channel = &station.health.channels[0];
+        let tested = count_window::Observation {
+            capture_record_id: OpaqueId::new("capture_record_id", "d".repeat(64)).unwrap(),
+            capture_chunk_sha256: Sha256Hex::parse(&"e".repeat(64)).unwrap(),
+            miniseed_sha256: Sha256Hex::parse(&channel.payload_sha256).unwrap(),
+            transport_session: channel.transport_session.clone(),
+            metadata_snapshot_sha256: Sha256Hex::parse(&channel.snapshot_sha256).unwrap(),
+            metadata_epoch_sha256: Sha256Hex::parse(&channel.epoch_sha256).unwrap(),
+            configuration_sha256: Sha256Hex::parse(&"f".repeat(64)).unwrap(),
+            receipt_monotonic: MonotonicTimestamp::from_nanos(10),
+            detector_input_completed_monotonic: MonotonicTimestamp::from_nanos(2_000_000_020),
+            start_utc: channel.sample_start_utc,
+            end_exclusive_utc: channel.sample_end_utc,
+            source_first_sample_index: 0,
+            window_first_sample_index: 0,
+            source_sample_count: 100,
+            samples_offered: 100,
+            warmup_samples: 0,
+            opening_tests: 100,
+            detector_samples_since_reset: Some(3_100),
+            detector_startup_samples: Some(1_000),
+            peak_tested_ratio_millis: Some(2_310),
+            opening_threshold_millis: Some(4_000),
+        };
+        let projected = |observation: &count_window::Observation| {
+            let windows = count_window::Windows {
+                schema_version: count_window::SCHEMA.to_owned(),
+                lanes: vec![count_window::Lane {
+                    canonical_source: source.clone(),
+                    last_completed: Some(observation.clone()),
+                }],
+            };
+            let monitor = Monitor {
+                schema_version: SCHEMA.to_owned(),
+                stations: vec![station.clone()],
+                ntp_clock: None,
+            };
+            let mut station_cut = development_station_health_for_tests();
+            station_cut.product_id = OpaqueId::new("product_id", PRODUCT_ID).unwrap();
+            station_cut.payload_schema_version = SCHEMA.to_owned();
+            station_cut.payload = serde_json::to_value(&monitor).unwrap();
+            let mut detector_cut = station_cut.clone();
+            detector_cut.product_id =
+                OpaqueId::new("product_id", count_window::PRODUCT_ID).unwrap();
+            detector_cut.payload_schema_version = count_window::SCHEMA.to_owned();
+            detector_cut.payload = serde_json::to_value(&windows).unwrap();
+            detector_cut.lineage = windows.capture_parents();
+            Projected::from_envelopes(&[station_cut, detector_cut])
+        };
+        let sources = [source.clone()];
+        let below = projected(&tested);
+        let ratio = current_detector_ratio(&backend, &below, &sources, now);
+        assert_eq!(
+            ratio,
+            Some(DetectorRatio {
+                peak_millis: 2_310,
+                threshold_millis: 4_000
+            })
+        );
+        assert_eq!(ratio.map(DetectorRatio::label).as_deref(), Some("2.31"));
+        assert_eq!(
+            current_detector_ratio(&backend, &below, &["FDSN:CI_OTHER__H_H_Z".to_owned()], now),
+            None
+        );
+        // A stale receipt, an unpublished frame and a window without opening
+        // tests all leave the ratio absent rather than showing zero.
+        assert_eq!(
+            current_detector_ratio(&backend, &below, &sources, now + Duration::from_secs(3_600)),
+            None
+        );
+        let mut open = tested.clone();
+        open.peak_tested_ratio_millis = Some(4_000);
+        let ratio = current_detector_ratio(&backend, &projected(&open), &sources, now);
+        assert_eq!(
+            ratio.map(DetectorRatio::label).as_deref(),
+            Some("4.00 open")
+        );
+        let mut untested = tested.clone();
+        untested.opening_tests = 0;
+        untested.peak_tested_ratio_millis = None;
+        assert_eq!(
+            current_detector_ratio(&backend, &projected(&untested), &sources, now),
+            None
+        );
+        backend.latest_publication_monotonic = Some(MonotonicTimestamp::from_nanos(2_000_000_019));
+        assert_eq!(
+            current_detector_ratio(&backend, &below, &sources, now),
+            None
+        );
+    }
+
+    #[test]
     fn delayed_peer_cut_cannot_restore_an_unchanged_stale_station() {
         let first = Instant::now();
         let now = first + Duration::from_secs(6);
@@ -1151,6 +1492,7 @@ mod tests {
         let mut monitor = Monitor {
             schema_version: SCHEMA.to_owned(),
             stations: vec![affected, peer],
+            ntp_clock: None,
         };
         let labels = |backend: &BackendView, monitor: &Monitor| {
             let tree = crate::a11y::tree_of(|ui| {
@@ -1226,6 +1568,7 @@ mod tests {
             let monitor = Monitor {
                 schema_version: SCHEMA.to_owned(),
                 stations: vec![station],
+                ntp_clock: None,
             };
             let tree = crate::a11y::tree_of(|ui| {
                 assert_eq!(
@@ -1316,6 +1659,122 @@ mod tests {
         assert_eq!(
             super::vertical_motion_lines(&lane)[1],
             "PGA 1.23e-2 m/s² · PGV unavailable (conversion warmup)"
+        );
+    }
+
+    #[test]
+    fn ntp_clock_summary_renders_synced_and_fallback_states() {
+        let now = Instant::now();
+        let backend = BackendView {
+            connection: Connection::Compatible,
+            publication_received_at: now,
+            ..Default::default()
+        };
+        let mut monitor = Monitor {
+            schema_version: SCHEMA.to_owned(),
+            stations: vec![station("CI", "active")],
+            ntp_clock: Some(eew_core::NtpClockSnapshot::from_measurement(
+                &eew_core::NtpMeasurement {
+                    server: "time.cloudflare.com:123".to_owned(),
+                    stratum: 3,
+                    offset_nanos: 4_120_000_000,
+                    round_trip_nanos: 20_000_000,
+                    root_delay_nanos: 2_000_000,
+                    root_dispersion_nanos: 5_000_000,
+                    uncertainty_nanos: 16_000_000,
+                },
+            )),
+        };
+        let (summary, synced) = super::ntp_clock_summary(&monitor).unwrap();
+        assert!(synced);
+        assert!(summary.contains("+4120 ms"), "{summary}");
+        assert!(summary.contains("time.cloudflare.com:123"), "{summary}");
+
+        let tree = crate::a11y::tree_of(|ui| {
+            assert_eq!(
+                show(ui, &backend, &monitor, &Projected::default(), now),
+                None
+            );
+        });
+        let text = tree
+            .nodes
+            .iter()
+            .flat_map(|(_, node)| [node.label(), node.value()])
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("NTP +4120 ms"), "{text}");
+
+        monitor.ntp_clock = Some(eew_core::NtpClockSnapshot::failed("UDP timeout"));
+        let (fallback, synced) = super::ntp_clock_summary(&monitor).unwrap();
+        assert!(!synced);
+        assert!(fallback.contains("host clock fallback"), "{fallback}");
+        assert!(fallback.contains("UDP timeout"), "{fallback}");
+    }
+
+    #[test]
+    fn current_map_ratio_uses_live_display_ratio_while_fresh_and_clears_when_stale() {
+        use eew_backend::live_station::display_ratio::{
+            DISPLAY_RATIO_THRESHOLD_MILLIS, DisplayRatio,
+        };
+        use eew_protocol::OpaqueId;
+
+        let now = Instant::now();
+        let backend = BackendView {
+            mode: Some(eew_protocol::BackendMode::LiveShadow),
+            connection: Connection::Compatible,
+            latest_publication_monotonic: Some(MonotonicTimestamp::from_nanos(3_000_000_010)),
+            publication_received_at: now,
+            ..Default::default()
+        };
+        let mut s = station("CI", "live");
+        s.station = "PASC".to_owned();
+        let source = "FDSN:CI_PASC_00_H_N_Z".to_owned();
+        s.health.configured_sources = vec![source.clone()];
+        s.health.channels[0].canonical_source = source.clone();
+        s.health.channels[0].receipt_monotonic = MonotonicTimestamp::from_nanos(2_000_000_010);
+        s.health.observed.monotonic = MonotonicTimestamp::from_nanos(2_000_000_012);
+        s.display_ratio = Some(DisplayRatio {
+            peak_60s_millis: 1_840,
+            latest_millis: 1_420,
+            threshold_millis: DISPLAY_RATIO_THRESHOLD_MILLIS,
+            settling: true,
+            updated_monotonic: MonotonicTimestamp::from_nanos(2_000_000_010),
+            canonical_source: source.clone(),
+        });
+        let monitor = Monitor {
+            schema_version: SCHEMA.to_owned(),
+            stations: vec![s.clone()],
+            ntp_clock: None,
+        };
+        let mut cut = development_station_health_for_tests();
+        cut.product_id = OpaqueId::new("product_id", PRODUCT_ID).unwrap();
+        cut.payload_schema_version = SCHEMA.to_owned();
+        cut.payload = serde_json::to_value(&monitor).unwrap();
+        let projected = Projected::from_envelopes(&[cut]);
+
+        let ratio = super::current_map_ratio(
+            &backend,
+            &projected,
+            std::slice::from_ref(&source),
+            now,
+            None,
+        )
+        .unwrap();
+        assert!(ratio.display_only);
+        assert!(ratio.settling);
+        assert!(!ratio.open());
+        assert_eq!(ratio.label(), "~1.84");
+        let line =
+            super::display_ratio_line(&backend, &projected, std::slice::from_ref(&source), now)
+                .unwrap();
+        assert!(line.contains("1.84") && line.contains("settling"), "{line}");
+
+        // Once receipt lease expires, map ratio clears honestly instead of lingering.
+        let expired = now + Duration::from_nanos(s.health.receipt_stale_after_nanos);
+        assert_eq!(
+            super::current_map_ratio(&backend, &projected, &[source], expired, None),
+            None
         );
     }
 }

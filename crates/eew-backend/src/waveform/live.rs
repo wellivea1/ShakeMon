@@ -204,6 +204,35 @@ impl LiveWaveformHistory {
         }))
     }
 
+    /// Returns current bounded waveform support descriptors for channels matching
+    /// `configured_sources`, sorted by canonical source.
+    #[must_use]
+    pub fn support(&self, configured_sources: &[String]) -> Vec<LiveWaveformSupportChannel> {
+        let Ok(history) = self.0.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (source, channel) in history.iter() {
+            if channel.revision == 0 || !configured_sources.iter().any(|s| s == source) {
+                continue;
+            }
+            let Some(end_exclusive_utc) = channel
+                .runs
+                .iter()
+                .map(|retained| retained.end_exclusive_utc)
+                .max()
+            else {
+                continue;
+            };
+            out.push(LiveWaveformSupportChannel {
+                canonical_source: source.clone(),
+                retained_revision: channel.revision,
+                end_exclusive_utc,
+            });
+        }
+        out
+    }
+
     pub(crate) fn viewport(
         &self,
         request: &ViewportRequest,
@@ -219,12 +248,17 @@ impl LiveWaveformHistory {
             let channel = history
                 .get(&request.canonical_source)
                 .ok_or("the live attachment has no retained counts for the requested channel")?;
+            // A display filter also needs its pre-roll before the range.
+            let start = request.start_utc.unix_nanos();
+            let lower = request
+                .display_filter
+                .map_or(start, |filter| start.saturating_sub(filter.preroll_nanos()));
             channel
                 .runs
                 .iter()
                 .filter(|run| {
                     run.samples.start_utc < request.end_exclusive_utc
-                        && run.end_exclusive_utc > request.start_utc
+                        && run.end_exclusive_utc.unix_nanos() > lower
                 })
                 .cloned()
                 .collect::<Vec<_>>()

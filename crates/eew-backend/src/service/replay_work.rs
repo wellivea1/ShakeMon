@@ -92,6 +92,7 @@ impl BackendService {
             producer: self.producer.clone(),
             limits: self.limits,
             publication_clock: self.publication_clock.clone(),
+            ntp_clock: self.ntp_clock.clone(),
             publication_gate: self.publication_gate.clone(),
             store: self.store.fork_committed()?,
             scenario: self.scenario.clone(),

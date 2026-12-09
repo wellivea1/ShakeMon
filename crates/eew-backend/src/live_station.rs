@@ -28,6 +28,7 @@ pub use eew_station::StationProcessorConfig;
 
 pub mod count_window;
 pub mod displacement;
+pub mod display_ratio;
 pub mod monitor;
 pub mod motion;
 pub mod nowcast;
@@ -163,6 +164,8 @@ pub enum RecordedTripletResponse {
     #[default]
     CompensatedAnchorV5,
     NyquistRegularizedV6,
+    /// Compensated anchors with the registered seven-to-fifty-sample delay search.
+    CompensatedDelaySearchV7,
 }
 
 impl RecordedTripletResponse {
@@ -170,6 +173,9 @@ impl RecordedTripletResponse {
         match self {
             Self::CompensatedAnchorV5 => eew_core::ResponseCorrectionProfile::CompensatedAnchorV5,
             Self::NyquistRegularizedV6 => eew_core::ResponseCorrectionProfile::NyquistRegularizedV6,
+            Self::CompensatedDelaySearchV7 => {
+                eew_core::ResponseCorrectionProfile::CompensatedDelaySearchV7
+            }
         }
     }
 }
@@ -923,6 +929,48 @@ impl DevelopmentStationProcessor {
         self.pipeline
             .restore_closed_progress(progress)
             .map_err(|error| failed(error.to_string()))
+    }
+
+    /// Rebinds a cleanly finalized working station processor for a contiguous
+    /// in-process rolling successor run. Retains warmed response-correction,
+    /// passband, displacement, motion, and detector state while resetting
+    /// per-run summary counters and motion authority.
+    pub fn rebind_for_warm_successor(
+        &mut self,
+        motion_authority: Option<&str>,
+        start: eew_domain::UtcTimestamp,
+    ) -> Result<(), crate::BackendError> {
+        if !self.working_retirement
+            || self.summary.failure.is_some()
+            || self.pipeline.statistics().poisoned
+            || self.nowcast.is_some()
+            || self.source.is_some()
+            || self.motion.is_some() != motion_authority.is_some()
+        {
+            return Err(failed(
+                "warm station handover requires a healthy finalized working processor".to_owned(),
+            ));
+        }
+        if let (Some(motion), Some(authority)) = (self.motion.as_mut(), motion_authority) {
+            motion.rebind_for_warm_successor(authority, start)?;
+        }
+        let configuration_sha256 = self.summary.configuration_sha256.clone();
+        self.summary = Summary {
+            configuration_sha256,
+            records_consumed: 0,
+            frames_consumed: 0,
+            frames_available: 0,
+            candidates: 0,
+            picks: 0,
+            continuity_resets: 0,
+            failure: None,
+            warning_capability: false,
+        };
+        if let Some(observations) = self.frame_observations.as_mut() {
+            observations.clear();
+        }
+        self.last_input_observation = None;
+        Ok(())
     }
 
     pub fn working_state_statistics(&self) -> (u64, usize, usize, usize) {

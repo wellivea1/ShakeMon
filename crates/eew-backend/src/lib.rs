@@ -74,9 +74,11 @@ pub use site::{
     site_product_envelopes,
 };
 pub use waveform::{
-    ENVELOPE_METHOD, EnvelopeColumn, GapSpan, MAX_VIEWPORT_POINTS, Reduction, Representation,
-    SampleRun, ViewportError, ViewportRequest, WAVEFORM_VIEWPORT_SCHEMA, WaveformViewport,
-    build_viewport,
+    AppliedDisplayFilter, AppliedRatio, DISPLAY_FILTER_PREROLL_NANOS, DISPLAY_FILTER_WARMUP_NANOS,
+    DisplayFilter, ENVELOPE_METHOD, EnvelopeColumn, GapSpan, MAX_VIEWPORT_POINTS, RATIO_HOLD,
+    RATIO_LONG_WINDOW_NANOS, RATIO_METHOD, RATIO_SHORT_WINDOW_NANOS, RATIO_UNITS, Reduction,
+    Representation, SampleRun, ViewportError, ViewportRequest, WAVEFORM_VIEWPORT_SCHEMA,
+    WaveformViewport, build_viewport,
 };
 
 /// Why the backend could not do something.

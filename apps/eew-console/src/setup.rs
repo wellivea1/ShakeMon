@@ -106,7 +106,6 @@ struct Draft {
     step: Step,
     automatic: bool,
     focus_profile: bool,
-    preview: bool,
     error: Option<String>,
     monitoring: bool,
 }
@@ -118,7 +117,6 @@ impl Draft {
             step: Step::Layout,
             automatic,
             focus_profile: true,
-            preview: false,
             error: None,
             monitoring: false,
         }
@@ -151,7 +149,7 @@ impl Draft {
         source: &str,
         connection: &str,
         personal: Option<&PersonalWatchReview<'_>>,
-        display_test_available: bool,
+        sample_alert: Option<&mut bool>,
     ) {
         let compact = ui.available_height() < 345.;
         let tab = if compact {
@@ -202,8 +200,8 @@ impl Draft {
             if let Some(personal) = personal {
                 personal.show(ui);
             }
-            if display_test_available {
-                display_test(ui, &mut self.preview);
+            if let Some(open) = sample_alert {
+                display_test(ui, open);
             }
         }
     }
@@ -249,7 +247,6 @@ impl Draft {
             } else if step == Step::Review && ui.button("Back").clicked() {
                 self.step = Step::Layout;
                 self.focus_profile = true;
-                self.preview = false;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let command = match (step, quick_personal) {
@@ -675,12 +672,11 @@ impl Setup {
         source: &str,
         connection: &str,
         personal: Option<&PersonalWatchReview<'_>>,
-        display_test_available: bool,
+        // The app's own sample banner, so this sheet's preview shows the same
+        // banner the status panel does; `None` while a real alert is active.
+        mut sample_alert: Option<&mut bool>,
     ) -> Option<Applied> {
         let draft = self.draft.as_mut()?;
-        if !display_test_available {
-            draft.preview = false;
-        }
         let bounds = sheet_bounds(ctx.content_rect(), reserved);
         let mut decision = None;
         let first_run = !self.completed;
@@ -740,7 +736,7 @@ impl Setup {
                                 source,
                                 connection,
                                 personal,
-                                display_test_available,
+                                sample_alert.as_deref_mut(),
                             ),
                         }
                         if let Some(msg) = draft.error.as_deref().or(read_notice) {
@@ -749,8 +745,16 @@ impl Setup {
                     },
                 );
                 ui.separator();
+                let reviewing = draft.step == Step::Review;
                 if let Some(action) = draft.actions(ui, first_run, personal) {
                     decision = Some(action);
+                }
+                // Back from the review ends a sample it started.
+                if reviewing
+                    && draft.step == Step::Layout
+                    && let Some(open) = sample_alert.as_mut()
+                {
+                    **open = false;
                 }
             });
         match decision {
@@ -1158,21 +1162,68 @@ mod tests {
         Ok(())
     }
 
+    /// 0.1.17 kept the review's preview in a flag nothing drew, so the button
+    /// changed to End test and no banner appeared.
+    #[test]
+    fn review_preview_drives_the_app_sample_banner_and_back_ends_it() {
+        let mut state = Setup::from_path(None, true);
+        state.open_personal_review();
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        ctx.enable_accesskit();
+        let mut sample = false;
+        let mut frame = |events: Vec<egui::Event>, sample: &mut bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1280., 800.))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                state.show(ctx, None, "Live shadow", "Connected", None, Some(sample));
+            })
+            .platform_output
+            .accesskit_update
+            .expect("accessibility tree")
+        };
+        let click = |tree: &accesskit::TreeUpdate, label: &str| {
+            let target = tree
+                .nodes
+                .iter()
+                .find_map(|(id, node)| (node.label() == Some(label)).then_some(*id))
+                .expect("labelled button");
+            vec![egui::Event::AccessKitActionRequest(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target,
+                    data: None,
+                },
+            )]
+        };
+        let _ = frame(Vec::new(), &mut sample);
+        let tree = frame(Vec::new(), &mut sample);
+        let _ = frame(click(&tree, "Preview an alert"), &mut sample);
+        assert!(
+            sample,
+            "the review preview must raise the app's sample banner"
+        );
+        let tree = frame(Vec::new(), &mut sample);
+        let _ = frame(click(&tree, "Back"), &mut sample);
+        assert!(!sample, "leaving the review ends its sample");
+    }
+
     #[test]
     fn active_alert_defers_an_unsolicited_sheet_and_keeps_an_explicit_review_reachable() {
         let mut state = Setup::from_path(None, true);
         state.defer_for_active_alert();
         assert!(!state.is_open());
         state.open_personal_review();
-        state.draft.as_mut().expect("manual review").preview = true;
         state.defer_for_active_alert();
         let ctx = egui::Context::default();
         let _frame = ctx.run(egui::RawInput::default(), |ctx| {
-            state.show(ctx, None, "Live shadow", "Connected", None, false);
+            state.show(ctx, None, "Live shadow", "Connected", None, None);
         });
         let draft = state.draft.as_ref().expect("manual review remains open");
         assert_eq!(draft.step, Step::Review);
-        assert!(!draft.preview);
         assert!(!Setup::from_path(None, false).is_open());
         let capture = Setup::load(false, true);
         assert!(!capture.is_open() && capture.path.is_none());
@@ -1333,7 +1384,9 @@ mod tests {
                 station: "DIF01".into(),
                 active_transport_session: Some("verified.transport".into()),
                 health,
+                display_ratio: None,
             }],
+            ntp_clock: None,
         })?;
         let mut policy = roster.clone();
         policy.product_id = OpaqueId::new("site policy", current::PRODUCT_ID)?;
@@ -1550,7 +1603,14 @@ mod tests {
                             .show(ctx, |ui| ui.button("Details"))
                             .inner,
                     );
-                    setup.show(ctx, None, "Live shadow", "Connected", None, true);
+                    setup.show(
+                        ctx,
+                        None,
+                        "Live shadow",
+                        "Connected",
+                        None,
+                        Some(&mut false),
+                    );
                 },
             ));
             details.expect("background details was laid out")

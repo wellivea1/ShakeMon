@@ -400,6 +400,23 @@ pub struct WaveformViewportRequest {
     pub end_utc: ProtocolTimestamp,
     /// The client's drawing width, which bounds what it is sent.
     pub maximum_points: u32,
+    /// A display-only filter applied before reduction. Absent for the values
+    /// as represented; earlier requests carry no such field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_filter: Option<WaveformDisplayFilter>,
+}
+
+/// A registered display-only waveform filter. It changes what a client draws,
+/// never a detector, motion, decision or journal input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum WaveformDisplayFilter {
+    /// Causal 2–5 Hz Butterworth band-pass, restarted at every gap.
+    #[serde(rename = "band_pass_2_to_5_hz")]
+    BandPass2To5Hz,
+    /// The same band-pass, drawn as the ratio of a 0.5 s to a 200 s average
+    /// of its magnitude.
+    #[serde(rename = "short_long_ratio_2_to_5_hz")]
+    ShortLongRatio2To5Hz,
 }
 
 /// Which stage of processing a waveform viewport is drawn from.

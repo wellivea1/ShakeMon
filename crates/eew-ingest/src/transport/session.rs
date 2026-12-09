@@ -18,6 +18,7 @@ use super::{
 };
 
 const MAX_RESPONSE_LINE_BYTES: usize = 4_096;
+const MAX_RESOLVED_ADDRESSES: usize = 8;
 
 /// Object-safe async byte stream used after the immutable security profile is established.
 pub trait SeedLinkIo: AsyncRead + AsyncWrite + Send {}
@@ -138,10 +139,15 @@ where
     }
 }
 
-/// Resolves exactly once, selects the first returned address, establishes the
-/// configured TCP/TLS profile under one deadline, and performs exact negotiation.
+/// Resolves once, deduplicates up to 8 returned addresses, establishes the
+/// configured TCP/TLS profile, and performs exact negotiation.
 ///
-/// TLS errors return directly. This function contains no plaintext fallback path.
+/// If a resolved backend fails during TCP connect, TLS timeout, or SeedLink
+/// negotiation I/O/timeout (for example a degraded load-balancer node closing
+/// EOF on `HELLO`), the next resolved address is tried with the same configured
+/// security profile. TLS authentication/configuration errors return directly
+/// without trying other addresses, and this function contains no plaintext
+/// fallback path.
 pub async fn connect_seedlink(
     config: &SeedLinkSessionConfig,
     resume: &ResumeState,
@@ -160,16 +166,64 @@ pub async fn connect_seedlink(
         timeout: connection_timeout,
     })?
     .map_err(|source| SeedLinkTransportError::Dns { source })?;
-    let selected = resolution
-        .into_iter()
-        .next()
-        .ok_or(SeedLinkTransportError::NoResolvedAddress)?;
+    let mut addresses = Vec::new();
+    for address in resolution {
+        if !addresses.contains(&address) {
+            addresses.push(address);
+            if addresses.len() == MAX_RESOLVED_ADDRESSES {
+                break;
+            }
+        }
+    }
+    if addresses.is_empty() {
+        return Err(SeedLinkTransportError::NoResolvedAddress);
+    }
 
     let tls_config = match config.endpoint().security() {
         SeedLinkTransportSecurity::Tls => Some(platform_tls_config()?),
         SeedLinkTransportSecurity::Plaintext => None,
     };
-    connect_selected(config, resume, selected, deadline, tls_config).await
+    connect_resolved_addresses(config, resume, &addresses, deadline, tls_config).await
+}
+
+const fn should_try_next_resolved_address(error: &SeedLinkTransportError) -> bool {
+    matches!(
+        error,
+        SeedLinkTransportError::Connect { .. }
+            | SeedLinkTransportError::ConnectTimeout { .. }
+            | SeedLinkTransportError::TlsTimeout { .. }
+            | SeedLinkTransportError::NegotiationTimeout { .. }
+            | SeedLinkTransportError::NegotiationIo { .. }
+    )
+}
+
+async fn connect_resolved_addresses(
+    config: &SeedLinkSessionConfig,
+    resume: &ResumeState,
+    addresses: &[SocketAddr],
+    first_deadline: Instant,
+    tls_config: Option<Arc<ClientConfig>>,
+) -> Result<SeedLinkSession<BoxedSeedLinkIo>, SeedLinkTransportError> {
+    let mut last_error = None;
+    for (index, &selected) in addresses.iter().enumerate() {
+        let deadline = if index == 0 {
+            first_deadline
+        } else {
+            Instant::now() + config.connection_timeout()
+        };
+        match connect_selected(config, resume, selected, deadline, tls_config.clone()).await {
+            Ok(session) => return Ok(session),
+            Err(error) => {
+                let has_more = index + 1 < addresses.len();
+                if has_more && should_try_next_resolved_address(&error) {
+                    last_error = Some(error);
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
+    Err(last_error.unwrap_or(SeedLinkTransportError::NoResolvedAddress))
 }
 
 /// Negotiates an already established custom stream.
@@ -634,6 +688,17 @@ async fn connect_selected_for_test(
 }
 
 #[cfg(test)]
+async fn connect_resolved_for_test(
+    config: &SeedLinkSessionConfig,
+    resume: &ResumeState,
+    addresses: &[SocketAddr],
+    tls_config: Option<Arc<ClientConfig>>,
+) -> Result<SeedLinkSession<BoxedSeedLinkIo>, SeedLinkTransportError> {
+    let deadline = Instant::now() + config.connection_timeout();
+    connect_resolved_addresses(config, resume, addresses, deadline, tls_config).await
+}
+
+#[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use std::{io, sync::Arc, time::Duration};
@@ -660,8 +725,8 @@ mod tests {
 
     use super::{
         MAX_RESPONSE_LINE_BYTES, ResumeState, SeedLinkSessionConfig, SeedLinkTransportError,
-        SeedLinkTransportSecurity, TransportSecurityState, connect_selected_for_test,
-        negotiate_seedlink_stream,
+        SeedLinkTransportSecurity, TransportSecurityState, connect_resolved_for_test,
+        connect_selected_for_test, negotiate_seedlink_stream,
     };
 
     const TEST_HOST: &str = "seedlink.test";
@@ -1265,6 +1330,88 @@ mod tests {
             .expect("plaintext peer must read");
         assert_eq!(first, 0x16);
         assert_ne!(first, b'H');
+    }
+
+    #[tokio::test]
+    async fn multi_address_connect_falls_over_from_eof_peer_to_healthy_tls_peer() {
+        let identity = test_identity(TEST_HOST);
+        let client_config = test_client_config(identity.root.clone());
+
+        let broken_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("broken loopback listener must bind");
+        let broken_address = broken_listener
+            .local_addr()
+            .expect("broken listener has address");
+        let broken_acceptor = TlsAcceptor::from(Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(identity.chain.clone(), identity.private_key.clone_key())
+                .expect("broken server TLS config must build"),
+        ));
+        let broken_task = tokio::spawn(async move {
+            let (tcp, _) = broken_listener.accept().await?;
+            let mut tls = broken_acceptor.accept(tcp).await?;
+            assert_eq!(read_test_line(&mut tls).await?, "HELLO");
+            drop(tls);
+            Ok::<(), io::Error>(())
+        });
+
+        let (healthy_address, healthy_task) = spawn_tls_mock(identity).await;
+        let config = config(
+            SeedLinkProtocol::V4,
+            SeedLinkTransportSecurity::Tls,
+            Duration::from_secs(2),
+        );
+        let resume = ResumeState::new(&config);
+        let session = connect_resolved_for_test(
+            &config,
+            &resume,
+            &[broken_address, healthy_address],
+            Some(client_config),
+        )
+        .await
+        .expect("healthy secondary address must succeed after EOF on first peer");
+        assert_eq!(
+            session.security_state(),
+            TransportSecurityState::AuthenticatedTls
+        );
+        assert_eq!(session.peer_address(), Some(healthy_address));
+        broken_task
+            .await
+            .expect("broken mock must join")
+            .expect("broken mock must complete");
+        healthy_task
+            .await
+            .expect("healthy mock must join")
+            .expect("healthy mock must pass");
+    }
+
+    #[tokio::test]
+    async fn multi_address_connect_does_not_mask_tls_handshake_failure() {
+        let wrong_identity = test_identity("different.test");
+        let good_identity = test_identity(TEST_HOST);
+        let client_config = test_client_config(good_identity.root.clone());
+        let (wrong_address, wrong_task) = spawn_tls_mock(wrong_identity).await;
+        let (healthy_address, healthy_task) = spawn_tls_mock(good_identity).await;
+        let config = config(
+            SeedLinkProtocol::V4,
+            SeedLinkTransportSecurity::Tls,
+            Duration::from_secs(2),
+        );
+        let resume = ResumeState::new(&config);
+        let error = connect_resolved_for_test(
+            &config,
+            &resume,
+            &[wrong_address, healthy_address],
+            Some(client_config),
+        )
+        .await
+        .err()
+        .expect("TLS authentication failure must not fall through");
+        assert!(matches!(error, SeedLinkTransportError::TlsHandshake { .. }));
+        assert!(wrong_task.await.expect("wrong mock must join").is_err());
+        healthy_task.abort();
     }
 
     #[test]

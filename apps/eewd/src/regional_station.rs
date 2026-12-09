@@ -44,6 +44,7 @@ struct WorkingState {
     late_or_duplicate_inputs_withheld: u64,
     restored_frontiers: Option<usize>,
     restored_checkpoint: bool,
+    warm_handover: bool,
 }
 
 impl Station {
@@ -193,9 +194,15 @@ impl Station {
                 summary["restart_supported"] = serde_json::json!(true);
                 summary["restart_policy"] = serde_json::json!(if working.restored_checkpoint {
                     "cold_confirmed_checkpoint_unknown_tail_withheld_v1"
-                } else { "cold_finalized_predecessor_only" });
+                } else {
+                    "cold_finalized_predecessor_only"
+                });
                 summary["restored_frontiers"] = serde_json::json!(restored);
-                summary["signal_history_restored"] = serde_json::json!(false);
+                summary["signal_history_restored"] = serde_json::json!(working.warm_handover);
+                if working.warm_handover {
+                    summary["warm_handover_policy"] =
+                        serde_json::json!("contiguous_in_process_v1");
+                }
                 summary["crash_tail_recovered"] = serde_json::json!(false);
             }
             summary
@@ -580,6 +587,56 @@ impl RegionalStationRuntime {
             .and_then(|station| station.working.as_mut())
             .ok_or_else(|| anyhow::anyhow!("checkpoint restore station unavailable"))?
             .restored_checkpoint = true;
+        Ok(())
+    }
+
+    /// Rebinds a cleanly finalized single-station runtime for a contiguous
+    /// in-process rolling successor run when its closed progress matches the
+    /// verified predecessor frontier on disk.
+    pub(crate) fn rebind_for_warm_successor(
+        &mut self,
+        key: &SeedLinkStationKey,
+        selected_connection: &str,
+        motion_authority: Option<&str>,
+        start: eew_domain::UtcTimestamp,
+        expected_progress: &[eew_core::ComponentGroupRetirement],
+        checkpoint: bool,
+    ) -> Result<()> {
+        ensure!(
+            self.authority_failure.is_none(),
+            "warm station handover refused after authority failure"
+        );
+        let station = self
+            .stations
+            .get_mut(key)
+            .context("warm handover station unavailable")?;
+        ensure!(
+            station.connection == selected_connection
+                && station.failure.is_none()
+                && station.admitted_motion.is_empty()
+                && station.journal_motion == motion_authority.is_some(),
+            "warm station handover requires matching cleanly finalized station"
+        );
+        let actual_progress = station.processor.closed_progress()?;
+        ensure!(
+            actual_progress == expected_progress,
+            "warm station closed progress differs from verified predecessor frontier"
+        );
+        station
+            .processor
+            .rebind_for_warm_successor(motion_authority, start)?;
+        station.returned_motion_expiries = 0;
+        let working = station
+            .working
+            .as_mut()
+            .context("warm station handover requires working retirement")?;
+        working.discarded_refinements = 0;
+        working.discarded_pending_records = 0;
+        working.late_or_duplicate_inputs_withheld = 0;
+        working.restored_frontiers = Some(expected_progress.len());
+        working.restored_checkpoint = checkpoint;
+        working.warm_handover = true;
+        self.last_clock = None;
         Ok(())
     }
 

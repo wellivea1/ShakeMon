@@ -85,6 +85,12 @@ fn main() -> eframe::Result<()> {
             error,
         )))
     })?;
+    screenshot::display_filter(&std::env::args().skip(1).collect::<Vec<_>>()).map_err(|error| {
+        eframe::Error::AppCreation(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            error,
+        )))
+    })?;
     let context_glyph_review = context_glyph_review_argument();
     // A measurement run uses the size the budget is written against, so the
     // number answers the question planning document 14 asks rather than a
@@ -798,7 +804,14 @@ impl Console {
             screenshot: capture,
             alerts: alerts::Router::new(alerts::Preferences::default()),
             presentations: Vec::new(),
-            requests: requests::UiRequests::new(session),
+            requests: {
+                let mut requests = requests::UiRequests::new(session);
+                requests.display_filter =
+                    screenshot::display_filter(&std::env::args().skip(1).collect::<Vec<_>>())
+                        .ok()
+                        .flatten();
+                requests
+            },
             regions,
             selected_channel: None,
             reveal_waveform_channel: false,
@@ -818,6 +831,7 @@ impl Console {
                     w.map_only();
                 }
                 w.current_capture = std::env::args().any(|s| s == "--screenshot-at-current");
+                w.detector_ratio = std::env::args().any(|s| s == "--screenshot-detector-ratio");
                 w
             },
             array: station_array::Array::default(),
@@ -1524,9 +1538,14 @@ impl eframe::App for Console {
                 session["channels"].as_array().is_some_and(|channels| {
                     !channels.is_empty()
                         && channels.iter().all(|channel| {
-                            channel
-                                .as_str()
-                                .is_some_and(|source| self.projected.viewport(source).is_some())
+                            channel.as_str().is_some_and(|source| {
+                                self.projected.viewport(source).is_some_and(|viewport| {
+                                    waveform_view::matches_display_filter(
+                                        viewport,
+                                        self.requests.display_filter,
+                                    )
+                                })
+                            })
                         })
                 })
             });
@@ -2340,6 +2359,7 @@ impl Console {
                         node.set_label("Waveform channel")
                     });
             }
+            waveform_view::display_filter_choice(ui, &mut self.requests.display_filter);
             if ui.small_button("Station array").clicked() {
                 self.view = View::Array;
             }
@@ -2402,7 +2422,11 @@ impl Console {
                 .get("records_refused")
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0);
-            let mut strip = format!("{identity} · {} · raw counts", evidence.replace('_', " "));
+            let mut strip = format!(
+                "{identity} · {} · {}",
+                evidence.replace('_', " "),
+                waveform_view::drawn_counts(self.requests.display_filter)
+            );
             if refused > 0 {
                 // Said here rather than only in the status rail: a reader
                 // looking at a thin trace needs to know the thinness was
@@ -2424,6 +2448,7 @@ impl Console {
 
     /// Admit each channel independently and retain unqueued display intent.
     fn request_viewports(&mut self, channels: &[String], width: f32, ctx: &egui::Context) {
+        let wanted = self.requests.display_filter;
         if self.requests.viewports(
             &self.client,
             &self.backend,
@@ -2432,9 +2457,10 @@ impl Console {
             nanos_points(width),
             |source, points| {
                 (
-                    self.projected
-                        .viewport(source)
-                        .is_some_and(|v| v.envelope_bin_count.is_none_or(|n| n >= points)),
+                    self.projected.viewport(source).is_some_and(|v| {
+                        v.envelope_bin_count.is_none_or(|n| n >= points)
+                            && waveform_view::matches_display_filter(v, wanted)
+                    }),
                     None,
                 )
             },

@@ -1581,6 +1581,85 @@ fn nyquist_v6_actual_product_composition_reaches_valid_canonical_frames()
 }
 
 #[test]
+fn delay_search_v7_recovers_a_station_the_fixed_delay_refuses() -> Result<(), Box<dyn Error>> {
+    let metadata = three_component_response_metadata(
+        "DLY01",
+        crate::response_correction::delay_search_response_test_fixture(),
+    )?;
+    let waveform = source_waveform(4_000);
+    let records = records_for_plan(&metadata, "DLY01", &waveform, &[100; 40], "delay-search", 1)?;
+    let snapshots = || BTreeMap::from([("DLY01".to_owned(), metadata.clone())]);
+
+    let fixed = run_complete_anchor_watermark_with_snapshots(
+        &records,
+        ResponseCorrectionProfile::CompensatedAnchorV5,
+        snapshots(),
+    )?;
+    assert!(fixed.iter().all(|frame| frame.canonical().is_none()));
+    assert!(fixed.iter().all(|frame| {
+        frame
+            .response_correction()
+            .channels()
+            .iter()
+            .all(|channel| channel.corrected().is_none())
+    }));
+
+    let profile = ResponseCorrectionProfile::CompensatedDelaySearchV7;
+    let frames = run_complete_anchor_watermark_with_snapshots(&records, profile, snapshots())?;
+    assert_eq!(frames.len(), 40);
+    assert_complete_anchor_has_valid_output(&frames, profile);
+    for frame in &frames {
+        let summary = frame.response_correction().summary();
+        assert_eq!(
+            summary.schema_version,
+            "eew.causal-response-correction-component-window.summary/8"
+        );
+        for channel in frame.response_correction().channels() {
+            let corrected = channel.corrected().expect("delay-search corrected samples");
+            let crate::ResponseCorrectionImplementation::BoundedFull { design } =
+                &corrected.basis().design.implementation
+            else {
+                return Err("expected bounded full correction".into());
+            };
+            assert_eq!(design.target_delay_samples, 8);
+            assert!(
+                corrected
+                    .basis()
+                    .phase_semantics
+                    .contains("declared_seven_to_fifty_sample_equalization_delay")
+            );
+        }
+        if frame.canonical().is_some() {
+            // 8 samples at 100 Hz less the declared 0.02 s stage correction.
+            assert_eq!(
+                frame.summary().instrument_residual_delay_nanos,
+                Some(60_000_000)
+            );
+        }
+    }
+
+    let mut fixed_motion = crate::StationMotionObserver::new(1)?;
+    let mut motion = crate::StationMotionObserver::for_delay_search_response(1)?;
+    let mut magnitude = crate::WoodAndersonObserver::for_delay_search_response(1)?;
+    let (mut pgv, mut pga, mut waveform_samples) = (0, 0, 0);
+    for frame in &frames {
+        let wrong = fixed_motion.observe(frame)?;
+        if frame.canonical().is_some() {
+            assert_eq!(
+                wrong.pgv.unavailable,
+                Some(crate::MotionUnavailable::UnsupportedBasis)
+            );
+        }
+        let state = motion.observe(frame)?;
+        pgv += usize::from(state.pgv.peaks.is_some());
+        pga += usize::from(state.pga.peaks.is_some());
+        waveform_samples += magnitude.observe(frame)?.samples.len();
+    }
+    assert!(pgv > 0 && pga > 0 && waveform_samples > 0);
+    Ok(())
+}
+
+#[test]
 fn station_motion_uses_actual_compensated_frames_without_picks_and_recovers_locally()
 -> Result<(), Box<dyn Error>> {
     let metadata = complete_anchor_metadata("ODD01")?;
@@ -2001,6 +2080,8 @@ fn assert_complete_anchor_has_valid_output(
                         crate::CAUSAL_RESPONSE_CORRECTION_COMPENSATED_IDENTITY,
                     ResponseCorrectionProfile::NyquistRegularizedV6 =>
                         crate::CAUSAL_RESPONSE_CORRECTION_NYQUIST_REGULARIZED_IDENTITY,
+                    ResponseCorrectionProfile::CompensatedDelaySearchV7 =>
+                        crate::CAUSAL_RESPONSE_CORRECTION_DELAY_SEARCH_IDENTITY,
                     ResponseCorrectionProfile::LegacyV3 =>
                         crate::CAUSAL_RESPONSE_CORRECTION_IDENTITY,
                     ResponseCorrectionProfile::RpvPhaseSlopeDevelopment =>
@@ -2023,6 +2104,8 @@ fn assert_complete_anchor_has_valid_output(
                         "eew-core/bounded-rational-fir-full-response-correction/3",
                     ResponseCorrectionProfile::NyquistRegularizedV6 =>
                         "eew-core/bounded-rational-fir-full-response-correction/4",
+                    ResponseCorrectionProfile::CompensatedDelaySearchV7 =>
+                        "eew-core/bounded-rational-fir-full-response-correction/5",
                     ResponseCorrectionProfile::LegacyV3 =>
                         "eew-core/bounded-rational-fir-full-response-correction/1",
                     ResponseCorrectionProfile::RpvPhaseSlopeDevelopment =>

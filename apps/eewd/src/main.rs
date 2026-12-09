@@ -366,10 +366,14 @@ async fn run(mut cli: Cli) -> Result<()> {
     if let (Some(region), Some(root)) = (&cli.prepare_live_region, &cli.live_root) {
         let region = eewd::live_region::region(region)
             .with_context(|| format!("no default live setup for region {region}"))?;
-        let now = eew_core::Clock::now(&eew_core::SystemClock::new())?
-            .utc
-            .utc()
-            .unix_nanos();
+        let ntp = eew_core::NtpClock::new();
+        let _snap = ntp
+            .sync_once(
+                eew_core::DEFAULT_NTP_SERVERS,
+                eew_core::DEFAULT_QUERY_TIMEOUT,
+            )
+            .await;
+        let now = eew_core::Clock::now(&ntp)?.utc.utc().unix_nanos();
         let prepared = eewd::live_region::prepare(region, root, now)?;
         writeln!(
             io::stdout().lock(),
@@ -416,6 +420,7 @@ async fn run(mut cli: Cli) -> Result<()> {
             station_motion: cli.regional_station_motion,
             journal_segment_bytes: cli.regional_journal_segment_bytes,
             response_designs: eewd::development_regional::ResponseDesigns::default(),
+            rolling_carryover: eewd::development_regional::RollingCarryover::default(),
             predecessor: cli
                 .regional_predecessor
                 .as_ref()
@@ -503,19 +508,49 @@ async fn run(mut cli: Cli) -> Result<()> {
                 stop.send_replace(true);
             }
         });
+        let ntp = Arc::new(eew_core::NtpClock::new());
+        let ntp_refresh =
+            if eewd::development_regional::descriptor_uses_only_loopback_endpoints(path) {
+                tokio::spawn(async {})
+            } else {
+                let snap = ntp
+                    .sync_once(
+                        eew_core::DEFAULT_NTP_SERVERS,
+                        eew_core::DEFAULT_QUERY_TIMEOUT,
+                    )
+                    .await;
+                if snap.synced {
+                    tracing::info!(
+                        server = snap.server.as_deref().unwrap_or(""),
+                        stratum = snap.stratum.unwrap_or(0),
+                        offset_ms = snap.offset_nanos.unwrap_or(0) / 1_000_000,
+                        uncertainty_ms = snap.uncertainty_nanos.unwrap_or(0) / 1_000_000,
+                        "NTP clock synchronized for regional development run"
+                    );
+                } else {
+                    tracing::warn!(
+                        reason = snap.failure_reason.as_deref().unwrap_or("unreachable"),
+                        "NTP clock sync unavailable; falling back to host system clock"
+                    );
+                }
+                ntp.spawn_refresh(eew_core::DEFAULT_REFRESH_INTERVAL, shutdown.clone())
+            };
+        let clock: Arc<dyn eew_core::Clock> = ntp;
         if let Some(rolling_path) = &cli.regional_rolling {
             let rolling = read_rolling(rolling_path)?;
             let summary = eewd::development_regional::run_rolling(
                 path,
                 &context,
                 producer,
-                Arc::new(eew_core::SystemClock::new()),
+                clock,
                 shutdown,
                 rolling_options(&options),
                 &rolling,
             )
             .await;
             interrupt.abort();
+            ntp_refresh.abort();
+            drop(ntp_refresh.await);
             writeln!(
                 io::stdout().lock(),
                 "{}",
@@ -524,16 +559,12 @@ async fn run(mut cli: Cli) -> Result<()> {
             return Ok(());
         }
         let result = eewd::development_regional::run_with_admission(
-            path,
-            &context,
-            producer,
-            Arc::new(eew_core::SystemClock::new()),
-            shutdown,
-            options,
-            admission,
+            path, &context, producer, clock, shutdown, options, admission,
         )
         .await;
         interrupt.abort();
+        ntp_refresh.abort();
+        drop(ntp_refresh.await);
         let summary = result?;
         writeln!(
             io::stdout().lock(),

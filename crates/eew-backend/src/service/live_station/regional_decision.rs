@@ -115,7 +115,10 @@ impl BackendService {
             return Ok((None, false));
         };
         let store = grid_cut.unwrap_or(&self.store);
+        // A status for a grid revision not yet in this store waits for the
+        // nowcast poll to publish both together.
         if !owner.failed()
+            && !owner.defers_next(|id| store.get(id).map(|p| p.revision), now.monotonic)
             && let Some(status) = owner.next()
         {
             let accepted = match &status {

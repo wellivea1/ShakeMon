@@ -20,7 +20,7 @@ namespace {
 using namespace std::literals;
 constexpr DWORD ready_ms = 10'000;
 constexpr DWORD stop_ms = 5'000;
-constexpr DWORD drain_ms = 20'000;
+constexpr DWORD drain_ms = 35'000;
 constexpr DWORD prepare_ms = 120'000;
 constexpr DWORD live_ready_ms = 45'000;
 struct Close { void operator()(HANDLE value) const { CloseHandle(value); } };

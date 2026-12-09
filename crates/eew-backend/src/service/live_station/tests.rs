@@ -48,6 +48,7 @@ pub(super) fn fixture() -> Result<(super::BackendService, ManualClock, View), Bo
         active_transport_session: Some(Arc::from("authored.1")),
         count_lane: None,
         vertical_motion: None,
+        display_ratio: None,
         waveform_support: Vec::new(),
         health: Health {
             observed: clock.now()?,
@@ -961,6 +962,7 @@ fn live_waveform_command_reports_counts_and_gaps_only_for_configured_channels()
                 start_utc: ProtocolTimestamp::from_utc(start),
                 end_utc: ProtocolTimestamp::from_utc(offset(50_000_000)?),
                 maximum_points: 100,
+                display_filter: None,
             }),
             ..CommandArguments::default()
         },

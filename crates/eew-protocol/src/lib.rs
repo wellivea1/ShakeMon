@@ -55,7 +55,7 @@ pub use message::{
     PROTOCOL_VERSION, PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2, ProtocolErrorMessage,
     Recoverability, SERVER_HELLO_SCHEMA, SERVER_HELLO_SCHEMA_V1, SERVER_HELLO_SCHEMA_V2,
     SNAPSHOT_SCHEMA, SNAPSHOT_SCHEMA_V1, SNAPSHOT_SCHEMA_V2, ServerHello, Snapshot, TypedError,
-    WaveformRepresentation, WaveformViewportRequest,
+    WaveformDisplayFilter, WaveformRepresentation, WaveformViewportRequest,
 };
 pub use reducer::{ClientReducer, Recovery, ReducerError, ReducerState};
 pub use site::{

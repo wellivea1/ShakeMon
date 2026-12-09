@@ -35,7 +35,11 @@ Java or separate ShakeMon checkout. The package also opens offline.
    in the plan. They do not open an unprovisioned stream. Clearing all stations
    pauses input. **Open offline replay** opens a bundled recording separately.
    In **Live data**, leave **Connect to live data** enabled for acquisition.
-   Setup shows metadata preparation and reports verified station receipts.
+   Setup shows metadata preparation, automatic in-process SNTP clock sync (no
+   administrator privileges required), and verified station receipts. The
+   installed profile uses delay-search response equalization across all 44
+   default CI stations and keeps the active SeedLink session and warmed state
+   across rolling run boundaries.
 4. Open **Your location**. Search for a place, choose a point on the map or enter
    coordinates. Use the location entry tabs, then select **Save location**.
    Start with **Map + alert**, which shows stations, events and shaking by
@@ -66,7 +70,7 @@ version's launcher to stop the service. From PowerShell replace the example
 version with your installed version.
 
 ~~~powershell
-$launcher = Join-Path $env:LOCALAPPDATA 'Programs\ShakeMon\Versions\0.1.11\ShakeMon.exe'
+$launcher = Join-Path $env:LOCALAPPDATA 'Programs\ShakeMon\Versions\0.1.18\ShakeMon.exe'
 Start-Process -FilePath $launcher -ArgumentList '--stop' -Wait
 ~~~
 
@@ -82,10 +86,10 @@ older version.
 
 | GlobalQuake workflow | ShakeMon Windows tester |
 | --- | --- |
-| Start live monitoring for a region | Southern California receives selected CI accelerometer components over EarthScope SeedLink 4/TLS. The station roster distinguishes configured channels from those with usable current receipts. Metropolitan France is offline while its live transport is unsupported. |
+| Start live monitoring for a region | Southern California receives all 44 default CI accelerometer stations over a persistent EarthScope SeedLink 4/TLS session with automatic in-process SNTP clock offset handling and warm rolling run handover. The station roster distinguishes configured channels from those with usable current receipts. Metropolitan France is offline while its live transport is unsupported. |
 | Set a home location and check shaking | A private saved location can receive an assessment from supported nearby measured motion. The product identifies the motion basis and coverage. A source-based home forecast, reliable countdown and global station coverage are still open. |
 | Follow a changing local alert | Map + alert shows experimental site decisions, their revisions and the withdrawal of current evidence. Playback and display previews carry separate labels. |
-| Inspect a station or the monitoring network | Station explorer shows original component waveforms, units and gaps. Network monitor links station traces, provenance and any available event and shaking products. |
+| Inspect a station or the monitoring network | Station explorer shows original component waveforms, optional causal 2–5 Hz and Ratio views, units and gaps. Map labels can show live 2–5 Hz 60 s peak ratios with active stations prioritized. Network monitor links station traces, provenance and any available event and shaking products. |
 | Listen for alerts or receive them outside the map | The tester presents alerts inside ShakeMon. |
 
 The desktop comparison follows the [GlobalQuake operator guide](https://globalquake.net/guide/features/earthquake-alerts).

@@ -850,6 +850,8 @@ impl Run {
             .spawn(move || {
                 let outcome = worker.process(&inputs);
                 if let Err(error) = &outcome {
+                    // The run continues without a site decision until it ends.
+                    tracing::warn!(%error, cuts = worker.ordinal, "observed site policy stopped");
                     worker.status.fail(error.to_string());
                     if let Some(view) = &worker.view {
                         view.fail();

@@ -53,6 +53,7 @@ mod incomplete_window_barrier_tests;
 mod injected_acquisition_owner;
 mod live_stationxml;
 mod normalization;
+mod ntp;
 mod orientation_transform;
 #[cfg(test)]
 mod orientation_transform_tests;
@@ -88,8 +89,9 @@ pub use seedlink_ingress::{
 pub use acquisition::{
     AcquisitionError, CaptureRunPolicySummary, DevelopmentCaptureContext, SeedLinkCaptureEvent,
     SeedLinkCaptureLimit, SeedLinkCaptureRunSafety, SeedLinkCaptureSummary,
-    SeedLinkCaptureTermination, VerifiedIntakeSummary, WaveformObservation,
+    SeedLinkCaptureTermination, SeedLinkCarryover, VerifiedIntakeSummary, WaveformObservation,
     run_development_regional_seedlink_capture, run_development_regional_seedlink_capture_buffered,
+    run_development_regional_seedlink_capture_buffered_with_carryover,
     run_development_regional_seedlink_capture_with_shadow, run_development_seedlink_capture,
     run_seedlink_capture,
 };
@@ -134,21 +136,22 @@ pub use archive_replay::{
     run_causal_archive_detector_input_replay,
 };
 pub use bounded_response_equalizer::{
-    BOUNDED_FULL_RESPONSE_EVALUATION_IDENTITY, BOUNDED_FULL_RESPONSE_EXTREMA_SEMANTICS,
-    BOUNDED_FULL_RESPONSE_IDENTITY, BOUNDED_FULL_RESPONSE_NYQUIST_REGULARIZED_IDENTITY,
-    BOUNDED_FULL_RESPONSE_REFERENCE_IDENTITY, BoundedFullResponseCorrectionDesign,
-    BoundedResponseCorrectionRejection, BoundedResponseResolutionCheck, BoundedResponseValidation,
-    FULL_RESPONSE_DESIGN_POINTS, FULL_RESPONSE_MAX_DELAY_ERROR_SECONDS,
-    FULL_RESPONSE_MAX_DELAY_SPREAD_SECONDS, FULL_RESPONSE_MAX_FIR_GAIN, FULL_RESPONSE_MAX_FIR_L1,
-    FULL_RESPONSE_MAX_MAGNITUDE_ERROR, FULL_RESPONSE_MAX_RESOLUTION_DELAY_DELTA_SECONDS,
-    FULL_RESPONSE_MAX_RESOLUTION_MAGNITUDE_DELTA, FULL_RESPONSE_MAX_SOS, FULL_RESPONSE_MAX_TAPS,
-    FULL_RESPONSE_MAX_TRANSIENT_GUARD_FRACTION, FULL_RESPONSE_MAX_TRANSIENT_TAIL_FRACTION,
-    FULL_RESPONSE_MINIMUM_STARTUP_SECONDS, FULL_RESPONSE_NYQUIST_REGULARIZED_MAX_SOS,
-    FULL_RESPONSE_RMS_MAGNITUDE_ERROR, FULL_RESPONSE_TARGET_DELAY_SAMPLES,
-    FULL_RESPONSE_TARGET_HIGH_PASS_ORDER, FULL_RESPONSE_TARGET_LOW_PASS_ORDER,
-    FULL_RESPONSE_TRANSIENT_GUARD_SAMPLES, FULL_RESPONSE_TRANSIENT_SAMPLES,
-    FULL_RESPONSE_VALIDATION_POINTS, PdrFixedResponseCorrectionDesign, PdrResponseCoefficientError,
-    PdrResponseCoefficients, ResponseRootKind,
+    BOUNDED_FULL_RESPONSE_DELAY_SEARCH_IDENTITY, BOUNDED_FULL_RESPONSE_EVALUATION_IDENTITY,
+    BOUNDED_FULL_RESPONSE_EXTREMA_SEMANTICS, BOUNDED_FULL_RESPONSE_IDENTITY,
+    BOUNDED_FULL_RESPONSE_NYQUIST_REGULARIZED_IDENTITY, BOUNDED_FULL_RESPONSE_REFERENCE_IDENTITY,
+    BoundedFullResponseCorrectionDesign, BoundedResponseCorrectionRejection,
+    BoundedResponseResolutionCheck, BoundedResponseValidation, FULL_RESPONSE_DESIGN_POINTS,
+    FULL_RESPONSE_MAX_DELAY_ERROR_SECONDS, FULL_RESPONSE_MAX_DELAY_SPREAD_SECONDS,
+    FULL_RESPONSE_MAX_FIR_GAIN, FULL_RESPONSE_MAX_FIR_L1, FULL_RESPONSE_MAX_MAGNITUDE_ERROR,
+    FULL_RESPONSE_MAX_RESOLUTION_DELAY_DELTA_SECONDS, FULL_RESPONSE_MAX_RESOLUTION_MAGNITUDE_DELTA,
+    FULL_RESPONSE_MAX_SOS, FULL_RESPONSE_MAX_TAPS, FULL_RESPONSE_MAX_TRANSIENT_GUARD_FRACTION,
+    FULL_RESPONSE_MAX_TRANSIENT_TAIL_FRACTION, FULL_RESPONSE_MINIMUM_STARTUP_SECONDS,
+    FULL_RESPONSE_NYQUIST_REGULARIZED_MAX_SOS, FULL_RESPONSE_RMS_MAGNITUDE_ERROR,
+    FULL_RESPONSE_TARGET_DELAY_SAMPLES, FULL_RESPONSE_TARGET_HIGH_PASS_ORDER,
+    FULL_RESPONSE_TARGET_LOW_PASS_ORDER, FULL_RESPONSE_TRANSIENT_GUARD_SAMPLES,
+    FULL_RESPONSE_TRANSIENT_SAMPLES, FULL_RESPONSE_VALIDATION_POINTS,
+    PdrFixedResponseCorrectionDesign, PdrResponseCoefficientError, PdrResponseCoefficients,
+    ResponseRootKind,
 };
 pub use capture_exposure_ingress::{
     EXPOSURE_TRACKED_CAPTURE_ADMISSION_SCHEMA, EXPOSURE_TRACKED_CAPTURE_RESOLUTION_SCHEMA,
@@ -197,10 +200,11 @@ pub use causal_filter::{
     CausalPassbandChannelSummary, CausalPassbandComponentWindow,
     CausalPassbandComponentWindowSummary, CausalPassbandConfig, CausalPassbandDesign,
     CausalPassbandError, CausalPassbandFrequencyResponse, CausalPassbandSamples,
-    CausalPassbandStatistics, MAX_FILTER_CUTOFF_HZ, MAX_FILTER_SAMPLES_PER_RECORD,
-    MAX_FILTER_WARMUP_NANOS, PASSBAND_LOOKAHEAD_SAMPLES, PASSBAND_SECTION_ORDER,
-    PASSBAND_TOTAL_ORDER, PassbandContinuity, PassbandResetReason, PassbandUnavailableReason,
-    PassbandValidity, SecondOrderSectionCoefficients,
+    CausalPassbandStatistics, CausalPassbandStream, MAX_FILTER_CUTOFF_HZ,
+    MAX_FILTER_SAMPLES_PER_RECORD, MAX_FILTER_WARMUP_NANOS, PASSBAND_LOOKAHEAD_SAMPLES,
+    PASSBAND_SECTION_ORDER, PASSBAND_TOTAL_ORDER, PassbandContinuity, PassbandResetReason,
+    PassbandUnavailableReason, PassbandValidity, SecondOrderSectionCoefficients,
+    filter_contiguous_from_rest,
 };
 pub use causal_resampling::{
     CAUSAL_RESAMPLING_IDENTITY, CAUSAL_RESAMPLING_REFERENCE_IDENTITY, CausalResampledSamples,
@@ -391,6 +395,10 @@ pub use normalization::{
     WaveformNormalizationSummary, normalize_verified_seedlink_capture,
     normalize_verified_seedlink_capture_with_snapshot,
 };
+pub use ntp::{
+    DEFAULT_NTP_SERVERS, DEFAULT_QUERY_TIMEOUT, DEFAULT_REFRESH_INTERVAL, DISABLE_NTP_ENV,
+    NtpClock, NtpClockSnapshot, NtpMeasurement, select_consensus,
+};
 pub use orientation_transform::{
     CANONICAL_ORIENTATION_AXES, CANONICAL_ORIENTATION_IDENTITY,
     CANONICAL_ORIENTATION_REFERENCE_IDENTITY, CanonicalOrientationAnalyzer,
@@ -457,7 +465,8 @@ pub use replay::{
 };
 pub use response_correction::{
     CAUSAL_RESPONSE_CORRECTION_COMPENSATED_IDENTITY,
-    CAUSAL_RESPONSE_CORRECTION_COMPLETE_ANCHOR_IDENTITY, CAUSAL_RESPONSE_CORRECTION_IDENTITY,
+    CAUSAL_RESPONSE_CORRECTION_COMPLETE_ANCHOR_IDENTITY,
+    CAUSAL_RESPONSE_CORRECTION_DELAY_SEARCH_IDENTITY, CAUSAL_RESPONSE_CORRECTION_IDENTITY,
     CAUSAL_RESPONSE_CORRECTION_NYQUIST_REGULARIZED_IDENTITY,
     CAUSAL_RESPONSE_CORRECTION_REFERENCE_IDENTITY, CausalResponseCorrectionAnalyzer,
     CausalResponseCorrectionAvailability, CausalResponseCorrectionBasis,

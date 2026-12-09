@@ -350,6 +350,13 @@
                           "minLength": 1,
                           "type": "string"
                         },
+                        "display_filter": {
+                          "enum": [
+                            "band_pass_2_to_5_hz",
+                            "short_long_ratio_2_to_5_hz"
+                          ],
+                          "type": "string"
+                        },
                         "end_utc": {
                           "$ref": "#/$defs/utc_timestamp"
                         },

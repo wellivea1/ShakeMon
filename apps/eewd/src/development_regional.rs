@@ -58,9 +58,9 @@ use eew_core::{
     Clock, ClockError, ClockReading, ComponentInputDisposition, ConfigValidationContext,
     DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, DevelopmentCaptureObservations, DevelopmentSeedLinkFormat,
     GroundworkPipeline, MAX_CONFIGURATION_BYTES, NormalizationError, ResponsePreparationCache,
-    SeedLinkCaptureEvent, SeedLinkIngressConnection, SeedLinkIngressError, ValidatedConfig,
-    ValidatedSeedLinkProvider, run_development_regional_seedlink_capture,
-    run_development_regional_seedlink_capture_buffered,
+    SeedLinkCaptureEvent, SeedLinkCarryover, SeedLinkIngressConnection, SeedLinkIngressError,
+    ValidatedConfig, ValidatedSeedLinkProvider, run_development_regional_seedlink_capture,
+    run_development_regional_seedlink_capture_buffered_with_carryover,
     run_development_regional_seedlink_capture_with_shadow,
 };
 use eew_domain::UtcTimestamp;
@@ -90,7 +90,10 @@ const MAX_CONNECTIONS: usize = 8;
 const MAX_PROFILES: usize = 128;
 const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
-const JOURNAL_QUEUE_CAPACITY: usize = 128;
+// A run starts with one large product per station within about a second; a
+// two-core host needed over 1.6 s to write that burst. A writer that stays
+// behind still fills the queue and stops the run.
+const JOURNAL_QUEUE_CAPACITY: usize = 1024;
 pub(crate) const MAX_JOURNAL_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_JOURNAL_LINE_BYTES: usize = 8 * 1024 * 1024;
 const SCIENTIFIC_WORKERS: usize = 2;
@@ -149,6 +152,59 @@ pub struct RegionalConfig {
     verified_conditional_source_policy: Option<crate::recorded_regional::PolicySelection>,
     #[serde(default)]
     verified_standbys: Vec<failover::Replacement>,
+}
+
+/// Returns `true` only when the regional descriptor parses cleanly, contains at
+/// least one connection profile, and every configured SeedLink host is a local
+/// loopback address (`127.0.0.1`, `::1`, or `localhost`).
+///
+/// Local loopback fixtures stamp synthetic data from the host clock and should
+/// not contact public internet NTP servers or skew against host-clock fixtures.
+pub fn descriptor_uses_only_loopback_endpoints(path: &Path) -> bool {
+    let Ok(bytes) = read_bounded(path, MAX_DESCRIPTOR_BYTES) else {
+        return false;
+    };
+    let Ok(config) = serde_json::from_slice::<RegionalConfig>(&bytes) else {
+        return false;
+    };
+    if config.connections.is_empty() {
+        return false;
+    }
+    for connection in &config.connections {
+        if connection.profiles.is_empty() {
+            return false;
+        }
+        for profile in &connection.profiles {
+            let Ok(raw) = read_bounded(&profile.path, MAX_CONFIGURATION_BYTES) else {
+                return false;
+            };
+            let Ok(text) = std::str::from_utf8(&raw) else {
+                return false;
+            };
+            let Ok(doc) = text.parse::<toml::Table>() else {
+                return false;
+            };
+            let Some(host) = doc
+                .get("provider")
+                .and_then(toml::Value::as_table)
+                .and_then(|provider| provider.get("seedlink"))
+                .and_then(toml::Value::as_table)
+                .and_then(|seedlink| seedlink.get("host"))
+                .and_then(toml::Value::as_str)
+            else {
+                return false;
+            };
+            let is_loopback = host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if !is_loopback {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn displacement_declaration(startup: eew_core::DisplacementStartup) -> Value {
@@ -2005,7 +2061,13 @@ async fn run_station(
     mut worker: StationWorker,
     mut receiver: mpsc::Receiver<StationMessage>,
     slots: Arc<Semaphore>,
-) -> Result<(Value, Option<station_view::Publisher>)> {
+    rolling_handover: bool,
+    run_shutdown: watch::Receiver<bool>,
+) -> Result<(
+    Value,
+    Option<station_view::Publisher>,
+    Option<RegionalStationRuntime>,
+)> {
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -2052,13 +2114,21 @@ async fn run_station(
         })
         .await?;
         if finish {
-            worker.publish_station_view(
-                None,
-                &[],
-                worker.authority.station_failure_category(),
-                true,
-            );
-            return Ok((worker.summary(), worker.view));
+            let clean_handover = rolling_handover
+                && !*run_shutdown.borrow()
+                && worker.authority.failure().is_none()
+                && worker.authority.station_failure_category().is_none();
+            if !clean_handover {
+                worker.publish_station_view(
+                    None,
+                    &[],
+                    worker.authority.station_failure_category(),
+                    true,
+                );
+            }
+            let summary = worker.summary();
+            let runtime = clean_handover.then_some(worker.runtime);
+            return Ok((summary, worker.view, runtime));
         }
     }
 }
@@ -2499,6 +2569,7 @@ fn station_ingress(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_connection(
     group: PreparedConnection,
     format: DevelopmentSeedLinkFormat,
@@ -2507,6 +2578,7 @@ async fn run_connection(
     journal: Journal,
     authority: Arc<Authority>,
     shadow: Option<Arc<shadow::Dispatch>>,
+    rolling_carryover: RollingCarryover,
 ) -> Result<Value> {
     let first = &group.configs[0];
     let pipeline = GroundworkPipeline::start(
@@ -2539,6 +2611,9 @@ async fn run_connection(
             shadow.transport_event(&group.id, event);
         }
     };
+    let mut carryover_slot = rolling_carryover
+        .is_enabled()
+        .then(|| rolling_carryover.take_session(&group.id));
     let acquisition = if let Some(shadow) = &shadow {
         run_development_regional_seedlink_capture_with_shadow(
             &group.configs,
@@ -2554,13 +2629,14 @@ async fn run_connection(
         )
         .await
     } else if group.verified_buffered_capture {
-        run_development_regional_seedlink_capture_buffered(
+        run_development_regional_seedlink_capture_buffered_with_carryover(
             &group.configs,
             format,
             &pipeline.client(),
             clock.as_ref(),
             group.storage.clone(),
             authority.stop.subscribe(),
+            carryover_slot.as_mut(),
             observe,
         )
         .await
@@ -2576,7 +2652,18 @@ async fn run_connection(
         )
         .await
     };
-    if !station_views.is_empty()
+    let carried_over = if acquisition.is_ok()
+        && !*authority.stop.borrow()
+        && authority.failure().is_none()
+        && let Some(Some(saved)) = carryover_slot
+    {
+        rolling_carryover.keep_session(group.id.clone(), saved);
+        true
+    } else {
+        false
+    };
+    if !carried_over
+        && !station_views.is_empty()
         && let Ok(observed) = clock.now()
     {
         for view in station_views {
@@ -2827,6 +2914,7 @@ pub async fn run_with_predecessor(
             station_motion: false,
             journal_segment_bytes: None,
             response_designs: ResponseDesigns::default(),
+            rolling_carryover: RollingCarryover::default(),
         },
     )
     .await
@@ -2841,6 +2929,146 @@ pub struct RegionalRunOptions {
     pub station_motion: bool,
     pub journal_segment_bytes: Option<usize>,
     pub response_designs: ResponseDesigns,
+    pub rolling_carryover: RollingCarryover,
+}
+
+/// Process-local rolling handover carryover shared across adjacent finite runs
+/// of one rolling supervisor (ADR-0119).
+///
+/// Carries persistent SeedLink transport sessions, warmed station runtimes,
+/// live display waveform/ratio handles, and predecessor view senders across
+/// clean rolling run boundaries while preserving every run's separate capture
+/// directory, disk pins, and cold restart fallback on failure or restart.
+#[derive(Clone, Default)]
+pub struct RollingCarryover(Arc<Mutex<RollingCarryoverState>>);
+
+#[derive(Default)]
+struct RollingCarryoverState {
+    enabled: bool,
+    sessions: BTreeMap<String, SeedLinkCarryover>,
+    stations: BTreeMap<SeedLinkStationKey, WarmStationCarryover>,
+    display: BTreeMap<SeedLinkStationKey, station_view::StationDisplayCarryover>,
+    retained_views: Vec<station_view::Publisher>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct StationWarmFingerprint {
+    selected_connection: String,
+    triplet_sources: Option<[String; 3]>,
+    metadata_sha256s: Vec<String>,
+    working_retirement: bool,
+    station_motion: bool,
+    source_local_magnitude: bool,
+    diagnostics: bool,
+    displacement: Option<eew_core::DisplacementStartup>,
+}
+
+struct WarmStationCarryover {
+    fingerprint: StationWarmFingerprint,
+    runtime: RegionalStationRuntime,
+}
+
+impl RollingCarryover {
+    /// Creates an enabled carryover container for a rolling supervisor.
+    #[must_use]
+    pub fn enabled() -> Self {
+        Self(Arc::new(Mutex::new(RollingCarryoverState {
+            enabled: true,
+            ..Default::default()
+        })))
+    }
+
+    #[must_use]
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.0.lock().is_ok_and(|state| state.enabled)
+    }
+
+    /// Drops all carried sessions, runtimes, display state, and retained views.
+    pub fn clear(&self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.sessions.clear();
+            state.stations.clear();
+            state.display.clear();
+            state.retained_views.clear();
+        }
+    }
+
+    fn take_session(&self, connection_id: &str) -> Option<SeedLinkCarryover> {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|mut state| state.sessions.remove(connection_id))
+    }
+
+    fn keep_session(&self, connection_id: String, session: SeedLinkCarryover) {
+        if let Ok(mut state) = self.0.lock()
+            && state.enabled
+        {
+            state.sessions.insert(connection_id, session);
+        }
+    }
+
+    fn session_id_for(&self, connection_id: &str) -> Option<String> {
+        self.0.lock().ok().and_then(|state| {
+            state
+                .sessions
+                .get(connection_id)
+                .map(|saved| saved.session_id().to_owned())
+        })
+    }
+
+    fn take_warm_runtime(
+        &self,
+        key: &SeedLinkStationKey,
+        fingerprint: &StationWarmFingerprint,
+    ) -> Option<RegionalStationRuntime> {
+        let mut state = self.0.lock().ok()?;
+        let entry = state.stations.remove(key)?;
+        (entry.fingerprint == *fingerprint).then_some(entry.runtime)
+    }
+
+    fn keep_warm_runtimes(&self, entries: BTreeMap<SeedLinkStationKey, WarmStationCarryover>) {
+        if let Ok(mut state) = self.0.lock()
+            && state.enabled
+        {
+            state.stations = entries;
+        }
+    }
+
+    fn take_display(
+        &self,
+        key: &SeedLinkStationKey,
+        expected_session_id: Option<&str>,
+    ) -> Option<station_view::StationDisplayCarryover> {
+        let mut state = self.0.lock().ok()?;
+        let mut carried = state.display.remove(key)?;
+        // Only seed active connected channels when the exact persistent
+        // SeedLink session is also being carried into this successor run.
+        if expected_session_id.is_none() || carried.session_id.as_deref() != expected_session_id {
+            carried.session_id = None;
+            carried.channels.clear();
+        }
+        Some(carried)
+    }
+
+    fn keep_displays(
+        &self,
+        entries: BTreeMap<SeedLinkStationKey, station_view::StationDisplayCarryover>,
+    ) {
+        if let Ok(mut state) = self.0.lock()
+            && state.enabled
+        {
+            state.display = entries;
+        }
+    }
+
+    fn replace_retained_views(&self, views: Vec<station_view::Publisher>) {
+        if let Ok(mut state) = self.0.lock()
+            && state.enabled
+        {
+            state.retained_views = views;
+        }
+    }
 }
 
 /// Instrument-response designs kept between successive runs of one supervisor.
@@ -3213,7 +3441,14 @@ pub async fn run_with_admission(
             ))
         })
         .transpose()?;
+    let metadata_sha256s: Vec<String> = config
+        .metadata
+        .iter()
+        .map(|entry| entry.sha256.clone())
+        .collect();
     let mut runtimes = BTreeMap::new();
+    let mut station_fingerprints = BTreeMap::new();
+    let mut warm_stations = std::collections::BTreeSet::new();
     for station in &config.stations {
         let key = SeedLinkStationKey::new(&station.network, &station.station)?;
         let recovery = restored
@@ -3223,41 +3458,88 @@ pub async fn run_with_admission(
             || station.selected_connection.clone(),
             |standby| standby.connection.clone(),
         );
-        let assignments = vec![(key.clone(), selected)];
-        let mut runtime = if working_retirement {
-            RegionalStationRuntime::new_with_working_retirement(assignments, producer.clone())?
-        } else {
-            RegionalStationRuntime::new(assignments, producer.clone())?
-        };
-        if let Some(selection) = triplets.get(&key) {
-            runtime.configure_triplet(&key, producer.clone(), selection)?;
-        }
-        if let Some(restored) = &restored {
-            let progress = restored
-                .stations
-                .get(&key)
-                .context("missing restored station")?;
-            if options.checkpoint {
-                runtime.restore_checkpoint_progress(&key, progress)?;
-            } else {
-                runtime.restore_closed_progress(&key, progress)?;
-            }
-        }
         let displacement = config
             .verified_station_displacement
             .filter(|_| triplets.contains_key(&key));
-        if config.verified_station_diagnostics || displacement.is_some() {
-            runtime.enable_frame_observations();
-        }
-        if let Some(startup) = displacement {
-            runtime.enable_prepared_displacement_observations(startup)?;
-        }
-        if let Some(authority) = &motion_authority {
-            runtime.enable_journal_motion(authority, started_at.utc.utc())?;
-        }
-        if source_local_magnitude && triplets.contains_key(&key) {
-            runtime.enable_local_magnitude_waveforms()?;
-        }
+        let fingerprint = StationWarmFingerprint {
+            selected_connection: selected.clone(),
+            triplet_sources: triplets.get(&key).map(|t| t.sources().clone()),
+            metadata_sha256s: metadata_sha256s.clone(),
+            working_retirement,
+            station_motion: options.station_motion,
+            source_local_magnitude: source_local_magnitude && triplets.contains_key(&key),
+            diagnostics: config.verified_station_diagnostics || displacement.is_some(),
+            displacement,
+        };
+        let warm_runtime = if options.rolling_carryover.is_enabled()
+            && let Some(restored_progress) = &restored
+            && let Some(progress) = restored_progress.stations.get(&key)
+            && let Some(mut carried) = options
+                .rolling_carryover
+                .take_warm_runtime(&key, &fingerprint)
+        {
+            match carried.rebind_for_warm_successor(
+                &key,
+                &selected,
+                motion_authority.as_deref(),
+                started_at.utc.utc(),
+                progress,
+                options.checkpoint,
+            ) {
+                Ok(()) => {
+                    warm_stations.insert(key.clone());
+                    Some(carried)
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        station = %wire_station(&key),
+                        %error,
+                        "warm station handover ineligible; falling back to cold start"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let runtime = if let Some(warm) = warm_runtime {
+            warm
+        } else {
+            let assignments = vec![(key.clone(), selected)];
+            let mut runtime = if working_retirement {
+                RegionalStationRuntime::new_with_working_retirement(assignments, producer.clone())?
+            } else {
+                RegionalStationRuntime::new(assignments, producer.clone())?
+            };
+            if let Some(selection) = triplets.get(&key) {
+                runtime.configure_triplet(&key, producer.clone(), selection)?;
+            }
+            if let Some(restored) = &restored {
+                let progress = restored
+                    .stations
+                    .get(&key)
+                    .context("missing restored station")?;
+                if options.checkpoint {
+                    runtime.restore_checkpoint_progress(&key, progress)?;
+                } else {
+                    runtime.restore_closed_progress(&key, progress)?;
+                }
+            }
+            if config.verified_station_diagnostics || displacement.is_some() {
+                runtime.enable_frame_observations();
+            }
+            if let Some(startup) = displacement {
+                runtime.enable_prepared_displacement_observations(startup)?;
+            }
+            if let Some(authority) = &motion_authority {
+                runtime.enable_journal_motion(authority, started_at.utc.utc())?;
+            }
+            if source_local_magnitude && triplets.contains_key(&key) {
+                runtime.enable_local_magnitude_waveforms()?;
+            }
+            runtime
+        };
+        station_fingerprints.insert(key.clone(), fingerprint);
         ensure!(
             runtimes.insert(key, runtime).is_none(),
             "duplicate physical regional station"
@@ -3628,6 +3910,10 @@ pub async fn run_with_admission(
             && request.tracks(&key)
         {
             let observed = clock.now()?;
+            let carried_session_id = options.rolling_carryover.session_id_for(&selected);
+            let carried_display = options
+                .rolling_carryover
+                .take_display(&key, carried_session_id.as_deref());
             let view = request.attach(
                 &key,
                 ingress
@@ -3646,6 +3932,7 @@ pub async fn run_with_admission(
                     .context("selected station processing")?
                     .clone(),
                 observed,
+                carried_display,
             )?;
             if request.fixed().is_none()
                 && let Some(selection) = vertical_sources.get(&key)
@@ -3671,7 +3958,19 @@ pub async fn run_with_admission(
                 .stations
                 .get(&key)
                 .context("missing restored station")?;
-            journal.emit(json!({"record_type":"closed_progress_restored","network":key.network(),"station":key.station(),"closed_progress":progress,"signal_history_restored":false,"old_monotonic_clock_restored":false}));
+            let warm = warm_stations.contains(&key);
+            let mut row = json!({
+                "record_type": "closed_progress_restored",
+                "network": key.network(),
+                "station": key.station(),
+                "closed_progress": progress,
+                "signal_history_restored": warm,
+                "old_monotonic_clock_restored": false,
+            });
+            if warm {
+                row["warm_handover_policy"] = json!("contiguous_in_process_v1");
+            }
+            journal.emit(row);
         }
         if let Some(recovery) = recovery {
             let standby = station_standby
@@ -3805,9 +4104,17 @@ pub async fn run_with_admission(
             grant_handoff,
             activity: activity.clone(),
         };
+        let rolling_handover = options.rolling_carryover.is_enabled();
         workers.push((
+            key.clone(),
             wire,
-            tokio::spawn(run_station(worker, receiver, slots.clone())),
+            tokio::spawn(run_station(
+                worker,
+                receiver,
+                slots.clone(),
+                rolling_handover,
+                shutdown.clone(),
+            )),
             activity,
         ));
     }
@@ -3820,6 +4127,7 @@ pub async fn run_with_admission(
             .then_some((&journal, DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT)),
     )
     .await?;
+    let run_shutdown = shutdown.clone();
     let shutdown_authority = authority.clone();
     let external_stop = tokio::spawn(async move {
         loop {
@@ -3842,6 +4150,7 @@ pub async fn run_with_admission(
             journal.clone(),
             authority.clone(),
             shadow.as_ref().map(|shadow| shadow.dispatch.clone()),
+            options.rolling_carryover.clone(),
         ));
     }
     let mut connection_results = Vec::new();
@@ -3864,17 +4173,42 @@ pub async fn run_with_admission(
     let shadow_finish = shadow.map(|shadow| tokio::spawn(shadow.finish()));
     let mut station_results = Vec::new();
     let mut finished_station_views = Vec::new();
-    let deadline = tokio::time::Instant::now() + DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT;
-    for (key, mut worker, activity) in workers {
+    let mut carried_runtimes = BTreeMap::new();
+    let mut carried_displays = BTreeMap::new();
+    // Large multi-station rosters (e.g. 44 Southern California stations) need
+    // additional drain headroom on Windows NTFS while small fixtures keep 5 s.
+    let stage_drain = if config.stations.len() > 8 {
+        Duration::from_secs(15)
+    } else {
+        DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT
+    };
+    let deadline = tokio::time::Instant::now() + stage_drain;
+    for (station_key, wire, mut worker, activity) in workers {
         match tokio::time::timeout_at(deadline, &mut worker).await {
-            Ok(Ok(Ok((summary, view)))) => {
+            Ok(Ok(Ok((summary, view, runtime)))) => {
                 station_results.push(summary);
-                finished_station_views.extend(view);
+                if let Some(publisher) = view {
+                    if let Some(display) = publisher.carryover_display() {
+                        carried_displays.insert(station_key.clone(), display);
+                    }
+                    finished_station_views.push(publisher);
+                }
+                if let (Some(runtime), Some(fingerprint)) =
+                    (runtime, station_fingerprints.remove(&station_key))
+                {
+                    carried_runtimes.insert(
+                        station_key,
+                        WarmStationCarryover {
+                            fingerprint,
+                            runtime,
+                        },
+                    );
+                }
             }
             _ => {
                 worker.abort();
                 authority.fail("regional station drain outcome unknown");
-                station_results.push(json!({"station":key,
+                station_results.push(json!({"station":wire,
                     "outcome":"unknown; native completion withheld",
                     "last_observed_work":activity.snapshot()}));
             }
@@ -3905,10 +4239,8 @@ pub async fn run_with_admission(
         let unknown_tail = restored
             .as_ref()
             .map_or_else(Vec::new, |restored| restored.unknown_tail.clone());
-        if let Some((witnesses, unknown)) = observe_closed_progress_witnesses(
-            &authority,
-            DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT,
-            move |verified| {
+        if let Some((witnesses, unknown)) =
+            observe_closed_progress_witnesses(&authority, stage_drain, move |verified| {
                 let witnesses = predecessor::retain_witnesses(
                     &summaries,
                     &capture_sources,
@@ -3923,9 +4255,8 @@ pub async fn run_with_admission(
                     verified,
                 )?;
                 Ok((witnesses, unknown))
-            },
-        )
-        .await
+            })
+            .await
         {
             closed_progress_witnesses = witnesses;
             unknown_tail_witnesses = unknown;
@@ -3941,15 +4272,7 @@ pub async fn run_with_admission(
     let completed_at = clock.now().ok();
     let terminal_admitted = journal.seal(json!({"record_type":"finalization", "completed_at":completed_at, "authority_failure":authority.failure(), "stations":station_results, "warning_capability":false}));
     drop(journal);
-    let journal = finish_journal(writer, &authority, DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT).await;
-    // Stations can finish before the primary writer confirms its terminal record.
-    publish_final_journal_failure(
-        finished_station_views,
-        terminal_admitted,
-        journal.as_ref(),
-        &authority,
-        clock.as_ref(),
-    );
+    let journal = finish_journal(writer, &authority, stage_drain).await;
     let status = if authority.failure().is_some()
         || connection_results.iter().any(|c| !c["failure"].is_null())
     {
@@ -3957,6 +4280,43 @@ pub async fn run_with_admission(
     } else {
         "stopped"
     };
+    let clean_rolling_handover = options.rolling_carryover.is_enabled()
+        && status == "stopped"
+        && !*run_shutdown.borrow()
+        && terminal_admitted
+        && journal.as_ref().is_some_and(|summary| {
+            summary.failure.is_none()
+                && summary
+                    .segments
+                    .as_ref()
+                    .is_none_or(journal_segments::Summary::terminal_confirmed)
+        });
+    if clean_rolling_handover {
+        options
+            .rolling_carryover
+            .keep_warm_runtimes(carried_runtimes);
+        options.rolling_carryover.keep_displays(carried_displays);
+        // Keep predecessor view senders open until the successor replaces them
+        // so connected consoles see no transient "Stopped" flicker.
+        options
+            .rolling_carryover
+            .replace_retained_views(finished_station_views);
+    } else {
+        options.rolling_carryover.clear();
+        if let Ok(observed) = clock.now() {
+            for view in &finished_station_views {
+                view.mark_finished(authority.station_failure_category(), observed);
+            }
+        }
+        // Stations can finish before the primary writer confirms its terminal record.
+        publish_final_journal_failure(
+            finished_station_views,
+            terminal_admitted,
+            journal.as_ref(),
+            &authority,
+            clock.as_ref(),
+        );
+    }
     let mut result = json!({"schema_version":"eew.development-regional.result/1", "status":status, "execution_mode":"development_regional_provider", "started_at":started_at, "completed_at":completed_at, "descriptor_sha256":hash(&descriptor), "authority_failure":authority.failure(), "connections":connection_results, "stations":station_results, "journal":journal, "receipt_clock_quality":"unqualified_host_utc", "data_age_qualified":false, "complete_exposure":false, "continuous_runtime":false, "warning_capability":false, "operationally_qualified":false, "qualification":"finite development transport and unselected native station processing; capture-first persistence; unknown loss at disconnect boundaries; no failover, checkpoint recovery, phase accuracy, source support or latency qualification"});
     result["evidence_class"] = json!(eew_domain::EvidenceClass::ComponentOnly);
     result["prospective_metrics_eligible"] = json!(false);
@@ -4044,8 +4404,11 @@ pub async fn run_with_admission(
                 .all(|s| s["journal_admitted_motion_heads"].as_u64() == Some(0));
         result["verified_station_motion"] = json!({"authority":authority,"input":"verified original capture",
             "journal_terminal_state":if all_heads_closed {"closed"} else {"unconfirmed"},
-            "motion_state_restored":false,
+            "motion_state_restored":!warm_stations.is_empty(),
             "warning_capability":false});
+    }
+    if !warm_stations.is_empty() {
+        result["warm_handover_stations"] = json!(warm_stations.len());
     }
     if let Some(finish) = direct_finish {
         let mut direct = finish.await.unwrap_or_else(|_| {
@@ -5011,6 +5374,7 @@ mod tests {
             ("route.a", None),
             processing,
             clock.now()?,
+            None,
         )?;
         let mut service = BackendService::new_with_publication_clock(
             &format!("fixture.{name}"),
@@ -5277,6 +5641,51 @@ mod tests {
         retained_sender.emit(json!({"record_type":"late_output"}));
         assert!(healthy.failure().is_some());
         assert_eq!(fs::read_to_string(path)?.lines().count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn loopback_endpoint_detection_distinguishes_local_fixtures_from_remote_hosts() -> Result<()> {
+        let root = tempfile::TempDir::new()?;
+        let write_case = |name: &str, host: &str| -> Result<std::path::PathBuf> {
+            let profile_path = root.path().join(format!("{name}.toml"));
+            fs::write(
+                &profile_path,
+                format!("[provider.seedlink]\nhost = \"{host}\"\n"),
+            )?;
+            let descriptor_path = root.path().join(format!("{name}.json"));
+            fs::write(
+                &descriptor_path,
+                serde_json::to_vec(&json!({
+                    "schema_version": DEVELOPMENT_REGIONAL_SCHEMA,
+                    "format": "mini_seed3",
+                    "connections": [{
+                        "id": "conn",
+                        "profiles": [{"path": profile_path, "sha256": "0".repeat(64)}]
+                    }],
+                    "stations": [],
+                    "metadata": [],
+                    "metadata_rights_reference": "test",
+                    "station_queue_capacity": 8
+                }))?,
+            )?;
+            Ok(descriptor_path)
+        };
+        assert!(descriptor_uses_only_loopback_endpoints(&write_case(
+            "ipv4",
+            "127.0.0.1"
+        )?));
+        assert!(descriptor_uses_only_loopback_endpoints(&write_case(
+            "ipv6", "::1"
+        )?));
+        assert!(descriptor_uses_only_loopback_endpoints(&write_case(
+            "localhost",
+            "localhost"
+        )?));
+        assert!(!descriptor_uses_only_loopback_endpoints(&write_case(
+            "earthscope",
+            "rtserve.earthscope.org"
+        )?));
         Ok(())
     }
 }

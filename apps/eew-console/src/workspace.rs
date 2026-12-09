@@ -358,6 +358,7 @@ impl Console {
                             });
                     }
                     ui.checkbox(&mut self.operator.dark, "Night palette");
+                    ui.checkbox(&mut self.operator.detector_ratio, "Peak STA/LTA on labels");
                     ui.separator();
                     if self.has_scalar_data() {
                         self.choose_measure(ui);

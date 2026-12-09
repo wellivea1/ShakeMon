@@ -248,6 +248,53 @@ impl CausalPassbandDesign {
     }
 }
 
+/// Runs the registered two-section recurrence from rest over one contiguous
+/// run of samples. It uses the same coefficients and state update as the
+/// stream analyzer but keeps no state between calls, so a caller restarts it
+/// at every gap. Display paths use it; it publishes no scientific product.
+///
+/// # Errors
+///
+/// Returns [`CausalPassbandError`] for a non-finite input or output.
+pub fn filter_contiguous_from_rest(
+    design: CausalPassbandDesign,
+    values: &[f64],
+) -> Result<Vec<f64>, CausalPassbandError> {
+    StreamFilterState::new(design).process(values)
+}
+
+/// Incremental display-only wrapper around the registered two-section causal
+/// passband filter. Callers must restart this stream after any sample gap or
+/// sample-rate change. It publishes no scientific product.
+#[derive(Clone, Debug)]
+pub struct CausalPassbandStream(StreamFilterState);
+
+impl CausalPassbandStream {
+    #[must_use]
+    pub fn new(design: CausalPassbandDesign) -> Self {
+        Self(StreamFilterState::new(design))
+    }
+
+    #[must_use]
+    pub const fn design(&self) -> CausalPassbandDesign {
+        self.0.design()
+    }
+
+    #[must_use]
+    pub const fn processed_samples(&self) -> usize {
+        self.0.processed_samples()
+    }
+
+    /// Processes a contiguous slice of samples through the two-section filter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CausalPassbandError`] on non-finite input/output or sample count overflow.
+    pub fn process(&mut self, values: &[f64]) -> Result<Vec<f64>, CausalPassbandError> {
+        self.0.process(values)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct CausalPassbandFrequencyResponse {
     pub frequency_hz: f64,

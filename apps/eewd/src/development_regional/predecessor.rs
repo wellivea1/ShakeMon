@@ -10,8 +10,8 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use anyhow::{Context, Result, ensure};
 use eew_backend::live_station::DevelopmentStationProcessor;
 use eew_capture::{
-    CaptureReceiptReference, VerifiedCapture, verify_capture_directory_bounded_with_progress,
-    verify_manifest_file,
+    CaptureReceiptReference, CaptureStorage, VerifiedCapture,
+    verify_capture_directory_bounded_with_progress, verify_manifest_file,
 };
 use eew_core::{
     ComponentGroupKey, ComponentGroupRetirement, ConfigValidationContext, NormalizedWaveformRecord,
@@ -234,26 +234,40 @@ fn retain_unknown(floors: &mut Vec<UnknownTailFloor>, candidate: UnknownTailFloo
     Ok(())
 }
 
-fn verify_raw(
-    directory: &std::path::Path,
-    receipt: &CaptureReceiptReference,
-    verified: &dyn Fn(),
-) -> Result<VerifiedCapture> {
-    ensure!(
-        directory.is_absolute(),
-        "frontier witness raw directory must be absolute"
-    );
-    let expected = receipt.clone().into_capture_receipt()?;
-    let storage = super::raw_epochs::open_recorded_with_progress(directory, verified)
-        .context("frontier witness raw capture unavailable or corrupt")?;
-    let capture = verify_manifest_file(storage.as_ref(), &expected.manifest_file)
-        .context("frontier witness raw capture unavailable or corrupt")?;
-    ensure!(
-        capture.receipt() == &expected,
-        "frontier witness capture receipt differs"
-    );
-    verified();
-    Ok(capture)
+/// Raw directories opened during one verification pass. Opening a directory
+/// verifies every closed raw epoch, and the witnesses of one run usually share
+/// a single directory, so each is opened once per pass rather than per witness.
+#[derive(Default)]
+struct RawStores(BTreeMap<PathBuf, Box<dyn CaptureStorage>>);
+
+impl RawStores {
+    fn verify(
+        &mut self,
+        directory: &std::path::Path,
+        receipt: &CaptureReceiptReference,
+        verified: &dyn Fn(),
+    ) -> Result<VerifiedCapture> {
+        ensure!(
+            directory.is_absolute(),
+            "frontier witness raw directory must be absolute"
+        );
+        let expected = receipt.clone().into_capture_receipt()?;
+        let storage = match self.0.entry(directory.to_path_buf()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                super::raw_epochs::open_recorded_with_progress(directory, verified)
+                    .context("frontier witness raw capture unavailable or corrupt")?,
+            ),
+        };
+        let capture = verify_manifest_file(storage.as_ref(), &expected.manifest_file)
+            .context("frontier witness raw capture unavailable or corrupt")?;
+        ensure!(
+            capture.receipt() == &expected,
+            "frontier witness capture receipt differs"
+        );
+        verified();
+        Ok(capture)
+    }
 }
 
 fn prove_coverage(
@@ -280,10 +294,11 @@ fn prove_coverage(
 impl ClosedProgressWitness {
     fn verify(
         &self,
+        raw: &mut RawStores,
         snapshots: &[&AdmittedStationXmlSnapshot],
         verified: &dyn Fn(),
     ) -> Result<ComponentGroupRetirement> {
-        let capture = verify_raw(&self.raw_directory, &self.capture, verified)?;
+        let capture = raw.verify(&self.raw_directory, &self.capture, verified)?;
         prove_coverage(&self.frontier, &capture, snapshots)?
             .context("frontier witness has no verified raw-coverage witness")
     }
@@ -467,6 +482,7 @@ pub(super) fn load(
     let snapshots = load_snapshots(&previous.metadata)?;
     verified();
     let snapshot_refs: Vec<_> = snapshots.iter().collect();
+    let mut raw = RawStores::default();
     let triplets = current.triplets()?;
     ensure!(
         triplets == previous.triplets()?,
@@ -1140,7 +1156,7 @@ pub(super) fn load(
                     })
                 }) {
                     let Ok(capture) =
-                        verify_raw(&witness.raw_directory, &witness.capture, verified)
+                        raw.verify(&witness.raw_directory, &witness.capture, verified)
                     else {
                         continue;
                     };
@@ -1175,7 +1191,7 @@ pub(super) fn load(
                 && requested.group["waveform_provider"] == provider.provider_id().as_str()
                 && requested.group["waveform_endpoint"] == provider.endpoint_id().as_str()
             {
-                let frontier = witness.verify(&snapshot_refs, verified)?;
+                let frontier = witness.verify(&mut raw, &snapshot_refs, verified)?;
                 ensure!(
                     frontier.group.waveform_provider() == provider.provider_id()
                         && frontier.group.waveform_endpoint() == provider.endpoint_id(),
@@ -1190,7 +1206,7 @@ pub(super) fn load(
             }
         }
         for (index, witness) in unknown_witnesses.iter().enumerate() {
-            let capture = verify_raw(&witness.raw_directory, &witness.capture, verified)?;
+            let capture = raw.verify(&witness.raw_directory, &witness.capture, verified)?;
             let record = normalize_verified_seedlink_capture(
                 &capture,
                 SeedLinkProtocol::V4,
@@ -1228,7 +1244,7 @@ pub(super) fn load(
                 let witness = direct
                     .get(&group)
                     .context("missing predecessor frontier witness")?;
-                let frontier = witness.verify(&snapshot_refs, verified)?;
+                let frontier = witness.verify(&mut raw, &snapshot_refs, verified)?;
                 // The normalized full group retains waveform and metadata delivery
                 // identity. It must belong to the selected current connection.
                 ensure!(
@@ -1303,6 +1319,7 @@ pub(super) fn retain_witnesses(
     verified: &dyn Fn(),
 ) -> Result<Vec<ClosedProgressWitness>> {
     let snapshot_refs: Vec<_> = snapshots.iter().collect();
+    let mut raw = RawStores::default();
     let mut wanted = BTreeMap::new();
     for station in station_results {
         let selected = station["selected_connection"]
@@ -1336,7 +1353,7 @@ pub(super) fn retain_witnesses(
             .get(&encoded)
             .is_some_and(|(_, frontier)| frontier == &witness.frontier)
         {
-            witness.verify(&snapshot_refs, verified)?;
+            witness.verify(&mut raw, &snapshot_refs, verified)?;
             wanted.remove(&encoded);
             witnesses.push(witness.clone());
         }
@@ -1395,9 +1412,10 @@ pub(super) fn retain_unknown_witnesses(
         return Ok(Vec::new());
     }
     let snapshot_refs: Vec<_> = snapshots.iter().collect();
+    let mut raw = RawStores::default();
     let progress = witnesses
         .iter()
-        .map(|witness| witness.verify(&snapshot_refs, verified))
+        .map(|witness| witness.verify(&mut raw, &snapshot_refs, verified))
         .collect::<Result<Vec<_>>>()?;
     Ok(floors
         .iter()

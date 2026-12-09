@@ -1,5 +1,10 @@
+use eew_domain::MonotonicTimestamp;
+use eew_protocol::ProductEnvelope;
+
 use super::{BackendError, BackendService, Delta, invalid, regional_source::apply_product};
-use crate::live_station::nowcast::RegionalNowcastReceiver;
+use crate::{
+    live_station::nowcast::RegionalNowcastReceiver, site::policy::current::PARENT_PAIRING_NANOS,
+};
 
 impl BackendService {
     /// Attach the independent regional motion journal owner after the station view.
@@ -54,12 +59,22 @@ impl BackendService {
             None
         };
         if !owner.cuts.failed() {
-            while let Some(batch) = owner.cuts.next() {
+            while let Some((batch, held_since)) = owner
+                .held
+                .take()
+                .map(|(batch, since)| (batch, Some(since)))
+                .or_else(|| owner.cuts.next().map(|batch| (batch, None)))
+            {
                 if closing && batch.iter().any(|p| p.lifecycle.is_current()) {
                     // The owner's exact terminal cut can follow admitted active work.
                     continue;
                 }
                 let now = self.publication_clock.now()?;
+                let since = held_since.unwrap_or(now.monotonic);
+                if !closing && self.awaits_site_decision(&batch, since, now.monotonic) {
+                    owner.held = Some((batch, since));
+                    return Ok(None);
+                }
                 let result = (|| {
                     let mut next = self.store.fork_committed()?;
                     let mut changes = Vec::new();
@@ -108,5 +123,52 @@ impl BackendService {
         let delta = self.commit_regional_products(next, changes, now)?;
         owner.stop();
         Ok(delta)
+    }
+
+    /// Whether an admitted cut that advances the site decision's grid waits for
+    /// the worker's status evaluated on it, so that both share one delta.
+    fn awaits_site_decision(
+        &mut self,
+        batch: &[ProductEnvelope],
+        since: MonotonicTimestamp,
+        now: MonotonicTimestamp,
+    ) -> bool {
+        let Some(decision) = self
+            .live_station
+            .as_mut()
+            .and_then(|station| station.regional_decision.as_mut())
+        else {
+            return false;
+        };
+        if now.nanos().saturating_sub(since.nanos()) >= PARENT_PAIRING_NANOS
+            || !decision.healthy(now)
+        {
+            return false;
+        }
+        let Some(parent) = decision.latest_parent().cloned() else {
+            return false;
+        };
+        let Some(grid) = batch.iter().find(|product| {
+            product.product_id == parent.product_id
+                && product.lifecycle.is_current()
+                && product.revision > parent.revision
+        }) else {
+            return false;
+        };
+        // A grid near the end of its own lease is published at once.
+        let remaining = grid.payload["live_timing"]["expiry_monotonic"]
+            .as_u64()
+            .map_or(0, |expiry| expiry.saturating_sub(now.nanos()));
+        if remaining < 2 * PARENT_PAIRING_NANOS {
+            return false;
+        }
+        // Wait while no status has arrived, or only one for an earlier grid,
+        // which the decision poll applies first.
+        decision.peek().is_none_or(|status| {
+            status.parent().is_some_and(|status_parent| {
+                status_parent.product_id == grid.product_id
+                    && status_parent.revision < grid.revision
+            })
+        })
     }
 }

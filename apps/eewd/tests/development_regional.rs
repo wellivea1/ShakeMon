@@ -9499,10 +9499,15 @@ async fn the_default_live_setup_runs_in_a_served_rolling_daemon() -> Result<(), 
         descriptor["verified_station_assembly"]["triplets"][0]["sources"][2],
         "FDSN:XF_REG01_00_H_H_Z"
     );
-    // Quiet records arrive up to about 7 s apart per component.
+    // Quiet records arrive up to about 7 s apart per component, and their
+    // last component was processed up to 13.3 s after the first.
+    assert_eq!(
+        descriptor["verified_station_assembly"]["release"],
+        "precision_aligned_triplet_or_deadline"
+    );
     assert_eq!(
         descriptor["verified_station_assembly"]["triplets"][0]["maximum_wait_nanos"],
-        8_000_000_000_u64
+        15_000_000_000_u64
     );
     let profile = fs::read_to_string(
         descriptor["connections"][0]["profiles"][0]["path"]

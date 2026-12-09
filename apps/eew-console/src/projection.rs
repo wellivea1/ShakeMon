@@ -3217,7 +3217,9 @@ mod tests {
                 station: "DIF01".to_owned(),
                 health,
                 active_transport_session: None,
+                display_ratio: None,
             }],
+            ntp_clock: None,
         })?;
         support.payload["channels"][0]["canonical_source"] =
             serde_json::json!("FDSN:XF_DIF02_00_H_H_Z");

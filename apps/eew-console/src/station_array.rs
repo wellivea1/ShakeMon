@@ -201,10 +201,8 @@ pub(super) enum Coverage {
     Gap,
 }
 pub(super) fn raw_view<'a>(p: &'a Projected, source: &str) -> Option<&'a WaveformViewport> {
-    p.viewport(source).filter(|v| {
-        v.representation == eew_backend::Representation::RawCounts
-            && v.units.as_deref() == Some("counts")
-    })
+    p.viewport(source)
+        .filter(|v| waveform_view::drawn_from_counts(v))
 }
 fn known_sample(v: &WaveformViewport, t: i64) -> Option<bool> {
     if t < v.requested_start_unix_nanos || t >= v.requested_end_exclusive_unix_nanos {
@@ -349,6 +347,7 @@ pub(super) fn admit_traces(
     ) {
         ctx.request_repaint_after(delay);
     }
+    let wanted = console.requests.display_filter;
     if console.requests.viewports(
         &console.client,
         &console.backend,
@@ -363,6 +362,7 @@ pub(super) fn admit_traces(
                         v.requested_end_exclusive_unix_nanos,
                     ) == window
                         && v.envelope_bin_count.is_none_or(|n| n >= points)
+                        && waveform_view::matches_display_filter(v, wanted)
                 }),
                 console
                     .projected
@@ -582,6 +582,18 @@ pub(super) fn trace(
                 );
             }
         }
+        // A display filter's first second after a restart is still settling.
+        for span in v.display_filter.iter().flat_map(|f| &f.warmup_spans) {
+            let l = x(span.start_unix_nanos.max(a));
+            let r = x(span.end_exclusive_unix_nanos.min(b));
+            if r > l {
+                p.rect_filled(
+                    Rect::from_min_max(pos2(l, rect.top()), pos2(r, rect.bottom())),
+                    0.,
+                    waveform_view::settling_fill(),
+                );
+            }
+        }
         let columns = sample_columns(v, a, b, (rect.width().ceil() as usize).clamp(1, 1600));
         let range = columns
             .iter()
@@ -590,9 +602,14 @@ pub(super) fn trace(
                 (l.min(lo), h.max(hi))
             });
         if range.0.is_finite() {
-            let dy = (range.1 - range.0).max(1.);
-            let y =
-                |n: f64| rect.bottom() - 2. - ((n - range.0) / dy) as f32 * (rect.height() - 4.);
+            // The header below reports the values sent; only drawing uses the
+            // drawn (for a ratio, logarithmic) range.
+            let drawn = waveform_view::drawn_range(v, range);
+            let dy = (drawn.1 - drawn.0).max(1.);
+            let y = |n: f64| {
+                let fraction = ((waveform_view::drawn_value(v, n) - drawn.0) / dy).clamp(0., 1.);
+                rect.bottom() - 2. - fraction as f32 * (rect.height() - 4.)
+            };
             let colour = component_color(source, dark);
             let step = rect.width() / columns.len() as f32;
             match v.reduction {
@@ -643,7 +660,7 @@ pub(super) fn trace(
                     "{} – {} {}",
                     amplitude(range.0),
                     amplitude(range.1),
-                    v.units.as_deref().unwrap_or("units unknown")
+                    waveform_view::values_label(v)
                 );
                 let painter = ui.painter_at(header);
                 let galley = painter.layout_no_wrap(label, FontId::monospace(10.), secondary);
@@ -720,9 +737,7 @@ pub(super) fn trace(
                 "{source} · {} to {} UTC · {}",
                 time_label(a),
                 time_label(b),
-                viewport
-                    .and_then(|v| v.units.as_deref())
-                    .unwrap_or("no samples")
+                viewport.map_or_else(|| "no samples".to_owned(), waveform_view::values_label)
             ),
         )
     });
@@ -1000,10 +1015,12 @@ pub(super) fn show(console: &mut Console, ui: &mut Ui, now: Instant) {
             ui.ctx(),
         );
     }
+    let wanted = console.requests.display_filter;
     console.array.ready = channels.is_empty()
-        || channels
-            .iter()
-            .all(|ch| raw_view(&console.projected, ch).is_some());
+        || channels.iter().all(|ch| {
+            raw_view(&console.projected, ch)
+                .is_some_and(|v| waveform_view::matches_display_filter(v, wanted))
+        });
     let cursor = cursor.or_else(|| {
         console
             .projected
@@ -1021,7 +1038,11 @@ pub(super) fn show(console: &mut Console, ui: &mut Ui, now: Instant) {
             } else if let Some(t) = cursor {
                 ui.monospace(format!("{} UTC", time_label(t)));
             }
-            ui.weak("Sample time · raw counts · independent channel scales");
+            waveform_view::display_filter_choice(ui, &mut console.requests.display_filter);
+            ui.weak(format!(
+                "Sample time · {} · independent channel scales",
+                waveform_view::drawn_counts(console.requests.display_filter)
+            ));
         });
     });
     let axis_filter = console.array.axis;
@@ -1291,7 +1312,7 @@ fn instrument_record(console: &mut Console, ui: &mut Ui, station: &Station) {
                     ui.weak(format!(
                         "{} Hz · {} · {}–{} UTC",
                         v.sample_rate_hz,
-                        v.units.as_deref().unwrap_or("units unknown"),
+                        waveform_view::values_label(v),
                         time_label(v.returned_start_unix_nanos),
                         time_label(v.returned_end_exclusive_unix_nanos)
                     ));
@@ -1548,9 +1569,10 @@ pub(super) fn dock(console: &mut Console, ui: &mut Ui, beside: bool) {
     };
     if let Some((a, b)) = span {
         ui.small(format!(
-            "{}–{} UTC · raw counts",
+            "{}–{} UTC · {}",
             time_label(a),
-            time_label(b)
+            time_label(b),
+            waveform_view::drawn_counts(console.requests.display_filter)
         ));
     }
     if beside {
@@ -1663,6 +1685,7 @@ mod tests {
             samples:vec![1.,2.,80.,100.],columns:vec![],
             gaps:serde_json::from_value(serde_json::json!([{"start_unix_nanos":2000000000i64,"end_exclusive_unix_nanos":8000000000i64}])).unwrap(),
             reduction_method:"exact".into(),
+            display_filter: None,
         }
     }
     #[test]
@@ -1711,6 +1734,7 @@ mod tests {
                 station: code.to_owned(),
                 health,
                 active_transport_session: Some(code.to_owned()),
+                display_ratio: None,
             })
         };
         let primary = station("DIF01", 40_000_000_000)?;
@@ -1725,6 +1749,7 @@ mod tests {
             let monitor = Monitor {
                 schema_version: SCHEMA.to_owned(),
                 stations: vec![primary.clone(), station("DIF02", secondary)?],
+                ntp_clock: None,
             };
             roster.payload = serde_json::to_value(&monitor)?;
             let mut envelopes = vec![legacy.clone(), roster.clone()];
@@ -1795,6 +1820,7 @@ mod tests {
         roster.payload = serde_json::to_value(Monitor {
             schema_version: SCHEMA.to_owned(),
             stations: vec![primary, station("DIF02", sample_end)?],
+            ntp_clock: None,
         })?;
         let mut viewport = legacy;
         viewport.product_id = OpaqueId::new("waveform", "viewport.secondary")?;

@@ -220,7 +220,7 @@ pub(super) fn manifest_bytes(manifests: &[ManifestRef]) -> usize {
 mod tests {
     use super::*;
     use crate::development_regional::{
-        journal_segments::{MIN_SEGMENT_BYTES, TERMINAL_FILE, Writer},
+        journal_segments::{self, MIN_SEGMENT_BYTES, TERMINAL_FILE, Writer},
         tests::authority,
     };
 
@@ -234,6 +234,7 @@ mod tests {
             decoded_bytes: 0,
             restored_bytes: 0,
             minimum_free_bytes: 0,
+            free_space: journal_segments::FreeSpace::default(),
             segment_bytes: MIN_SEGMENT_BYTES,
             segments: Vec::new(),
             active: None,

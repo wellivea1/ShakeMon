@@ -601,6 +601,7 @@ pub(super) fn configured(connections: &[super::Connection]) -> bool {
         .any(|connection| !connection.verified_capture_successors.is_empty())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     mut group: PreparedConnection,
     format: DevelopmentSeedLinkFormat,
@@ -609,10 +610,20 @@ pub(super) async fn run(
     journal: Journal,
     authority: Arc<Authority>,
     shadow: Option<Arc<super::shadow::Dispatch>>,
+    rolling_carryover: super::RollingCarryover,
 ) -> Result<(Vec<Value>, bool)> {
     let Some(continuation) = group.continuation.take() else {
-        let result =
-            run_connection(group, format, routes, clock, journal, authority, shadow).await?;
+        let result = run_connection(
+            group,
+            format,
+            routes,
+            clock,
+            journal,
+            authority,
+            shadow,
+            rolling_carryover,
+        )
+        .await?;
         return Ok((vec![result], true));
     };
     let id = group.id.clone();
@@ -629,6 +640,7 @@ pub(super) async fn run(
             journal.clone(),
             authority.clone(),
             None,
+            super::RollingCarryover::default(),
         )
         .await?;
         let may_continue = completed_grant(&result);
@@ -779,7 +791,17 @@ pub(super) async fn run(
             }
         }
     }
-    let last = run_connection(group, format, routes, clock, journal, authority, None).await?;
+    let last = run_connection(
+        group,
+        format,
+        routes,
+        clock,
+        journal,
+        authority,
+        None,
+        super::RollingCarryover::default(),
+    )
+    .await?;
     let complete = completed_grant(&last);
     results.push(last);
     Ok((results, complete))
